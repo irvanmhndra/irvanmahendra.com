@@ -3,7 +3,7 @@ import Layout from '../layouts/Layout.astro'
 import { sortedProjects, statusLabel } from '../lib/content'
 
 const projects = await sortedProjects()
-const host = (url?: string) => (url ? new URL(url).host : '')
+const where = (p: { url?: string; github?: string }) => (p.url ? new URL(p.url).host : p.github ? 'GitHub' : '')
 ---
 
 <Layout
@@ -13,7 +13,7 @@ const host = (url?: string) => (url ? new URL(url).host : '')
   <div class="wrap">
     <header class="page-head">
       <h1>Projects</h1>
-      <p>SaaS products I build and maintain on my own, from backend to deployment.</p>
+      <p>Products I build and maintain on my own, from backend to deployment.</p>
     </header>
 
     <ul class="projects">
@@ -22,7 +22,7 @@ const host = (url?: string) => (url ? new URL(url).host : '')
           <a class="project" href={p.data.url ?? p.data.github ?? '#'} target="_blank" rel="noopener noreferrer">
             <div class="project-head">
               <h2>{p.data.name}</h2>
-              <span class="host">{p.data.status === 'live' ? host(p.data.url) : statusLabel[p.data.status]}</span>
+              <span class="host">{p.data.status === 'live' ? where(p.data) : statusLabel[p.data.status]}</span>
             </div>
             <p>{p.data.tagline}</p>
             <p class="desc">{p.data.description}</p>
@@ -33,5 +33,7 @@ const host = (url?: string) => (url ? new URL(url).host : '')
         </li>
       ))}
     </ul>
+
+    <a href="https://github.com/irvanmhndra" class="section-more" target="_blank" rel="noopener noreferrer">More on GitHub ↗</a>
   </div>
 </Layout>

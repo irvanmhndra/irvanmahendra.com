@@ -698,3 +698,9 @@ a {
   font-weight: 400;
   color: var(--fg-3);
 }
+
+.section-more-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.5rem;
+}

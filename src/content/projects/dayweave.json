@@ -1,0 +1,16 @@
+{
+  "name": "Dayweave",
+  "tagline": "Personal planner for tasks, habits, and goals.",
+  "description": "Daily planning, repeating tasks, Telegram reminders, a journal, and a weekly review.",
+  "url": "https://dayweave.irvanmahendra.com",
+  "stack": [
+    "Rust",
+    "axum",
+    "PostgreSQL",
+    "React",
+    "Tailwind"
+  ],
+  "status": "live",
+  "featured": false,
+  "order": 6
+}

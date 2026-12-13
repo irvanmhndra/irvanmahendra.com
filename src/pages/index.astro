@@ -2,7 +2,7 @@
 import Layout from '../layouts/Layout.astro'
 import { sortedPosts, sortedProjects, shortDate } from '../lib/content'
 
-const projects = (await sortedProjects()).filter((p) => p.data.featured)
+const projects = (await sortedProjects()).filter((p) => p.data.featured).slice(0, 4)
 const posts = (await sortedPosts()).slice(0, 5)
 
 const experience = [
@@ -13,7 +13,7 @@ const experience = [
     period: 'Sep 2025 – Present',
     points: [
       'Led the organization-wide migration from Gitflow to trunk-based development as the subject matter expert, designing the branching strategy and CI/CD changes across 8 engineering teams and 62 services.',
-      'Leading the product read rearchitecture: moving 31 services that query the Elasticsearch product index directly onto a single product API and search API, one service at a time behind feature flags with shadow comparison before cutover.',
+      'Leading the product read rearchitecture: moving services off direct Elasticsearch queries onto dedicated product and search APIs, one service at a time behind feature flags with shadow comparison before cutover.',
       'Leading the migration from NGINX and a premature BFF layer to Kong API Gateway, moving endpoints incrementally with weighted canary routing.',
       'Designed and built centralized authentication for the microservices at the Kong API Gateway, using JWT access tokens and refresh tokens.',
       'Introduced Sqitch to standardize schema-change management for a shared database of 727 tables used by 62 services.',
@@ -141,7 +141,10 @@ const host = (url?: string) => (url ? new URL(url).host : '')
           </li>
         ))}
       </ul>
-      <a href="/projects" class="section-more">All projects →</a>
+      <div class="section-more-row">
+        <a href="/projects" class="section-more">All projects →</a>
+        <a href="https://github.com/irvanmhndra" class="section-more" target="_blank" rel="noopener noreferrer">More on GitHub ↗</a>
+      </div>
     </section>
 
     <section class="section" aria-labelledby="blog">

@@ -1,0 +1,16 @@
+{
+  "name": "Jejak",
+  "tagline": "Self-hosted activity tracker for runs and rides.",
+  "description": "A Flutter app that records GPS routes on OpenStreetMap, with stats, personal records, GPX import and export, and a web dashboard.",
+  "github": "https://github.com/irvanmhndra/jejak-mobile",
+  "stack": [
+    "Go",
+    "Flutter",
+    "React",
+    "PostgreSQL",
+    "OpenStreetMap"
+  ],
+  "status": "live",
+  "featured": false,
+  "order": 7
+}
