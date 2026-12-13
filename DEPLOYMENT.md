@@ -27,98 +27,17 @@ chown -R deploy:deploy /var/www/irvanmahendra.com
 chmod -R 755 /var/www/irvanmahendra.com
 ```
 
-### 2. Nginx config
+### 2. Nginx and HTTPS
 
-Create `/etc/nginx/sites-available/irvanmahendra.com`:
+The nginx site lives in this repo as `ops/nginx.conf`; never edit it on the server. The `nginx` workflow installs it whenever it changes on `main` (or on demand: Actions → nginx → Run workflow), through `install-nginx-site`, which runs `nginx -t` and keeps the previous version if the check fails. The shared pieces (security headers, gzip, HTTP→HTTPS) come from the `vps` repo. `www` redirects to the bare domain.
 
-```bash
-tee /etc/nginx/sites-available/irvanmahendra.com > /dev/null <<'EOF'
-server {
-    listen 80;
-    server_name irvanmahendra.com www.irvanmahendra.com;
-
-    root /var/www/irvanmahendra.com;
-    index index.html;
-
-    location / {
-        try_files $uri $uri/ =404;
-    }
-
-    error_page 404 /404.html;
-
-    location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff|woff2|pdf)$ {
-        expires 1y;
-        add_header Cache-Control "public, immutable";
-    }
-}
-EOF
-
-ln -sf /etc/nginx/sites-available/irvanmahendra.com /etc/nginx/sites-enabled/irvanmahendra.com
-nginx -t && systemctl reload nginx
-```
-
-Enable it:
+On a fresh server, get the certificate first, since the config names it:
 
 ```bash
-ln -sf /etc/nginx/sites-available/irvanmahendra.com /etc/nginx/sites-enabled/irvanmahendra.com
-nginx -t
-systemctl reload nginx
+certbot certonly --nginx -d irvanmahendra.com -d www.irvanmahendra.com
 ```
 
-> **Note:** This config handles both `irvanmahendra.com` and `www.irvanmahendra.com` in the same block.
-> If `www` was previously redirecting to another app, this will fix it.
-
-### 3. HTTPS with Certbot (Let's Encrypt)
-
-```bash
-apt install certbot python3-certbot-nginx -y
-certbot --nginx -d irvanmahendra.com -d www.irvanmahendra.com
-```
-
-Certbot will automatically:
-- Obtain SSL certificate
-- Update the Nginx config with HTTPS
-- Add HTTP → HTTPS redirect
-
-After Certbot, the config will look like:
-
-```nginx
-server {
-    listen 80;
-    server_name irvanmahendra.com www.irvanmahendra.com;
-    return 301 https://$host$request_uri;
-}
-
-server {
-    listen 443 ssl;
-    server_name irvanmahendra.com www.irvanmahendra.com;
-
-    ssl_certificate /etc/letsencrypt/live/irvanmahendra.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/irvanmahendra.com/privkey.pem;
-    include /etc/letsencrypt/options-ssl-nginx.conf;
-    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
-
-    root /var/www/irvanmahendra.com;
-    index index.html;
-
-    location / {
-        try_files $uri $uri/ =404;
-    }
-
-    error_page 404 /404.html;
-
-    location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff|woff2|pdf)$ {
-        expires 1y;
-        add_header Cache-Control "public, immutable";
-    }
-}
-```
-
-Verify auto-renewal:
-
-```bash
-certbot renew --dry-run
-```
+Then run the `nginx` workflow. certbot only renews from then on.
 
 ---
 
