@@ -7,11 +7,10 @@ const current = (prefix: string) => (path.startsWith(prefix) ? 'page' : undefine
 
 <header class="site-header">
   <div class="wrap">
-    <a href="/" class="site-name">Irvan Eksa Mahendra</a>
-    <nav class="site-nav mono" aria-label="Main">
-      <a href="/work" aria-current={current('/work')}>Work</a>
-      <a href="/blog" aria-current={current('/blog')}>Writing</a>
-      <a href="/#contact">Contact</a>
+    <a href="/" class="site-name">Irvan Mahendra</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="/projects" aria-current={current('/projects')}>Projects</a>
+      <a href="/blog" aria-current={current('/blog')}>Blog</a>
       <ThemeToggle />
     </nav>
   </div>

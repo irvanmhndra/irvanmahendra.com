@@ -5,7 +5,7 @@ Personal portfolio and blog site.
 ## Stack
 - **Framework**: Astro 5 (fully static)
 - **Content**: MDX via `astro:content` (`src/content/blog/`)
-- **Styling**: hand-written CSS in `src/styles/global.css` (Tailwind v4 only for its reset); fonts self-hosted via Fontsource (Newsreader, JetBrains Mono)
+- **Styling**: hand-written CSS in `src/styles/global.css` (Tailwind v4 only for its reset); fonts self-hosted via Fontsource (Inter, JetBrains Mono for code)
 - **Integrations**: `@astrojs/sitemap`, `@astrojs/rss`
 
 ## Commands
@@ -21,12 +21,12 @@ npm run preview  # preview production build
 - `src/pages/blog/[slug].astro` — article page
 - `src/layouts/Layout.astro` — base layout (SEO meta, dark mode FOUC prevention)
 - `src/styles/global.css` — all styles, CSS custom properties for light/dark theming
-- `src/pages/work.astro` — products, from `src/content/projects/*.json`
+- `src/pages/projects.astro` — products, from `src/content/projects/*.json` (`/work` redirects here)
 - `src/components/SiteHeader.astro`, `SiteFooter.astro`, `ThemeToggle.astro` — shared chrome (rendered by the layout)
 - `src/lib/content.ts` — sorting and date helpers shared by the pages
 
 ## Design
-Editorial and typographic on purpose: warm paper/ink palette with one accent (`--accent`), serif text, mono for metadata, left-aligned rows separated by rules. No cards, gradients, icon grids, or logo walls. Experience and the toolbox live as data at the top of `src/pages/index.astro`.
+A plain, conventional engineer portfolio: Inter, neutral zinc greys, one centered column, blue only for links in posts. Keep the copy factual and short; no slogans. Experience and skills live as data at the top of `src/pages/index.astro`.
 
 ## Theming
 Light/dark via `data-theme` on `<html>`. Stored in `localStorage`, falls back to `prefers-color-scheme`. FOUC prevented by inline script in `<head>`.

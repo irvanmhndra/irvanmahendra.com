@@ -1,7 +1,7 @@
 {
   "name": "Nexpos",
-  "tagline": "Multi-tenant point-of-sale for retail businesses.",
-  "description": "A full POS SaaS — sales, inventory, purchase orders, shifts, expenses, stock opname, and per-branch daily cash reconciliation. Built for small retailers who outgrew spreadsheets but can't justify enterprise software.",
+  "tagline": "Point-of-sale system for retail stores.",
+  "description": "Sales, inventory, purchase orders, cashier shifts, and stock taking, with multi-branch support.",
   "url": "https://nexpos.irvanmahendra.com",
   "stack": [
     "Rust",

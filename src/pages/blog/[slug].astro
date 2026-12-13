@@ -42,15 +42,13 @@ const related = (await getCollection('blog'))
 >
   <script slot="head" type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
 
-  <article class="article">
+  <article class="wrap">
     <header class="article-head">
-      <a href="/blog" class="article-back mono">← Writing</a>
-      <h1 class="article-title">{post.data.title}</h1>
-      {post.data.excerpt && <p class="article-lede">{post.data.excerpt}</p>}
-      <div class="article-meta mono">
+      <a href="/blog" class="back">← Back to blog</a>
+      <h1>{post.data.title}</h1>
+      <div class="article-meta">
         <time datetime={post.data.publishedAt.toISOString()}>{longDate(post.data.publishedAt)}</time>
         <span>{post.data.readingTime} min read</span>
-        {post.data.tags.length > 0 && <span>{post.data.tags.join(', ')}</span>}
       </div>
     </header>
 
@@ -60,24 +58,24 @@ const related = (await getCollection('blog'))
       </figure>
     )}
 
-    <div class="prose-article">
+    <div class="prose">
       <Content />
     </div>
-  </article>
 
-  {related.length > 0 && (
-    <aside class="article-foot" aria-labelledby="related-label">
-      <h2 id="related-label" class="mono">Read next</h2>
-      <ol class="rows">
-        {related.map((p) => (
-          <li class="row post-row">
-            <a href={`/blog/${p.slug}`}>
-              <span class="mono muted">{shortDate(p.data.publishedAt)}</span>
-              <h3 class="row-title">{p.data.title}</h3>
-            </a>
-          </li>
-        ))}
-      </ol>
-    </aside>
-  )}
+    {related.length > 0 && (
+      <aside class="related" aria-labelledby="related">
+        <h2 id="related" class="section-title">More posts</h2>
+        <ul class="posts">
+          {related.map((p) => (
+            <li>
+              <a href={`/blog/${p.slug}`}>
+                <span class="post-title">{p.data.title}</span>
+                <time class="date" datetime={p.data.publishedAt.toISOString()}>{shortDate(p.data.publishedAt)}</time>
+              </a>
+            </li>
+          ))}
+        </ul>
+      </aside>
+    )}
+  </article>
 </Layout>

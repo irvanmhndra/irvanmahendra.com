@@ -1,0 +1,37 @@
+---
+import Layout from '../layouts/Layout.astro'
+import { sortedProjects, statusLabel } from '../lib/content'
+
+const projects = await sortedProjects()
+const host = (url?: string) => (url ? new URL(url).host : '')
+---
+
+<Layout
+  title="Projects · Irvan Eksa Mahendra"
+  description="SaaS products built and maintained by Irvan Eksa Mahendra."
+>
+  <div class="wrap">
+    <header class="page-head">
+      <h1>Projects</h1>
+      <p>SaaS products I build and maintain on my own, from backend to deployment.</p>
+    </header>
+
+    <ul class="projects">
+      {projects.map((p) => (
+        <li>
+          <a class="project" href={p.data.url ?? p.data.github ?? '#'} target="_blank" rel="noopener noreferrer">
+            <div class="project-head">
+              <h2>{p.data.name}</h2>
+              <span class="host">{p.data.status === 'live' ? host(p.data.url) : statusLabel[p.data.status]}</span>
+            </div>
+            <p>{p.data.tagline}</p>
+            <p class="desc">{p.data.description}</p>
+            <ul class="tags" aria-label="Tech stack">
+              {p.data.stack.map((t) => <li>{t}</li>)}
+            </ul>
+          </a>
+        </li>
+      ))}
+    </ul>
+  </div>
+</Layout>

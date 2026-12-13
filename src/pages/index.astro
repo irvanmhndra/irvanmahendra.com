@@ -1,6 +1,6 @@
 ---
 import Layout from '../layouts/Layout.astro'
-import { sortedPosts, sortedProjects, shortDate, statusLabel } from '../lib/content'
+import { sortedPosts, sortedProjects, shortDate } from '../lib/content'
 
 const projects = (await sortedProjects()).filter((p) => p.data.featured)
 const posts = (await sortedPosts()).slice(0, 5)
@@ -9,171 +9,138 @@ const experience = [
   {
     company: 'Kawan Lama Group',
     role: 'Software Engineer',
-    period: 'Sep 2025 – now',
+    period: 'Sep 2025 – Present',
     points: [
-      'Subject matter expert for the move from Gitflow to trunk-based development: branching strategy and CI/CD changes across 8 teams and 62 services.',
-      'Started and designed the move from NGINX to a central Kong API gateway, replacing a premature BFF layer.',
-      'Ran zero-downtime schema changes with pt-online-schema-change, including widening the vouchers money column, which lifted a 99M value cap and unblocked a B2B deal worth 2 billion transaction requests.',
-      'Added Grafana and Prometheus alerting where problems used to surface only through user complaints.',
+      'Led the migration from Gitflow to trunk-based development across 8 teams and 62 services.',
+      'Designed the move from NGINX to a central Kong API gateway.',
+      'Ran zero-downtime schema migrations on large MySQL tables with pt-online-schema-change.',
+      'Set up Grafana and Prometheus alerting for core services.',
     ],
-    stack: ['Go', 'MySQL', 'MongoDB', 'Sqitch', 'Kong', 'Grafana'],
+    stack: ['Go', 'MySQL', 'MongoDB', 'Kong', 'Grafana'],
   },
   {
     company: 'Mekari',
     role: 'Software Engineer',
     period: 'Dec 2021 – Aug 2025',
     points: [
-      'One of the first engineers on Mekari Sign; built core backend APIs from scratch, reaching 50,000+ users within 12 months of launch.',
-      'Built subscription management (packages, quotas, pricing), lifting adoption of paid features by 30%.',
-      'Built user and workspace management, approval workflows, RBAC, and access requests for 100+ companies.',
-      'Moved 25+ legacy background jobs to Sidekiq with retries; kept test coverage above 95% with RSpec.',
+      'Early backend engineer on Mekari Sign; built core APIs that grew to 50,000+ users in the first year.',
+      'Built subscription management: packages, quotas, and pricing.',
+      'Built user and workspace management, approval workflows, and role-based access control.',
+      'Migrated 25+ background jobs to Sidekiq and kept test coverage above 95% with RSpec.',
     ],
-    stack: ['Ruby on Rails', 'PostgreSQL', 'Redis', 'Sidekiq', 'RSpec', 'Datadog'],
+    stack: ['Ruby on Rails', 'PostgreSQL', 'Redis', 'Sidekiq'],
   },
   {
     company: 'Admedika (Telkom Group)',
     role: 'Software Engineer',
     period: 'Dec 2020 – Nov 2021',
-    points: [
-      'Built and maintained healthcare applications used by insurers and third-party healthcare providers.',
-    ],
-    stack: ['PHP', 'CodeIgniter', 'OracleDB'],
+    points: ['Built and maintained healthcare applications for insurers and healthcare providers.'],
+    stack: ['PHP', 'CodeIgniter', 'Oracle'],
   },
   {
     company: 'AsiaCommerce',
     role: 'Software Engineer',
     period: 'May 2020 – Nov 2020',
-    points: [
-      'Built supply-chain marketplace features and refactored legacy code toward smaller, testable modules.',
-    ],
-    stack: ['Laravel', 'Vue.js', 'PHP', 'MySQL'],
+    points: ['Built features for a B2B supply-chain marketplace.'],
+    stack: ['Laravel', 'Vue.js', 'MySQL'],
   },
 ]
 
-const toolbox = [
+const skills = [
   ['Languages', 'Go, Ruby, Rust, TypeScript, SQL'],
-  ['Frameworks', 'Rails, Echo, axum, React'],
-  ['Data', 'PostgreSQL, MySQL, MongoDB, Redis'],
-  ['Infrastructure', 'Docker, Kubernetes, nginx, AWS, Cloudflare, Grafana, Prometheus'],
+  ['Frameworks', 'Ruby on Rails, Echo, axum, React'],
+  ['Databases', 'PostgreSQL, MySQL, MongoDB, Redis'],
+  ['Infrastructure', 'Docker, Kubernetes, AWS, nginx, Grafana'],
 ]
+
+const host = (url?: string) => (url ? new URL(url).host : '')
 ---
 
-<Layout title="Irvan Eksa Mahendra">
+<Layout title="Irvan Eksa Mahendra · Software Engineer">
   <div class="wrap">
-    <section class="intro" aria-labelledby="intro-title">
-      <h1 id="intro-title" class="intro-title reveal reveal-2">Irvan Eksa Mahendra</h1>
-      <p class="intro-body reveal reveal-3">
-        Software engineer in Jakarta, at Kawan Lama Group and previously Mekari. On the side, I build and run a few
-        small SaaS products for Indonesian businesses.
+    <section class="hero">
+      <h1>Irvan Eksa Mahendra</h1>
+      <p class="role">Software Engineer at Kawan Lama Group</p>
+      <p class="bio">
+        I'm a backend engineer based in Jakarta with 5 years of experience building SaaS and
+        e-commerce products. I mostly work with Go, Ruby on Rails, and PostgreSQL.
       </p>
-      <div class="intro-meta mono reveal reveal-3">
-        <span class="muted"><span class="status-dot"></span>Not looking for new roles</span>
-        <a href="mailto:irvan.mahendra77@gmail.com">Email ↗</a>
-        <a href="https://github.com/irvanmhndra" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
-        <a href="https://www.linkedin.com/in/irvanmhndra/" target="_blank" rel="noopener noreferrer">LinkedIn ↗</a>
+      <p class="bio">
+        Outside of work, I build and maintain a few SaaS products for small businesses in Indonesia.
+      </p>
+      <div class="links">
+        <a href="mailto:irvan.mahendra77@gmail.com">Email</a>
+        <a href="https://github.com/irvanmhndra" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://www.linkedin.com/in/irvanmhndra/" target="_blank" rel="noopener noreferrer">LinkedIn</a>
       </div>
     </section>
 
-    <section id="about" class="section" aria-labelledby="about-label">
-      <h2 id="about-label" class="section-label mono">About</h2>
-      <div class="section-body prose-block">
-        <p>
-          Five years of backend work on SaaS and marketplace products, from new builds to long-lived
-          legacy systems.
-        </p>
-        <p>
-          Most of what I do sits close to the data: schema design, migrations, query performance,
-          and keeping production predictable. I work mostly in Go and Ruby, and lately Rust.
-        </p>
-      </div>
+    <section class="section" aria-labelledby="experience">
+      <h2 id="experience" class="section-title">Experience</h2>
+      <ol class="jobs">
+        {experience.map((job) => (
+          <li>
+            <div class="job-head">
+              <h3>{job.company}</h3>
+              <span class="date">{job.period}</span>
+            </div>
+            <p class="job-role">{job.role}</p>
+            <ul>
+              {job.points.map((point) => <li>{point}</li>)}
+            </ul>
+            <ul class="tags" aria-label="Tech stack">
+              {job.stack.map((t) => <li>{t}</li>)}
+            </ul>
+          </li>
+        ))}
+      </ol>
     </section>
 
-    <section id="work" class="section" aria-labelledby="work-label">
-      <h2 id="work-label" class="section-label mono">Work</h2>
-      <div class="section-body">
-        <ol class="rows">
-          {projects.map((p, i) => (
-            <li class="row work-row">
-              <a href={p.data.url ?? p.data.github ?? '/work'} target="_blank" rel="noopener noreferrer">
-                <span class="num mono">{String(i + 1).padStart(2, '0')}</span>
-                <span>
-                  <span class="row-head">
-                    <h3 class="row-title">{p.data.name}</h3>
-                    <span class={`status status--${p.data.status} mono`}>{statusLabel[p.data.status]}</span>
-                  </span>
-                  <p class="row-sub">{p.data.tagline}</p>
-                  <p class="row-stack mono">{p.data.stack.join(' · ')}</p>
-                </span>
-                <span class="arrow" aria-hidden="true">↗</span>
-              </a>
-            </li>
-          ))}
-        </ol>
-        <a href="/work" class="more-link mono">All work →</a>
-      </div>
-    </section>
-
-    <section id="experience" class="section" aria-labelledby="experience-label">
-      <h2 id="experience-label" class="section-label mono">Experience</h2>
-      <div class="section-body">
-        <ol class="rows">
-          {experience.map((job) => (
-            <li class="row">
-              <div class="row-head">
-                <h3 class="row-title">{job.company}</h3>
-                <span class="mono muted">{job.period}</span>
+    <section class="section" aria-labelledby="projects">
+      <h2 id="projects" class="section-title">Projects</h2>
+      <ul class="projects">
+        {projects.map((p) => (
+          <li>
+            <a class="project" href={p.data.url ?? p.data.github ?? '/projects'} target="_blank" rel="noopener noreferrer">
+              <div class="project-head">
+                <h3>{p.data.name}</h3>
+                <span class="host">{host(p.data.url)}</span>
               </div>
-              <p class="row-sub">{job.role}</p>
-              <ul>
-                {job.points.map((point) => <li>{point}</li>)}
-              </ul>
-              <p class="row-stack mono">{job.stack.join(' · ')}</p>
-            </li>
-          ))}
-        </ol>
-      </div>
+              <p>{p.data.tagline}</p>
+            </a>
+          </li>
+        ))}
+      </ul>
+      <a href="/projects" class="section-more">All projects →</a>
     </section>
 
-    <section id="writing" class="section" aria-labelledby="writing-label">
-      <h2 id="writing-label" class="section-label mono">Writing</h2>
-      <div class="section-body">
-        <ol class="rows">
-          {posts.map((post) => (
-            <li class="row post-row">
-              <a href={`/blog/${post.slug}`}>
-                <span class="mono muted">{shortDate(post.data.publishedAt)}</span>
-                <h3 class="row-title">{post.data.title}</h3>
-              </a>
-            </li>
-          ))}
-        </ol>
-        <a href="/blog" class="more-link mono">All writing →</a>
-      </div>
+    <section class="section" aria-labelledby="blog">
+      <h2 id="blog" class="section-title">Recent posts</h2>
+      <ul class="posts">
+        {posts.map((post) => (
+          <li>
+            <a href={`/blog/${post.slug}`}>
+              <span class="post-title">{post.data.title}</span>
+              <time class="date" datetime={post.data.publishedAt.toISOString()}>
+                {shortDate(post.data.publishedAt)}
+              </time>
+            </a>
+          </li>
+        ))}
+      </ul>
+      <a href="/blog" class="section-more">All posts →</a>
     </section>
 
-    <section id="toolbox" class="section" aria-labelledby="toolbox-label">
-      <h2 id="toolbox-label" class="section-label mono">Toolbox</h2>
-      <dl class="section-body toolbox">
-        {toolbox.map(([group, tools]) => (
+    <section class="section" aria-labelledby="skills">
+      <h2 id="skills" class="section-title">Skills</h2>
+      <dl class="skills">
+        {skills.map(([group, items]) => (
           <>
-            <dt class="mono">{group}</dt>
-            <dd>{tools}</dd>
+            <dt>{group}</dt>
+            <dd>{items}</dd>
           </>
         ))}
       </dl>
-    </section>
-
-    <section id="contact" class="section" aria-labelledby="contact-label">
-      <h2 id="contact-label" class="section-label mono">Contact</h2>
-      <div class="section-body">
-        <p class="contact-line">
-          <a href="mailto:irvan.mahendra77@gmail.com">irvan.mahendra77@gmail.com</a>
-        </p>
-        <div class="contact-links mono">
-          <a href="https://github.com/irvanmhndra" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
-          <a href="https://www.linkedin.com/in/irvanmhndra/" target="_blank" rel="noopener noreferrer">LinkedIn ↗</a>
-        </div>
-      </div>
     </section>
   </div>
 </Layout>

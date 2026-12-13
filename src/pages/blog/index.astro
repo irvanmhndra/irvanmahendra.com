@@ -13,37 +13,32 @@ for (const post of posts) {
 ---
 
 <Layout
-  title="Writing · Irvan Eksa Mahendra"
-  description="Writing by Irvan Eksa Mahendra on engineering and work, in English and Bahasa Indonesia."
+  title="Blog · Irvan Eksa Mahendra"
+  description="Posts by Irvan Eksa Mahendra about software engineering, in English and Bahasa Indonesia."
 >
   <div class="wrap">
     <header class="page-head">
-      <h1 class="page-title">Writing</h1>
-      <p class="page-lede">
-        On engineering and work, in English and Bahasa Indonesia.
-      </p>
+      <h1>Blog</h1>
+      <p>Posts about software engineering and work, in English and Bahasa Indonesia.</p>
     </header>
 
-    {posts.length === 0 && <p class="muted">Nothing here yet.</p>}
+    {posts.length === 0 && <p>No posts yet.</p>}
 
     {[...years].map(([year, items]) => (
-      <section class="year-group" aria-label={String(year)}>
-        <h2 class="year-label mono">{year}</h2>
-        <ol class="rows">
+      <section class="year" aria-label={String(year)}>
+        <h2>{year}</h2>
+        <ul class="posts">
           {items.map((post) => (
-            <li class="row post-row">
+            <li>
               <a href={`/blog/${post.slug}`}>
-                <span class="mono muted">{shortDate(post.data.publishedAt)}</span>
-                <h3 class="row-title">{post.data.title}</h3>
-                {post.data.excerpt && <p class="excerpt">{post.data.excerpt}</p>}
-                <span class="meta mono">
-                  {post.data.readingTime} min read
-                  {post.data.tags.length > 0 && ` · ${post.data.tags.slice(0, 3).join(', ')}`}
-                </span>
+                <span class="post-title">{post.data.title}</span>
+                <time class="date" datetime={post.data.publishedAt.toISOString()}>
+                  {shortDate(post.data.publishedAt)}
+                </time>
               </a>
             </li>
           ))}
-        </ol>
+        </ul>
       </section>
     ))}
   </div>

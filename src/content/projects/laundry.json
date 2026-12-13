@@ -1,9 +1,15 @@
 {
   "name": "Laundry",
-  "tagline": "POS and operations for neighborhood laundry shops.",
-  "description": "Order lifecycle from drop-off to pickup, customer history, pickup/delivery scheduling with WhatsApp notifications, expenses, and cash drawer reconciliation. Thermal receipt printing included.",
+  "tagline": "Point-of-sale system for laundry shops.",
+  "description": "Order tracking from drop-off to pickup, WhatsApp notifications, expenses, and cash reconciliation.",
   "url": "https://laundry.irvanmahendra.com",
-  "stack": ["Go", "Echo", "PostgreSQL", "React", "Tailwind"],
+  "stack": [
+    "Go",
+    "Echo",
+    "PostgreSQL",
+    "React",
+    "Tailwind"
+  ],
   "status": "live",
   "featured": true,
   "order": 3
