@@ -1,5 +1,6 @@
 {
   "name": "FNB",
+  "image": "../../assets/projects/fnb.png",
   "tagline": "Restaurant management system.",
   "description": "Admin dashboard, kitchen display, waiter app, and QR-code self-ordering, with Midtrans payments.",
   "url": "https://fnb.irvanmahendra.com",

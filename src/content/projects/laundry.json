@@ -1,5 +1,6 @@
 {
   "name": "Laundry",
+  "image": "../../assets/projects/laundry.png",
   "tagline": "Point-of-sale system for laundry shops.",
   "description": "Order tracking from drop-off to pickup, WhatsApp notifications, expenses, and cash reconciliation.",
   "url": "https://laundry.irvanmahendra.com",

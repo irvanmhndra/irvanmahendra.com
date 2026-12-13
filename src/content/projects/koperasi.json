@@ -1,5 +1,6 @@
 {
   "name": "Koperasi",
+  "image": "../../assets/projects/koperasi.png",
   "tagline": "Management system for savings and loan cooperatives.",
   "description": "Members, savings, loans and installments, with automatic journal entries, financial reports, and year-end closing.",
   "url": "https://koperasi.irvanmahendra.com",

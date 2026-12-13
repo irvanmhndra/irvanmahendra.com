@@ -1,9 +1,9 @@
 ---
 import Layout from '../layouts/Layout.astro'
-import { sortedProjects, statusLabel } from '../lib/content'
+import ProjectCard from '../components/ProjectCard.astro'
+import { sortedProjects } from '../lib/content'
 
 const projects = await sortedProjects()
-const where = (p: { url?: string; github?: string }) => (p.url ? new URL(p.url).host : p.github ? 'GitHub' : '')
 ---
 
 <Layout
@@ -18,19 +18,7 @@ const where = (p: { url?: string; github?: string }) => (p.url ? new URL(p.url).
 
     <ul class="projects">
       {projects.map((p) => (
-        <li>
-          <a class="project" href={p.data.url ?? p.data.github ?? '#'} target="_blank" rel="noopener noreferrer">
-            <div class="project-head">
-              <h2>{p.data.name}</h2>
-              <span class="host">{p.data.status === 'live' ? where(p.data) : statusLabel[p.data.status]}</span>
-            </div>
-            <p>{p.data.tagline}</p>
-            <p class="desc">{p.data.description}</p>
-            <ul class="tags" aria-label="Tech stack">
-              {p.data.stack.map((t) => <li>{t}</li>)}
-            </ul>
-          </a>
-        </li>
+        <li><ProjectCard project={p} detailed heading="h2" /></li>
       ))}
     </ul>
 

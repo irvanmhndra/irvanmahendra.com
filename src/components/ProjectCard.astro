@@ -1,0 +1,42 @@
+---
+import { Image } from 'astro:assets'
+import type { CollectionEntry } from 'astro:content'
+import { statusLabel } from '../lib/content'
+
+interface Props {
+  project: CollectionEntry<'projects'>
+  detailed?: boolean
+  heading?: 'h2' | 'h3'
+}
+
+const { project, detailed = false, heading: Heading = 'h3' } = Astro.props
+const p = project.data
+const href = p.url ?? p.github ?? '/projects'
+const where = p.status !== 'live' ? statusLabel[p.status] : p.url ? new URL(p.url).host : p.github ? 'GitHub' : ''
+---
+
+<a class="project" href={href} target="_blank" rel="noopener noreferrer">
+  {p.image && (
+    <Image
+      class="project-shot"
+      src={p.image}
+      alt={`Screenshot of ${p.name}`}
+      widths={[480, 720, 1080, 1440]}
+      sizes="(max-width: 760px) 100vw, 44rem"
+      loading="lazy"
+    />
+  )}
+  <div class="project-body">
+    <div class="project-head">
+      <Heading>{p.name}</Heading>
+      <span class="host">{where}</span>
+    </div>
+    <p>{p.tagline}</p>
+    {detailed && <p class="desc">{p.description}</p>}
+    {detailed && (
+      <ul class="tags" aria-label="Tech stack">
+        {p.stack.map((t) => <li>{t}</li>)}
+      </ul>
+    )}
+  </div>
+</a>

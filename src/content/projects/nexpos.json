@@ -1,5 +1,6 @@
 {
   "name": "Nexpos",
+  "image": "../../assets/projects/nexpos.png",
   "tagline": "Point-of-sale system for retail stores.",
   "description": "Sales, inventory, purchase orders, cashier shifts, and stock taking, with multi-branch support.",
   "url": "https://nexpos.irvanmahendra.com",

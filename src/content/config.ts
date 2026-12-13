@@ -14,8 +14,9 @@ const blog = defineCollection({
 
 const projects = defineCollection({
   type: 'data',
-  schema: z.object({
+  schema: ({ image }) => z.object({
     name: z.string(),
+    image: image().optional(),
     tagline: z.string(),
     description: z.string(),
     url: z.string().url().optional(),

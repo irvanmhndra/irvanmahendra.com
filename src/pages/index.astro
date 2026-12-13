@@ -1,5 +1,6 @@
 ---
 import Layout from '../layouts/Layout.astro'
+import ProjectCard from '../components/ProjectCard.astro'
 import { sortedPosts, sortedProjects, shortDate } from '../lib/content'
 
 const projects = (await sortedProjects()).filter((p) => p.data.featured).slice(0, 4)
@@ -71,7 +72,6 @@ const skills = [
   ['Infrastructure', 'Docker, Kong, Grafana, Prometheus, New Relic, Datadog'],
 ]
 
-const host = (url?: string) => (url ? new URL(url).host : '')
 ---
 
 <Layout title="Irvan Eksa Mahendra · Software Engineer">
@@ -128,17 +128,9 @@ const host = (url?: string) => (url ? new URL(url).host : '')
 
     <section class="section" aria-labelledby="projects">
       <h2 id="projects" class="section-title">Projects</h2>
-      <ul class="projects">
+      <ul class="projects projects--grid">
         {projects.map((p) => (
-          <li>
-            <a class="project" href={p.data.url ?? p.data.github ?? '/projects'} target="_blank" rel="noopener noreferrer">
-              <div class="project-head">
-                <h3>{p.data.name}</h3>
-                <span class="host">{host(p.data.url)}</span>
-              </div>
-              <p>{p.data.tagline}</p>
-            </a>
-          </li>
+          <li><ProjectCard project={p} /></li>
         ))}
       </ul>
       <div class="section-more-row">
