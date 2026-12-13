@@ -219,11 +219,6 @@ main {
   padding-block: clamp(3.5rem, 10vw, 7rem) clamp(3rem, 7vw, 5rem);
 }
 
-.intro-kicker {
-  margin: 0 0 1.75rem;
-  color: var(--ink-3);
-}
-
 .intro-title {
   font-size: clamp(2.6rem, 7.5vw, 5.25rem);
   line-height: 1.02;
@@ -290,10 +285,6 @@ main {
   color: var(--ink-3);
   text-transform: uppercase;
   letter-spacing: 0.08em;
-}
-
-.section-label span {
-  color: var(--accent);
 }
 
 .section-body > :first-child {

@@ -54,21 +54,17 @@ const toolbox = [
   ['Languages', 'Go, Ruby, Rust, TypeScript, SQL'],
   ['Frameworks', 'Rails, Echo, axum, React'],
   ['Data', 'PostgreSQL, MySQL, MongoDB, Redis'],
-  ['Running it', 'Docker, Kubernetes, nginx, AWS, Cloudflare, Grafana, Prometheus'],
+  ['Infrastructure', 'Docker, Kubernetes, nginx, AWS, Cloudflare, Grafana, Prometheus'],
 ]
 ---
 
-<Layout title="Irvan Eksa Mahendra · Backend engineer">
+<Layout title="Irvan Eksa Mahendra">
   <div class="wrap">
     <section class="intro" aria-labelledby="intro-title">
-      <p class="intro-kicker mono reveal">Backend engineer · Jakarta</p>
-      <h1 id="intro-title" class="intro-title reveal reveal-2">
-        I build systems that <em>quietly</em> work.
-      </h1>
+      <h1 id="intro-title" class="intro-title reveal reveal-2">Irvan Eksa Mahendra</h1>
       <p class="intro-body reveal reveal-3">
-        Five years on SaaS and marketplace backends, from day-one products to legacy code that
-        nobody wanted to touch. Days at Kawan Lama Group. Evenings building and running a handful of
-        small SaaS products for Indonesian businesses, on one server I look after myself.
+        Software engineer in Jakarta, at Kawan Lama Group and previously Mekari. On the side, I build and run a few
+        small SaaS products for Indonesian businesses.
       </p>
       <div class="intro-meta mono reveal reveal-3">
         <span class="muted"><span class="status-dot"></span>Not looking for new roles</span>
@@ -79,23 +75,21 @@ const toolbox = [
     </section>
 
     <section id="about" class="section" aria-labelledby="about-label">
-      <h2 id="about-label" class="section-label mono"><span>01</span> About</h2>
+      <h2 id="about-label" class="section-label mono">About</h2>
       <div class="section-body prose-block">
         <p>
-          I've worked on systems from zero to tens of thousands of users, and inherited codebases
-          that made me question everything I knew about software.
+          Five years of backend work on SaaS and marketplace products, from new builds to long-lived
+          legacy systems.
         </p>
         <p>
-          I like the hard, unglamorous problems: designing a system from scratch, making legacy
-          code behave, finding out why a query takes 12 seconds, or convincing a distributed system
-          to stay consistent when it really doesn't want to. I pick up whatever stack the problem
-          needs, but I do have opinions about clean abstractions and predictable infrastructure.
+          Most of what I do sits close to the data: schema design, migrations, query performance,
+          and keeping production predictable. I work mostly in Go and Ruby, and lately Rust.
         </p>
       </div>
     </section>
 
     <section id="work" class="section" aria-labelledby="work-label">
-      <h2 id="work-label" class="section-label mono"><span>02</span> Work</h2>
+      <h2 id="work-label" class="section-label mono">Work</h2>
       <div class="section-body">
         <ol class="rows">
           {projects.map((p, i) => (
@@ -115,12 +109,12 @@ const toolbox = [
             </li>
           ))}
         </ol>
-        <a href="/work" class="more-link mono">All work, with details →</a>
+        <a href="/work" class="more-link mono">All work →</a>
       </div>
     </section>
 
     <section id="experience" class="section" aria-labelledby="experience-label">
-      <h2 id="experience-label" class="section-label mono"><span>03</span> Experience</h2>
+      <h2 id="experience-label" class="section-label mono">Experience</h2>
       <div class="section-body">
         <ol class="rows">
           {experience.map((job) => (
@@ -141,7 +135,7 @@ const toolbox = [
     </section>
 
     <section id="writing" class="section" aria-labelledby="writing-label">
-      <h2 id="writing-label" class="section-label mono"><span>04</span> Writing</h2>
+      <h2 id="writing-label" class="section-label mono">Writing</h2>
       <div class="section-body">
         <ol class="rows">
           {posts.map((post) => (
@@ -153,12 +147,12 @@ const toolbox = [
             </li>
           ))}
         </ol>
-        <a href="/blog" class="more-link mono">Everything I've written →</a>
+        <a href="/blog" class="more-link mono">All writing →</a>
       </div>
     </section>
 
     <section id="toolbox" class="section" aria-labelledby="toolbox-label">
-      <h2 id="toolbox-label" class="section-label mono"><span>05</span> Toolbox</h2>
+      <h2 id="toolbox-label" class="section-label mono">Toolbox</h2>
       <dl class="section-body toolbox">
         {toolbox.map(([group, tools]) => (
           <>
@@ -170,13 +164,12 @@ const toolbox = [
     </section>
 
     <section id="contact" class="section" aria-labelledby="contact-label">
-      <h2 id="contact-label" class="section-label mono"><span>06</span> Contact</h2>
+      <h2 id="contact-label" class="section-label mono">Contact</h2>
       <div class="section-body">
         <p class="contact-line">
-          Want to talk about backend systems? <a href="mailto:irvan.mahendra77@gmail.com">Write to me.</a>
+          <a href="mailto:irvan.mahendra77@gmail.com">irvan.mahendra77@gmail.com</a>
         </p>
         <div class="contact-links mono">
-          <a href="mailto:irvan.mahendra77@gmail.com">irvan.mahendra77@gmail.com</a>
           <a href="https://github.com/irvanmhndra" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
           <a href="https://www.linkedin.com/in/irvanmhndra/" target="_blank" rel="noopener noreferrer">LinkedIn ↗</a>
         </div>
