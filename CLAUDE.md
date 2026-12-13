@@ -5,7 +5,7 @@ Personal portfolio and blog site.
 ## Stack
 - **Framework**: Astro 5 (fully static)
 - **Content**: MDX via `astro:content` (`src/content/blog/`)
-- **Styling**: Tailwind CSS v4 + custom CSS variables in `src/styles/global.css`
+- **Styling**: hand-written CSS in `src/styles/global.css` (Tailwind v4 only for its reset); fonts self-hosted via Fontsource (Newsreader, JetBrains Mono)
 - **Integrations**: `@astrojs/sitemap`, `@astrojs/rss`
 
 ## Commands
@@ -21,9 +21,12 @@ npm run preview  # preview production build
 - `src/pages/blog/[slug].astro` — article page
 - `src/layouts/Layout.astro` — base layout (SEO meta, dark mode FOUC prevention)
 - `src/styles/global.css` — all styles, CSS custom properties for light/dark theming
-- `src/components/ThemeToggle.astro` — light/dark toggle
-- `src/components/TechStack.astro` — tech stack icons (simple-icons)
-- `src/components/CompanyLogo.astro` — company logos with initials fallback
+- `src/pages/work.astro` — products, from `src/content/projects/*.json`
+- `src/components/SiteHeader.astro`, `SiteFooter.astro`, `ThemeToggle.astro` — shared chrome (rendered by the layout)
+- `src/lib/content.ts` — sorting and date helpers shared by the pages
+
+## Design
+Editorial and typographic on purpose: warm paper/ink palette with one accent (`--accent`), serif text, mono for metadata, left-aligned rows separated by rules. No cards, gradients, icon grids, or logo walls. Experience and the toolbox live as data at the top of `src/pages/index.astro`.
 
 ## Theming
 Light/dark via `data-theme` on `<html>`. Stored in `localStorage`, falls back to `prefers-color-scheme`. FOUC prevented by inline script in `<head>`.
@@ -40,7 +43,7 @@ tags: []
 featuredImage: '/blog-images/filename.jpg'  # optional
 ---
 ```
-Then commit and push to `master` — the host rebuilds automatically.
+Then open a PR to `main`; merging deploys it.
 
 ## Publishing
-Static site — all pages pre-rendered at build time. Push to `master` triggers a rebuild and deploy.
+Static site — all pages pre-rendered at build time. A push to `main` builds and copies `dist/` to the VPS (`.github/workflows/deploy.yml`); `ops/nginx.conf` is the nginx site.

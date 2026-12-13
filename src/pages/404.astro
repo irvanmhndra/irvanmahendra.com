@@ -2,18 +2,15 @@
 import Layout from '../layouts/Layout.astro'
 ---
 
-<Layout title="404 - Page Not Found | Irvan Eksa Mahendra">
-  <div class="not-found-page">
-    <div class="not-found-content">
-      <h1 class="not-found-heading">404</h1>
-      <h2 class="not-found-title">Page not found</h2>
-      <p class="not-found-desc">The page you're looking for doesn't exist.</p>
-      <a href="/" class="btn btn-primary">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>
-        </svg>
-        Back to Home
-      </a>
-    </div>
+<Layout title="Not found · Irvan Eksa Mahendra">
+  <div class="wrap">
+    <header class="page-head">
+      <p class="mono muted">404</p>
+      <h1 class="page-title">Nothing lives at this address.</h1>
+      <p class="page-lede">
+        The page may have moved, or the link was wrong. Try the <a href="/">home page</a> or the
+        <a href="/blog">writing</a>.
+      </p>
+    </header>
   </div>
 </Layout>

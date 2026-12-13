@@ -1,0 +1,18 @@
+---
+import ThemeToggle from './ThemeToggle.astro'
+
+const path = Astro.url.pathname
+const current = (prefix: string) => (path.startsWith(prefix) ? 'page' : undefined)
+---
+
+<header class="site-header">
+  <div class="wrap">
+    <a href="/" class="site-name">Irvan Eksa Mahendra</a>
+    <nav class="site-nav mono" aria-label="Main">
+      <a href="/work" aria-current={current('/work')}>Work</a>
+      <a href="/blog" aria-current={current('/blog')}>Writing</a>
+      <a href="/#contact">Contact</a>
+      <ThemeToggle />
+    </nav>
+  </div>
+</header>

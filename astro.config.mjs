@@ -6,6 +6,12 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   site: 'https://irvanmahendra.com',
   integrations: [mdx(), sitemap()],
+  markdown: {
+    // Both palettes are emitted; global.css switches to the dark one with the theme.
+    shikiConfig: {
+      themes: { light: 'github-light', dark: 'github-dark' },
+    },
+  },
   vite: {
     plugins: [tailwindcss()],
   },

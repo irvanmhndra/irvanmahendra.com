@@ -1,165 +1,83 @@
 ---
 import { getCollection } from 'astro:content'
-import { Image } from 'astro:assets'
 import Layout from '../../layouts/Layout.astro'
-import ThemeToggle from '../../components/ThemeToggle.astro'
-import avatar from '../../assets/avatar.png'
+import { longDate, shortDate } from '../../lib/content'
 
 export async function getStaticPaths() {
   const posts = await getCollection('blog')
-  return posts.map((post) => ({
-    params: { slug: post.slug },
-    props: { post },
-  }))
+  return posts.map((post) => ({ params: { slug: post.slug }, props: { post } }))
 }
 
 const { post } = Astro.props
 const { Content } = await post.render()
 
 const siteUrl = 'https://irvanmahendra.com'
+const author = { '@type': 'Person', name: 'Irvan Eksa Mahendra', url: siteUrl }
 const jsonLd = {
   '@context': 'https://schema.org',
   '@type': 'BlogPosting',
   headline: post.data.title,
   description: post.data.excerpt,
   datePublished: post.data.publishedAt.toISOString(),
-  author: {
-    '@type': 'Person',
-    name: 'Irvan Eksa Mahendra',
-    url: siteUrl,
-  },
-  publisher: {
-    '@type': 'Person',
-    name: 'Irvan Eksa Mahendra',
-    url: siteUrl,
-  },
+  author,
+  publisher: author,
   url: `${siteUrl}/blog/${post.slug}/`,
   ...(post.data.featuredImage && { image: `${siteUrl}${post.data.featuredImage}` }),
 }
 
-const allPosts = await getCollection('blog')
-const currentTags = new Set(post.data.tags)
-const suggestedPosts = allPosts
+// Three other posts, most shared tags first, then newest.
+const tags = new Set(post.data.tags)
+const related = (await getCollection('blog'))
   .filter((p) => p.slug !== post.slug)
-  .map((p) => {
-    const sharedTags = p.data.tags.filter((t) => currentTags.has(t)).length
-    return { post: p, sharedTags }
-  })
-  .sort((a, b) =>
-    b.sharedTags !== a.sharedTags
-      ? b.sharedTags - a.sharedTags
-      : b.post.data.publishedAt.getTime() - a.post.data.publishedAt.getTime()
-  )
+  .map((p) => ({ p, shared: p.data.tags.filter((t) => tags.has(t)).length }))
+  .sort((a, b) => b.shared - a.shared || b.p.data.publishedAt.getTime() - a.p.data.publishedAt.getTime())
   .slice(0, 3)
-  .map(({ post }) => post)
-
-function formatDate(date: Date) {
-  return date.toLocaleDateString('en-US', {
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-  })
-}
+  .map(({ p }) => p)
 ---
 
 <Layout
-  title={`${post.data.title} - Irvan Eksa Mahendra`}
+  title={`${post.data.title} · Irvan Eksa Mahendra`}
   description={post.data.excerpt}
   image={post.data.featuredImage}
 >
-  <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
-  <div class="medium-article-page">
+  <script slot="head" type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
 
-    <!-- Navbar -->
-    <nav class="medium-nav">
-      <a href="/blog" class="medium-nav-logo">Irvan Mahendra</a>
-      <div class="medium-nav-links">
-        <a href="/work">Work</a>
-        <a href="/blog">Blog</a>
-        <ThemeToggle />
+  <article class="article">
+    <header class="article-head">
+      <a href="/blog" class="article-back mono">← Writing</a>
+      <h1 class="article-title">{post.data.title}</h1>
+      {post.data.excerpt && <p class="article-lede">{post.data.excerpt}</p>}
+      <div class="article-meta mono">
+        <time datetime={post.data.publishedAt.toISOString()}>{longDate(post.data.publishedAt)}</time>
+        <span>{post.data.readingTime} min read</span>
+        {post.data.tags.length > 0 && <span>{post.data.tags.join(', ')}</span>}
       </div>
-    </nav>
+    </header>
 
-    <!-- Article -->
-    <main class="medium-article-main">
-      <article class="medium-article">
+    {post.data.featuredImage && (
+      <figure class="article-figure">
+        <img src={post.data.featuredImage} alt="" />
+      </figure>
+    )}
 
-        <!-- Title -->
-        <h1 class="article-title">{post.data.title}</h1>
+    <div class="prose-article">
+      <Content />
+    </div>
+  </article>
 
-        <!-- Subtitle / excerpt -->
-        {post.data.excerpt && (
-          <p class="article-subtitle">{post.data.excerpt}</p>
-        )}
-
-        <!-- Author row -->
-        <div class="article-author-row">
-          <Image src={avatar} alt="Irvan" width={44} height={44} class="article-author-avatar" loading="eager" />
-          <div class="article-author-info">
-            <span class="article-author-name">Irvan Eksa Mahendra</span>
-            <div class="article-author-meta">
-              <span>{formatDate(post.data.publishedAt)}</span>
-              <span class="feed-dot">·</span>
-              <span>{post.data.readingTime} min read</span>
-            </div>
-          </div>
-        </div>
-
-        <!-- Tags -->
-        {post.data.tags.length > 0 && (
-          <div class="article-tags">
-            {post.data.tags.map((tag) => (
-              <span class="article-tag">{tag}</span>
-            ))}
-          </div>
-        )}
-
-        <hr class="article-divider" />
-
-        <!-- Featured image -->
-        {post.data.featuredImage && (
-          <img
-            src={post.data.featuredImage}
-            alt={post.data.title}
-            class="article-featured-image"
-          />
-        )}
-
-        <!-- Body -->
-        <div class="medium-prose">
-          <Content />
-        </div>
-
-      </article>
-
-      <!-- More from -->
-      {suggestedPosts.length > 0 && (
-        <section class="more-from">
-          <div class="more-from-header">
-            <Image src={avatar} alt="Irvan" width={48} height={48} class="more-from-avatar" loading="lazy" />
-            <div>
-              <p class="more-from-label">More from</p>
-              <p class="more-from-author">Irvan Eksa Mahendra</p>
-            </div>
-          </div>
-          <div class="more-from-grid">
-            {suggestedPosts.map((p) => (
-              <a href={`/blog/${p.slug}`} class="more-from-card">
-                <div class="more-from-card-meta">
-                  {formatDate(p.data.publishedAt)}
-                  <span class="feed-dot">·</span>
-                  {p.data.readingTime} min read
-                </div>
-                <h3 class="more-from-card-title">{p.data.title}</h3>
-                {p.data.excerpt && (
-                  <p class="more-from-card-excerpt">{p.data.excerpt}</p>
-                )}
-              </a>
-            ))}
-          </div>
-        </section>
-      )}
-
-    </main>
-  </div>
+  {related.length > 0 && (
+    <aside class="article-foot" aria-labelledby="related-label">
+      <h2 id="related-label" class="mono">Read next</h2>
+      <ol class="rows">
+        {related.map((p) => (
+          <li class="row post-row">
+            <a href={`/blog/${p.slug}`}>
+              <span class="mono muted">{shortDate(p.data.publishedAt)}</span>
+              <h3 class="row-title">{p.data.title}</h3>
+            </a>
+          </li>
+        ))}
+      </ol>
+    </aside>
+  )}
 </Layout>

@@ -1,5 +1,10 @@
 ---
+import '@fontsource-variable/newsreader/opsz.css'
+import '@fontsource-variable/newsreader/opsz-italic.css'
+import '@fontsource-variable/jetbrains-mono/wght.css'
 import '../styles/global.css'
+import SiteHeader from '../components/SiteHeader.astro'
+import SiteFooter from '../components/SiteFooter.astro'
 
 interface Props {
   title: string
@@ -9,7 +14,7 @@ interface Props {
 
 const {
   title,
-  description = 'Passionate software engineer specializing in Go, Ruby on Rails, and scalable backend systems. Currently developing MekariSign at Mekari.',
+  description = 'Irvan Eksa Mahendra, backend engineer in Jakarta. Notes on databases, shipping, and building small SaaS products.',
   image = '/avatar.png',
 } = Astro.props
 
@@ -27,12 +32,11 @@ const ogImage = image.startsWith('http') ? image : `${siteUrl}${image}`
     <link rel="apple-touch-icon" href="/avatar.png" />
     <link rel="canonical" href={canonicalUrl} />
     <link rel="alternate" type="application/rss+xml" title="Irvan Mahendra's Blog" href="/rss.xml" />
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f5f1e8" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#151412" media="(prefers-color-scheme: dark)" />
     <title>{title}</title>
     <meta name="description" content={description} />
     <meta name="author" content="Irvan Eksa Mahendra" />
-    <meta name="keywords" content="software engineer, golang, ruby on rails, backend developer, mekari, digital signature" />
     <meta name="robots" content="index, follow" />
     <meta property="og:site_name" content="Irvan Mahendra" />
     <meta property="og:title" content={title} />
@@ -41,20 +45,30 @@ const ogImage = image.startsWith('http') ? image : `${siteUrl}${image}`
     <meta property="og:url" content={canonicalUrl} />
     <meta property="og:image" content={ogImage} />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:site" content="@irvanmahendra" />
     <meta name="twitter:title" content={title} />
     <meta name="twitter:description" content={description} />
     <meta name="twitter:image" content={ogImage} />
-    <!-- Prevent FOUC: apply theme before first paint, respecting OS preference -->
+    <!-- Apply the theme before first paint: stored choice, else the OS preference. -->
     <script is:inline>
       ;(function () {
-        const stored = localStorage.getItem('theme')
-        const theme = stored || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        let theme
+        try {
+          theme = localStorage.getItem('theme')
+        } catch (e) {}
+        if (theme !== 'light' && theme !== 'dark') {
+          theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        }
         document.documentElement.setAttribute('data-theme', theme)
       })()
     </script>
+    <slot name="head" />
   </head>
   <body>
-    <slot />
+    <a class="skip-link mono" href="#content">Skip to content</a>
+    <SiteHeader />
+    <main id="content">
+      <slot />
+    </main>
+    <SiteFooter />
   </body>
 </html>
