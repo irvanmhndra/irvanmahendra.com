@@ -16,7 +16,7 @@ const projects = await sortedProjects()
       <p>Products I build and maintain on my own, from backend to deployment.</p>
     </header>
 
-    <ul class="projects">
+    <ul class="projects projects--full">
       {projects.map((p) => (
         <li><ProjectCard project={p} detailed heading="h2" /></li>
       ))}

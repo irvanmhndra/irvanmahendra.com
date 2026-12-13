@@ -26,7 +26,7 @@ npm run preview  # preview production build
 - `src/lib/content.ts` — sorting and date helpers shared by the pages
 
 ## Design
-A plain, conventional engineer portfolio: Inter, neutral zinc greys, one centered column, blue only for links in posts. Keep the copy factual and short; no slogans. Experience and skills live as data at the top of `src/pages/index.astro`.
+A plain, conventional engineer portfolio: Inter, neutral zinc greys, one centered column (60rem; body text and articles capped at 44rem for reading), blue only for links in posts. Keep the copy factual and short; no slogans. Experience and skills live as data at the top of `src/pages/index.astro`.
 
 ## Theming
 Light/dark via `data-theme` on `<html>`. Stored in `localStorage`, falls back to `prefers-color-scheme`. FOUC prevented by inline script in `<head>`.

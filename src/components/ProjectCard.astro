@@ -22,7 +22,7 @@ const where = p.status !== 'live' ? statusLabel[p.status] : p.url ? new URL(p.ur
       src={p.image}
       alt={`Screenshot of ${p.name}`}
       widths={[480, 720, 1080, 1440]}
-      sizes="(max-width: 760px) 100vw, 44rem"
+      sizes="(max-width: 560px) 100vw, 30rem"
       loading="lazy"
     />
   )}
