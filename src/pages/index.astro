@@ -7,50 +7,68 @@ const posts = (await sortedPosts()).slice(0, 5)
 
 const experience = [
   {
-    company: 'Kawan Lama Group',
+    company: 'Ruparupa',
+    location: 'Jakarta',
     role: 'Software Engineer',
     period: 'Sep 2025 – Present',
     points: [
-      'Led the migration from Gitflow to trunk-based development across 8 teams and 62 services.',
-      'Designed the move from NGINX to a central Kong API gateway.',
-      'Ran zero-downtime schema migrations on large MySQL tables with pt-online-schema-change.',
-      'Set up Grafana and Prometheus alerting for core services.',
+      'Led the organization-wide migration from Gitflow to trunk-based development as the subject matter expert, designing the branching strategy and CI/CD changes across 8 engineering teams and 62 services.',
+      'Leading the product read rearchitecture: moving 31 services that query the Elasticsearch product index directly onto a single product API and search API, one service at a time behind feature flags with shadow comparison before cutover.',
+      'Leading the migration from NGINX and a premature BFF layer to Kong API Gateway, moving endpoints incrementally with weighted canary routing.',
+      'Designed and built centralized authentication for the microservices at the Kong API Gateway, using JWT access tokens and refresh tokens.',
+      'Introduced Sqitch to standardize schema-change management for a shared database of 727 tables used by 62 services.',
+      'Delivered zero-downtime schema migrations on large production tables with pt-online-schema-change, including widening the vouchers amount column to unblock a B2B deal with discounts of up to Rp 2 billion.',
+      'Improved observability and alerting with Grafana and Prometheus, and led incident post-mortems and root cause analyses.',
     ],
-    stack: ['Go', 'MySQL', 'MongoDB', 'Kong', 'Grafana'],
+    stack: ['Go', 'Echo', 'MySQL', 'MongoDB', 'Elasticsearch', 'Docker', 'Kong', 'Sqitch', 'Grafana', 'Prometheus', 'New Relic'],
   },
   {
     company: 'Mekari',
+    location: 'Jakarta',
     role: 'Software Engineer',
     period: 'Dec 2021 – Aug 2025',
     points: [
-      'Early backend engineer on Mekari Sign; built core APIs that grew to 50,000+ users in the first year.',
-      'Built subscription management: packages, quotas, and pricing.',
-      'Built user and workspace management, approval workflows, and role-based access control.',
-      'Migrated 25+ background jobs to Sidekiq and kept test coverage above 95% with RSpec.',
+      'Co-built the core backend APIs for Mekari Sign from scratch as one of the first engineers, onboarding 50,000+ users within its first 12 months.',
+      'Built a subscription management system (packages, quotas, pricing) that contributed to a 30% increase in paid-feature adoption.',
+      'Developed user and workspace management for 100+ companies, plus an approval workflow system that processed 1,000+ requests.',
+      'Implemented role-based access control with 5+ roles, and an access request system for document sharing.',
+      'Integrated the Talenta document template for cross-platform document generation.',
+      'Migrated 25+ legacy background jobs to Sidekiq with retries, and added Firebase push notifications with a <1% failure rate.',
+      'Improved API performance by removing N+1 queries and adding missing PostgreSQL indexes.',
+      'Practiced TDD with RSpec, keeping test coverage above 95%.',
     ],
-    stack: ['Ruby on Rails', 'PostgreSQL', 'Redis', 'Sidekiq'],
+    stack: ['Ruby on Rails', 'PostgreSQL', 'Redis', 'Sidekiq', 'RSpec', 'Datadog', 'Grafana'],
   },
   {
     company: 'Admedika (Telkom Group)',
+    location: 'Jakarta',
     role: 'Software Engineer',
     period: 'Dec 2020 – Nov 2021',
-    points: ['Built and maintained healthcare applications for insurers and healthcare providers.'],
-    stack: ['PHP', 'CodeIgniter', 'Oracle'],
+    points: [
+      'Developed and maintained healthcare applications used by insurance providers and third-party healthcare services.',
+      'Built and improved features with CodeIgniter and OracleDB, and fixed defects against business requirements.',
+    ],
+    stack: ['PHP', 'CodeIgniter', 'OracleDB'],
   },
   {
     company: 'AsiaCommerce',
+    location: 'Surabaya',
     role: 'Software Engineer',
     period: 'May 2020 – Nov 2020',
-    points: ['Built features for a B2B supply-chain marketplace.'],
-    stack: ['Laravel', 'Vue.js', 'MySQL'],
+    points: [
+      'Developed and maintained a supply-chain marketplace web application with Laravel and Vue.js.',
+      'Refactored legacy code for modularity and maintainability, and shipped new features from stakeholder requirements.',
+    ],
+    stack: ['Laravel', 'Vue.js', 'PHP', 'MySQL'],
   },
 ]
 
 const skills = [
-  ['Languages', 'Go, Ruby, Rust, TypeScript, SQL'],
-  ['Frameworks', 'Ruby on Rails, Echo, axum, React'],
-  ['Databases', 'PostgreSQL, MySQL, MongoDB, Redis'],
-  ['Infrastructure', 'Docker, Kubernetes, AWS, nginx, Grafana'],
+  ['Languages', 'Go, Ruby, JavaScript / TypeScript, PHP, Rust'],
+  ['Frameworks', 'Ruby on Rails, Sidekiq, Echo, React, Vue.js, Laravel'],
+  ['Databases', 'PostgreSQL, MySQL, MongoDB, Redis, Elasticsearch'],
+  ['Practices', 'RSpec, TDD, RESTful API design, CI/CD'],
+  ['Infrastructure', 'Docker, Kong, Grafana, Prometheus, New Relic, Datadog'],
 ]
 
 const host = (url?: string) => (url ? new URL(url).host : '')
@@ -60,10 +78,10 @@ const host = (url?: string) => (url ? new URL(url).host : '')
   <div class="wrap">
     <section class="hero">
       <h1>Irvan Eksa Mahendra</h1>
-      <p class="role">Software Engineer at Kawan Lama Group</p>
+      <p class="role">Software Engineer at Ruparupa</p>
       <p class="bio">
-        I'm a backend engineer based in Jakarta with 5 years of experience building SaaS and
-        e-commerce products. I mostly work with Go, Ruby on Rails, and PostgreSQL.
+        I'm a backend engineer based in Jakarta with 6+ years of experience building SaaS and
+        e-commerce products, mostly with Go and Ruby on Rails.
       </p>
       <p class="bio">
         Outside of work, I build and maintain a few SaaS products for small businesses in Indonesia.
@@ -75,13 +93,25 @@ const host = (url?: string) => (url ? new URL(url).host : '')
       </div>
     </section>
 
+    <section class="section" aria-labelledby="skills">
+      <h2 id="skills" class="section-title">Skills</h2>
+      <dl class="skills">
+        {skills.map(([group, items]) => (
+          <>
+            <dt>{group}</dt>
+            <dd>{items}</dd>
+          </>
+        ))}
+      </dl>
+    </section>
+
     <section class="section" aria-labelledby="experience">
       <h2 id="experience" class="section-title">Experience</h2>
       <ol class="jobs">
         {experience.map((job) => (
           <li>
             <div class="job-head">
-              <h3>{job.company}</h3>
+              <h3>{job.company} <span class="job-loc">· {job.location}</span></h3>
               <span class="date">{job.period}</span>
             </div>
             <p class="job-role">{job.role}</p>
@@ -129,18 +159,6 @@ const host = (url?: string) => (url ? new URL(url).host : '')
         ))}
       </ul>
       <a href="/blog" class="section-more">All posts →</a>
-    </section>
-
-    <section class="section" aria-labelledby="skills">
-      <h2 id="skills" class="section-title">Skills</h2>
-      <dl class="skills">
-        {skills.map(([group, items]) => (
-          <>
-            <dt>{group}</dt>
-            <dd>{items}</dd>
-          </>
-        ))}
-      </dl>
     </section>
   </div>
 </Layout>

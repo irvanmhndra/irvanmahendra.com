@@ -693,3 +693,8 @@ a {
     margin-bottom: 0.75rem;
   }
 }
+
+.job-loc {
+  font-weight: 400;
+  color: var(--fg-3);
+}
