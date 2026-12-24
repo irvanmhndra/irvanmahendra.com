@@ -1,0 +1,817 @@
+---
+title: "Query Planners and Indexes: Why the Database Ignores Your Index"
+excerpt: "The same query on the same data took 298 seconds, and then 18 milliseconds. Nothing changed except what the database believed about its tables. I built a small query planner to see how it decides: statistics, cost estimates, join order. Then I checked its choices against every other plan, and did the same with Postgres."
+publishedAt: 2026-12-26T17:00:00Z
+readingTime: 15
+tags: ["databases", "query-planner", "indexes", "postgres"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Here's a join between two tables in Postgres, 1.2 million payments and 120,000 refunds, filtered to one day. Both have an index on the day. It took **298 seconds**.
+
+Then I ran `ANALYZE` on both tables, which changes no data and adds no index, and ran the query again. It took **18 milliseconds**.
+
+The data was the same, and so was the result. What changed is what Postgres *believed*. Before, it thought there was one payment on that day. There were 200,000. For one payment, its plan was perfect.
+
+SQL says what you want, not how to get it. Something has to turn that into steps, and there are always several ways to do it. That something is the **query planner**, and it decides by guessing.
+
+**The short version:** the planner lists the possible plans, estimates what each would cost, and runs the cheapest. The costs come from a simple price list: so much for a page, so much for a row. The number of rows comes from statistics, collected from a sample of the table. The price list is rarely the problem. The row counts are. When a query is suddenly slow, the first thing to look at is where the planner's guess and the real number drift apart, and `EXPLAIN ANALYZE` prints both.
+
+I built a small planner in Go to see how well this works: it collects statistics, prices scans and joins, and picks. I also built the part that a real database can't afford, which runs *every* plan and checks what the best one would have been. The code samples below are simplified from it, with a tab per language, and all four versions give identical results. The Postgres measurements are from version 18 on my laptop, with a table of 2 million orders, 256 MB, and without parallel workers.
+
+This is part 4 of a series on how databases work inside, after [storage engines](/blog/b-trees-and-lsm-trees), [the write-ahead log](/blog/write-ahead-log) and [MVCC](/blog/mvcc-and-isolation-levels).
+
+---
+
+## From SQL to a plan
+
+```mermaid
+flowchart LR
+  Q[SQL] --> P["Parse:<br/>is it valid?"] --> G["Plan:<br/>list the ways,<br/>price them"] --> E["Execute the<br/>cheapest"]
+  S[("Statistics,<br/>from a sample")] --> G
+```
+
+The planner never looks at the table itself. That would take as long as the query. It only sees a few hundred numbers per column, written down the last time somebody ran `ANALYZE`, which in Postgres usually happens automatically in the background.
+
+Let's start with the simplest decision it makes: one table, one condition.
+
+---
+
+## Three ways to read a table
+
+**Sequential scan.** Read every page, check every row. It sounds stupid, and it's often right: pages next to each other are the cheapest thing a disk can deliver.
+
+**Index scan.** Find the first match in the [B-tree](/blog/b-trees-and-lsm-trees), then follow the entries in order. Each entry points to a row, and the row is on some page of the table. The next entry may point to a completely different page.
+
+**Bitmap scan.** The compromise. Collect all the matching row positions from the index first, sort them by page, then read each page once, in order.
+
+```mermaid
+flowchart TB
+  subgraph I["Index scan: in the order of the index"]
+    direction LR
+    I1[page 812] --> I2[page 3] --> I3[page 540] --> I4["page 3, again"]
+  end
+  subgraph B["Bitmap scan: in the order of the table"]
+    direction LR
+    B1[page 3] --> B2[page 540] --> B3[page 812]
+  end
+  I ~~~ B
+```
+
+An index makes *finding* rows cheap. It doesn't make *fetching* them cheap. I made Postgres run the same query in all three ways, on `amount`, which is spread randomly over the table:
+
+| Rows that match | Index | Bitmap | Sequential | The planner picks |
+|---|---|---|---|---|
+| 0.01% | **0.05 ms** | 0.06 ms | 72 ms | bitmap |
+| 1% | **5.9 ms** | 8.6 ms | 94 ms | bitmap |
+| 3% | 90 ms | **34 ms** | 91 ms | bitmap |
+| 10% | 351 ms | **63 ms** | 106 ms | bitmap |
+| 30% | 1,049 ms | **132 ms** | 165 ms | bitmap |
+| 60% | 2,080 ms | **237 ms** | 241 ms | sequential |
+
+At 3%, the plain index scan is no better than reading the whole table. At 60% it's almost nine times worse. So when the database ignores your index, it may be doing you a favour.
+
+Now the same with `created_at`. Orders are inserted in the order they're created, so the rows are stored in that order too:
+
+| Rows that match | Index | Bitmap | Sequential | The planner picks |
+|---|---|---|---|---|
+| 1% | 3.7 ms | **3.6 ms** | 91 ms | index |
+| 10% | **37 ms** | 38 ms | 115 ms | index |
+| 30% | **111 ms** | 114 ms | 166 ms | index |
+| 60% | 254 ms | **237 ms** | 245 ms | index |
+
+Same table, same kind of index, same number of rows. At 30%, one index scan takes 1,049 ms and the other 111 ms, because neighbours in the index are also neighbours in the table. That property is called **correlation**, and the planner keeps a number for it per column.
+
+---
+
+## The price list
+
+The planner doesn't predict milliseconds. It adds up prices in a made-up unit, where reading one page in sequence costs 1. In Postgres, a page at a random place costs 4, handling a row 0.01, and so on.
+
+<CodeTabs>
+
+```go
+// The price of a page and of a row. These are Postgres's defaults.
+const (
+	seqPage    = 1.0
+	randomPage = 4.0
+	cpuRow     = 0.01
+	cpuEntry   = 0.005
+	cpuCheck   = 0.0025
+)
+
+// Cheapest prices three ways to read a share (sel) of a table.
+// corr is 1 when the rows are stored in the order of the index.
+func Cheapest(pages, rows, sel, corr float64) (string, [3]float64) {
+	m := sel * rows // rows found
+	seq := pages*seqPage + rows*(cpuRow+cpuCheck)
+
+	index := randomPage + m/350*seqPage + m*cpuEntry
+	touched := math.Min(pages, 2*pages*m/(2*pages+m))
+	worst := touched * randomPage // every row somewhere else
+	best := randomPage + sel*pages*seqPage
+	plain := index + m*cpuRow + worst + corr*corr*(best-worst)
+
+	// Bitmap: sort the row numbers first, then read the pages in order.
+	// The more pages, the closer to a sequential read.
+	page := randomPage - (randomPage-seqPage)*math.Sqrt(touched/pages)
+	bitmap := index + m*(cpuRow+cpuCheck) + touched*page
+
+	costs := [3]float64{seq, plain, bitmap}
+	name := "seq"
+	if plain < seq && plain <= bitmap {
+		name = "index"
+	} else if bitmap < seq {
+		name = "bitmap"
+	}
+	return name, costs
+}
+```
+
+```ts
+// The price of a page and of a row. These are Postgres's defaults.
+const SEQ_PAGE = 1.0;
+const RANDOM_PAGE = 4.0;
+const CPU_ROW = 0.01;
+const CPU_ENTRY = 0.005;
+const CPU_CHECK = 0.0025;
+
+/**
+ * Prices three ways to read a share (sel) of a table.
+ * corr is 1 when the rows are stored in the order of the index.
+ */
+function cheapest(pages: number, rows: number, sel: number, corr: number) {
+  const m = sel * rows; // rows found
+  const seq = pages * SEQ_PAGE + rows * (CPU_ROW + CPU_CHECK);
+
+  const start = RANDOM_PAGE + (m / 350) * SEQ_PAGE + m * CPU_ENTRY;
+  const touched = Math.min(pages, (2 * pages * m) / (2 * pages + m));
+  const worst = touched * RANDOM_PAGE; // every row somewhere else
+  const best = RANDOM_PAGE + sel * pages * SEQ_PAGE;
+  const index = start + m * CPU_ROW + worst + corr * corr * (best - worst);
+
+  // Bitmap: sort the row numbers first, then read the pages in order.
+  // The more pages, the closer to a sequential read.
+  const saved = (RANDOM_PAGE - SEQ_PAGE) * Math.sqrt(touched / pages);
+  const bitmap =
+    start + m * (CPU_ROW + CPU_CHECK) + touched * (RANDOM_PAGE - saved);
+
+  const costs = { seq, index, bitmap };
+  const name = Object.entries(costs).sort((a, b) => a[1] - b[1])[0]![0];
+  return { name, costs };
+}
+```
+
+```rust
+// The price of a page and of a row. These are Postgres's defaults.
+const SEQ_PAGE: f64 = 1.0;
+const RANDOM_PAGE: f64 = 4.0;
+const CPU_ROW: f64 = 0.01;
+const CPU_ENTRY: f64 = 0.005;
+const CPU_CHECK: f64 = 0.0025;
+
+/// Prices three ways to read a share (sel) of a table.
+/// corr is 1 when the rows are stored in the order of the index.
+fn cheapest(
+    pages: f64,
+    rows: f64,
+    sel: f64,
+    corr: f64,
+) -> (&'static str, [f64; 3]) {
+    let m = sel * rows; // rows found
+    let seq = pages * SEQ_PAGE + rows * (CPU_ROW + CPU_CHECK);
+
+    let start = RANDOM_PAGE + m / 350.0 * SEQ_PAGE + m * CPU_ENTRY;
+    let touched = pages.min(2.0 * pages * m / (2.0 * pages + m));
+    let worst = touched * RANDOM_PAGE; // every row somewhere else
+    let best = RANDOM_PAGE + sel * pages * SEQ_PAGE;
+    let index = start + m * CPU_ROW + worst + corr * corr * (best - worst);
+
+    // Bitmap: sort the row numbers first, then read the pages in order.
+    // The more pages, the closer to a sequential read.
+    let saved = (RANDOM_PAGE - SEQ_PAGE) * (touched / pages).sqrt();
+    let bitmap =
+        start + m * (CPU_ROW + CPU_CHECK) + touched * (RANDOM_PAGE - saved);
+
+    let name = if index < seq && index <= bitmap {
+        "index"
+    } else if bitmap < seq {
+        "bitmap"
+    } else {
+        "seq"
+    };
+    (name, [seq, index, bitmap])
+}
+```
+
+```ruby
+# The price of a page and of a row. These are Postgres's defaults.
+SEQ_PAGE = 1.0
+RANDOM_PAGE = 4.0
+CPU_ROW = 0.01
+CPU_ENTRY = 0.005
+CPU_CHECK = 0.0025
+
+# Prices three ways to read a share (sel) of a table.
+# corr is 1 when the rows are stored in the order of the index.
+def cheapest(pages, rows, sel, corr)
+  m = sel * rows # rows found
+  seq = pages * SEQ_PAGE + rows * (CPU_ROW + CPU_CHECK)
+
+  start = RANDOM_PAGE + m / 350 * SEQ_PAGE + m * CPU_ENTRY
+  touched = [ pages, 2 * pages * m / (2 * pages + m) ].min
+  worst = touched * RANDOM_PAGE # every row somewhere else
+  best = RANDOM_PAGE + sel * pages * SEQ_PAGE
+  index = start + m * CPU_ROW + worst + corr**2 * (best - worst)
+
+  # Bitmap: sort the row numbers first, then read the pages in order.
+  # The more pages, the closer to a sequential read.
+  page = RANDOM_PAGE - (RANDOM_PAGE - SEQ_PAGE) * Math.sqrt(touched / pages)
+  bitmap = start + m * (CPU_ROW + CPU_CHECK) + touched * page
+
+  costs = { index:, bitmap:, seq: }
+  [ costs.min_by { |_, cost| cost }.first, costs ]
+end
+```
+
+</CodeTabs>
+
+The whole trade-off is in there. A sequential scan costs the same whatever you look for. An index scan pays per page it touches, and without correlation nearly every row is on another page. A bitmap scan pays a bit extra per row, and its price per page falls the more pages it needs, because reading most of a table in order is nearly a sequential read.
+
+The 4 deserves a comment. It was chosen with spinning disks in mind, where a random read is far more than four times as expensive, but most of them are served from memory. On an SSD the difference is much smaller, so many people set `random_page_cost` to 1.1. In my table, 1.1 moved the smallest queries from bitmap to index, which was right, and changed nothing else. It's worth setting on an SSD, but it isn't magic.
+
+---
+
+## Statistics: how many rows will that be?
+
+Every price needs a number of rows. To get it, `ANALYZE` reads a sample, 30,000 rows by default, whatever the size of the table. For each column it keeps:
+
+- **the most common values**, up to 100, with the share of each,
+- **a histogram** of the rest: 101 boundaries that cut it into 100 parts with equally many rows,
+- **how many different values** there are,
+- **the correlation** from before.
+
+```mermaid
+flowchart TB
+  Q["Which share of rows has<br/>5 ≤ value ≤ 24?"] --> C["Common values in the range:<br/>7 has 10% of the rows"]
+  Q --> H["Histogram: 0 · 10 · 20 · 40 · 100<br/>half of the first part, all of the second,<br/>a quarter of the third"]
+  C --> R["10% + 85% × 1.75 / 4<br/>= 47%"]
+  H --> R
+```
+
+<CodeTabs>
+
+```go
+// Stats is what the planner knows about one column.
+type Stats struct {
+	Common   []Share // the most common values, and their share of the rows
+	Bounds   []int64 // the other values, cut into parts of equal size
+	Distinct float64
+}
+
+type Share struct {
+	Value int64
+	Part  float64
+}
+
+// Selectivity estimates the share of rows with lo <= value <= hi.
+func (s Stats) Selectivity(lo, hi int64) float64 {
+	common, hit, exact := 0.0, 0.0, false
+	for _, c := range s.Common {
+		common += c.Part
+		if lo <= c.Value && c.Value <= hi {
+			hit += c.Part
+			exact = lo == hi
+		}
+	}
+	rest := 1 - common
+	if exact {
+		return hit
+	}
+	if lo == hi { // not a common value: an equal share of the rest
+		return rest / (s.Distinct - float64(len(s.Common)))
+	}
+	return hit + rest*(s.below(hi+1)-s.below(lo))
+}
+
+// below is the part of the histogram under v. Within a bucket, it
+// assumes that the values are spread evenly.
+func (s Stats) below(v int64) float64 {
+	n := len(s.Bounds) - 1
+	for i := range n {
+		lo, hi := s.Bounds[i], s.Bounds[i+1]
+		if v <= lo {
+			return float64(i) / float64(n)
+		}
+		if v < hi {
+			inside := float64(v-lo) / float64(hi-lo)
+			return (float64(i) + inside) / float64(n)
+		}
+	}
+	return 1
+}
+```
+
+```ts
+/** What the planner knows about one column. */
+interface Stats {
+  common: { value: number; part: number }[]; // and their share of the rows
+  bounds: number[]; // the other values, cut into parts of equal size
+  distinct: number;
+}
+
+/** Estimates the share of rows with lo <= value <= hi. */
+function selectivity(s: Stats, lo: number, hi: number): number {
+  const rest = 1 - s.common.reduce((sum, c) => sum + c.part, 0);
+  const hits = s.common.filter((c) => lo <= c.value && c.value <= hi);
+  const hit = hits.reduce((sum, c) => sum + c.part, 0);
+
+  if (lo === hi && hits.length > 0) return hit;
+  // Not a common value: an equal share of the rest.
+  if (lo === hi) return rest / (s.distinct - s.common.length);
+  return hit + rest * (below(s.bounds, hi + 1) - below(s.bounds, lo));
+}
+
+/**
+ * The part of the histogram under v. Within a bucket, it assumes that
+ * the values are spread evenly.
+ */
+function below(bounds: number[], v: number): number {
+  const n = bounds.length - 1;
+  for (let i = 0; i < n; i++) {
+    const [lo, hi] = [bounds[i]!, bounds[i + 1]!];
+    if (v <= lo) return i / n;
+    if (v < hi) return (i + (v - lo) / (hi - lo)) / n;
+  }
+  return 1;
+}
+```
+
+```rust
+/// What the planner knows about one column.
+struct Stats {
+    /// The most common values, and their share of the rows.
+    common: Vec<(i64, f64)>,
+    /// The other values, cut into parts of equal size.
+    bounds: Vec<i64>,
+    distinct: f64,
+}
+
+impl Stats {
+    /// Estimates the share of rows with lo <= value <= hi.
+    fn selectivity(&self, lo: i64, hi: i64) -> f64 {
+        let rest = 1.0 - self.common.iter().map(|c| c.1).sum::<f64>();
+        let hits = self.common.iter().filter(|c| (lo..=hi).contains(&c.0));
+        let hit: f64 = hits.map(|c| c.1).sum();
+
+        if lo == hi && hit > 0.0 {
+            return hit;
+        }
+        if lo == hi {
+            // Not a common value: an equal share of the rest.
+            return rest / (self.distinct - self.common.len() as f64);
+        }
+        hit + rest * (self.below(hi + 1) - self.below(lo))
+    }
+
+    /// The part of the histogram under v. Within a bucket, it assumes
+    /// that the values are spread evenly.
+    fn below(&self, v: i64) -> f64 {
+        let n = (self.bounds.len() - 1) as f64;
+        for (i, b) in self.bounds.windows(2).enumerate() {
+            let (lo, hi) = (b[0], b[1]);
+            if v <= lo {
+                return i as f64 / n;
+            }
+            if v < hi {
+                let inside = (v - lo) as f64 / (hi - lo) as f64;
+                return (i as f64 + inside) / n;
+            }
+        }
+        1.0
+    }
+}
+```
+
+```ruby
+# What the planner knows about one column:
+#   common    the most common values, and their share of the rows
+#   bounds    the other values, cut into parts of equal size
+Stats = Data.define(:common, :bounds, :distinct) do
+  # Estimates the share of rows with lo <= value <= hi.
+  def selectivity(lo, hi)
+    rest = 1 - common.values.sum
+    hits = common.select { |value, _| value.between?(lo, hi) }
+
+    return hits.values.sum if lo == hi && hits.any?
+    # Not a common value: an equal share of the rest.
+    return rest / (distinct - common.size) if lo == hi
+
+    hits.values.sum + rest * (below(hi + 1) - below(lo))
+  end
+
+  private
+
+  # The part of the histogram under v. Within a bucket, it assumes that
+  # the values are spread evenly.
+  def below(v)
+    n = bounds.size - 1
+    bounds.each_cons(2).with_index do |(lo, hi), i|
+      return i.fdiv(n) if v <= lo
+      return (i + (v - lo).fdiv(hi - lo)) / n if v < hi
+    end
+    1.0
+  end
+end
+```
+
+```sql
+-- What Postgres knows about a column. ANALYZE fills it from a sample.
+SELECT n_distinct, correlation,
+       most_common_vals, most_common_freqs, histogram_bounds
+FROM pg_stats
+WHERE tablename = 'orders' AND attname = 'status';
+```
+
+</CodeTabs>
+
+For `status`, Postgres found that 90% of the orders are done, 8% open and 2% failed. That's why the same query can get a different plan for a different value: for `failed` the index helps, for `done` it doesn't.
+
+A histogram has limits. Within a part, everything is assumed to be spread evenly, so an estimate can be off by about one part, 1% of the table. For big ranges that's nothing. For a very narrow one, it can be the difference between 300 and 500 rows. Usually, that doesn't change the plan.
+
+---
+
+## Joins: the order is everything
+
+With several tables, there's a new question: which first? Take orders, customers, cities and products, and ask for the orders of customers in one small area. The condition leaves 20 customers.
+
+Join orders with products first, and you build 2 million rows, to throw nearly all of them away in the next step. Start with the 20 customers, and no step ever has more than 400.
+
+```mermaid
+flowchart TB
+  subgraph Bad["2,000,800 rows in between"]
+    direction LR
+    A1["orders ⋈ products<br/>2,000,000"] --> A2["⋈ customers<br/>400"] --> A3["⋈ cities<br/>400"]
+  end
+  subgraph Good["820 rows in between"]
+    direction LR
+    B1["customers ⋈ cities<br/>20"] --> B2["⋈ orders<br/>400"] --> B3["⋈ products<br/>400"]
+  end
+  Bad ~~~ Good
+```
+
+You can write the tables in any order in the SQL. For inner joins, the planner reorders them.
+
+But how many orders are there? With 4 tables, up to 24. With 10, over 3.6 million. Trying them all is out of the question, and there's a neat way around it, from IBM's System R in the 1970s: **however you joined the first three tables, adding the fourth costs the same.** So for each *set* of tables, only the cheapest plan is worth remembering. Ten tables have 3.6 million orders, but only 1,023 sets.
+
+<CodeTabs>
+
+```go
+// Join says how many pairs of rows match: one in Distinct.
+type Join struct {
+	A, B     int
+	Distinct float64
+}
+
+type Plan struct {
+	Order []int
+	Cost  float64 // rows produced by all steps together
+	Rows  float64
+}
+
+// BestOrder finds the cheapest order to join all tables. rows[t] is the
+// estimated size of table t after its own conditions.
+func BestOrder(rows []float64, joins []Join) Plan {
+	best := make([]*Plan, 1<<len(rows)) // the best plan per set of tables
+	for t := range rows {
+		best[1<<t] = &Plan{[]int{t}, 0, rows[t]}
+	}
+	for set, p := range best {
+		if p == nil {
+			continue // these tables have no condition that connects them
+		}
+		for t := range rows {
+			if set&(1<<t) != 0 {
+				continue
+			}
+			out, connected := p.Rows*rows[t], false
+			for _, j := range joins {
+				if j.A == t && set&(1<<j.B) != 0 ||
+					j.B == t && set&(1<<j.A) != 0 {
+					out, connected = out/j.Distinct, true
+				}
+			}
+			if !connected {
+				continue
+			}
+			next := set | 1<<t
+			cost := p.Cost + out
+			if best[next] == nil || cost < best[next].Cost {
+				order := append(slices.Clone(p.Order), t)
+				best[next] = &Plan{order, cost, out}
+			}
+		}
+	}
+	return *best[len(best)-1]
+}
+```
+
+```ts
+/** How many pairs of rows match: one in `distinct`. */
+interface Join {
+  a: number;
+  b: number;
+  distinct: number;
+}
+
+interface Plan {
+  order: number[];
+  cost: number; // rows produced by all steps together
+  rows: number;
+}
+
+/**
+ * Finds the cheapest order to join all tables. rows[t] is the estimated
+ * size of table t after its own conditions.
+ */
+function bestOrder(rows: number[], joins: Join[]): Plan {
+  const best = new Map<number, Plan>(); // the best plan per set of tables
+  rows.forEach((r, t) => best.set(1 << t, { order: [t], cost: 0, rows: r }));
+
+  for (let set = 1; set < 1 << rows.length; set++) {
+    const p = best.get(set);
+    if (!p) continue; // no condition connects these tables
+
+    rows.forEach((r, t) => {
+      if (set & (1 << t)) return;
+      const on = joins.filter(
+        (j) =>
+          (j.a === t && set & (1 << j.b)) || (j.b === t && set & (1 << j.a)),
+      );
+      if (on.length === 0) return;
+
+      const out = on.reduce((n, j) => n / j.distinct, p.rows * r);
+      const cost = p.cost + out;
+      const next = set | (1 << t);
+      const old = best.get(next);
+      if (!old || cost < old.cost) {
+        best.set(next, { order: [...p.order, t], cost, rows: out });
+      }
+    });
+  }
+  return best.get((1 << rows.length) - 1)!;
+}
+```
+
+```rust
+/// How many pairs of rows match: one in `distinct`.
+struct Join {
+    a: usize,
+    b: usize,
+    distinct: f64,
+}
+
+#[derive(Clone)]
+struct Plan {
+    order: Vec<usize>,
+    /// Rows produced by all steps together.
+    cost: f64,
+    rows: f64,
+}
+
+/// Finds the cheapest order to join all tables. rows[t] is the estimated
+/// size of table t after its own conditions.
+fn best_order(rows: &[f64], joins: &[Join]) -> Option<Plan> {
+    // The best plan per set of tables.
+    let mut best: Vec<Option<Plan>> = vec![None; 1 << rows.len()];
+    for (t, &rows) in rows.iter().enumerate() {
+        best[1 << t] = Some(Plan { order: vec![t], cost: 0.0, rows });
+    }
+    for set in 1..best.len() {
+        // None: no condition connects these tables.
+        let Some(p) = best[set].clone() else { continue };
+        let has = |t: usize| set & (1 << t) != 0;
+
+        for t in (0..rows.len()).filter(|&t| !has(t)) {
+            let on: Vec<&Join> = joins
+                .iter()
+                .filter(|j| j.a == t && has(j.b) || j.b == t && has(j.a))
+                .collect();
+            if on.is_empty() {
+                continue;
+            }
+            let pairs = p.rows * rows[t];
+            let out = on.iter().fold(pairs, |n, j| n / j.distinct);
+            let cost = p.cost + out;
+            let slot = &mut best[set | 1 << t];
+            if slot.as_ref().is_none_or(|old| cost < old.cost) {
+                let order = [&p.order[..], &[t]].concat();
+                *slot = Some(Plan { order, cost, rows: out });
+            }
+        }
+    }
+    best.pop()?
+}
+```
+
+```ruby
+# How many pairs of rows match: one in `distinct`.
+Join = Data.define(:a, :b, :distinct)
+# cost: rows produced by all steps together
+Plan = Data.define(:order, :cost, :rows)
+
+# Finds the cheapest order to join all tables. rows[t] is the estimated
+# size of table t after its own conditions.
+def best_order(rows, joins)
+  best = {} # the best plan per set of tables
+  rows.each_with_index { |r, t| best[1 << t] = Plan.new([ t ], 0, r) }
+
+  (1...(1 << rows.size)).each do |set|
+    plan = best[set] or next # no condition connects these tables
+
+    rows.each_index.reject { |t| set[t] == 1 }.each do |t|
+      on = joins.select do |j|
+        (j.a == t && set[j.b] == 1) || (j.b == t && set[j.a] == 1)
+      end
+      next if on.empty?
+
+      out = on.reduce(plan.rows * rows[t]) { |n, j| n / j.distinct }
+      cost = plan.cost + out
+      old = best[set | 1 << t]
+      next if old && old.cost <= cost
+
+      best[set | 1 << t] = Plan.new([ *plan.order, t ], cost, out)
+    end
+  end
+  best[(1 << rows.size) - 1]
+end
+```
+
+</CodeTabs>
+
+This one counts the rows of every step as the cost, which is crude, and already avoids most disasters. A real planner also prices each way to do a join:
+
+- **Nested loop:** for each row on the left, look up its partners on the right. Great for a few rows with an index, terrible for many.
+- **Hash join:** put one side in a hash table, then run the other side past it. Good for many rows.
+- **Merge join:** walk two sorted lists side by side. Good if they're already sorted, for example by an index.
+
+Postgres also considers joining two joined pairs with each other, which my version doesn't. And from 12 tables on, even the sets become too many, so it switches to a genetic algorithm that looks for a *good* plan instead of the best.
+
+---
+
+## How good are the guesses?
+
+In a real database you only see the plan that was chosen. In mine, I can run all of them. I generated 200,000 orders with uneven data, let the planner pick a plan for random queries, and then ran every alternative and added up what each really cost:
+
+| Queries | Within 10% of the best plan | Total cost, best = 1 | Worst single query |
+|---|---|---|---|
+| 1,000 ranges on a random column | 100% | 1.00 | |
+| 1,000 ranges on a column in row order | 100% | 1.00 | |
+| 300 joins of four tables | 99.3% | 1.00 | 1.8× |
+
+For comparison: always using a sequential scan would have cost 2.4 times as much on the random column, and always using the index would have cost 2.4 times as much too. You can't replace the decision with a rule.
+
+One caveat: my executor charges the same prices that the planner uses. So this tests the row estimates, not whether a random read really costs 4. Within that limit, a 30,000-row sample and some multiplication go a long way.
+
+Then I added a second year of orders, and didn't run `ANALYZE`. The queries ask about the new year. The planner's histogram ends at the last day of the old one, so it expects about one row:
+
+| 300 joins on the new year | Within 10% of the best plan | Total cost, best = 1 | Worst single query |
+|---|---|---|---|
+| old statistics | **0%** | 2.78 | 11.0× |
+| after `ANALYZE` | 95.3% | 1.03 | 4.5× |
+
+Not one good plan out of 300. The algorithm is the same, and so are the prices. Only the row counts were wrong.
+
+---
+
+## 298 seconds
+
+That's exactly what happened to the query at the start. I loaded a new day of payments and refunds, with automatic `ANALYZE` turned off for the test, and asked for that day right away. Shortened, the plan was:
+
+```text
+Nested Loop                           expected 1 row
+  -> Index Scan on payments           expected 1, got 200,000
+  -> Index Scan on refunds            expected 4, got 20,000
+                                      ... and ran 200,000 times
+```
+
+For one payment, a nested loop is ideal: read all refunds of the day, once, and compare. For 200,000 payments, it read the 20,000 refunds of that day 200,000 times. That's 4 billion rows. After `ANALYZE`, Postgres expected 201,040 payments, chose a hash join, and read each side once.
+
+```mermaid
+flowchart LR
+  W["The guess:<br/>1 row"] --> N["Nested loop<br/>looks cheapest"] --> X["Really 200,000 rows:<br/>298 s"]
+  R["The guess:<br/>201,040 rows"] --> H["Hash join<br/>looks cheapest"] --> Y["Really 200,000 rows:<br/>18 ms"]
+```
+
+Normally, autovacuum runs `ANALYZE` when about 10% of a table has changed. On a large table that can take a while, and the newest day is precisely what people ask about. So after a bulk load, run `ANALYZE` yourself. It only reads a sample, so it's quick.
+
+Notice the shape of the mistake, too. Guessing too *many* rows gives you a plan that's somewhat slower than needed. Guessing too *few* gives you a nested loop, where the work on one side is multiplied by the rows on the other.
+
+---
+
+## Two more ways to fool it
+
+**Columns that depend on each other.** I asked for the orders in `city-42` with zip code 425. One in 100 orders is in that city, one in 1,000 has that zip, so the planner multiplies: 20 rows. But every order with that zip code is in that city. There were 2,007.
+
+The planner treats conditions as independent because it only knows single columns. You can tell it otherwise:
+
+<CodeTabs>
+
+```sql
+-- Tell Postgres that two columns depend on each other.
+CREATE STATISTICS orders_city_zip (dependencies) ON city, zip FROM orders;
+ANALYZE orders;
+```
+
+</CodeTabs>
+
+After that, it expected 1,993. Alone on one table, that mistake didn't cost anything here. As the first step of a join, a guess that's 100 times too low is how you get a nested loop.
+
+**`ORDER BY … LIMIT`.** I marked 3,000 of the oldest orders as refunded, and asked for the 10 newest of those. There was an index on `status` and one on `created_at`. Postgres chose the second: walk back from the newest order and stop after ten refunded ones. With refunds spread evenly over the table, that would be quick. But all of them were at the far end, so it walked through nearly the whole table: **240 ms**, for a plan it had priced at 361, less than a hundredth of a full scan. With one index on `(status, created_at)`, it took **0.01 ms**.
+
+This one is nasty because it works fine for `status = 'done'`, and `LIMIT 10` looks harmless.
+
+---
+
+## Indexes that get used
+
+Most of the time, the fix isn't to argue with the planner. It's to give it a better option.
+
+<CodeTabs>
+
+```sql
+-- One customer's orders since a date: the = column first, the range last.
+CREATE INDEX ON orders (customer_id, created_at);
+
+-- The same, with amount stored in the index: no visit to the table.
+CREATE INDEX ON orders (customer_id, created_at) INCLUDE (amount);
+
+-- Only the rows that anybody asks for.
+CREATE INDEX ON orders (created_at) WHERE status = 'failed';
+```
+
+</CodeTabs>
+
+**The order of columns matters.** An index on two columns is sorted by the first, and by the second only within equal values of the first. Like a phone book: sorted by last name, then first name. Great for finding everyone called Santoso, useless for finding everyone called Budi. For one customer's orders since November, I measured:
+
+| Index | Pages read | Time |
+|---|---|---|
+| `(created_at, customer_id)` | 960 | 3.19 ms |
+| `(customer_id)` | 25 | 0.01 ms |
+| `(customer_id, created_at)` | 6 | 0.01 ms |
+| `(customer_id, created_at) INCLUDE (amount)` | 4 | under 0.01 ms |
+
+The first and the third have the same columns, and one reads 160 times as many pages. The rule: columns you compare with `=` first, the range last.
+
+**A covering index** skips the table. If everything the query needs is in the index, there's nothing to fetch, and fetching was the expensive part. In Postgres it only works well on pages that vacuum has visited lately, because the index doesn't know which [row versions](/blog/mvcc-and-isolation-levels) you may see.
+
+**A partial index** only holds the rows you ask for. On `created_at`, the full index is 43 MB. For the 2% of orders that failed, it's 0.9 MB.
+
+**A function hides the column.** `WHERE (created_at AT TIME ZONE 'UTC')::date = '2026-06-01'` can't use an index on `created_at`, because the index is sorted by the time, not by the result of your function. It read all 32,787 pages, in 192 ms. Written as a range, `created_at >= '2026-06-01' AND created_at < '2026-06-02'`, it took 0.46 ms and 115 pages. If you can't rewrite the query, you can put an index on the expression itself.
+
+And every index has to be paid for on every write. Inserting 300,000 rows took 0.8 seconds without any index, 1.5 with three, and 2.7 with five. The index nobody uses costs as much as the one everybody needs. `pg_stat_user_indexes` shows how often each was used.
+
+---
+
+## How to read a slow plan
+
+Run `EXPLAIN (ANALYZE, BUFFERS)`. It executes the query, so be careful with an `UPDATE`. Then:
+
+```mermaid
+flowchart LR
+  A{"Expected and actual<br/>rows far apart?"} -->|yes| C["Fix the guess:<br/>ANALYZE, extended<br/>statistics"]
+  A -->|no| D{"Many rows read,<br/>few returned?"}
+  D -->|yes| E["Better option:<br/>an index that fits"]
+  D -->|no| F["It needs that<br/>many rows:<br/>ask for less"]
+```
+
+1. **Compare the row counts, from the inside out.** A wrong guess at the bottom makes everything above it wrong. A factor of two is normal. A factor of 100 is your problem.
+2. **Look at `loops`.** The times and rows of a step are per loop. A step that takes 0.05 ms and ran 200,000 times took 10 seconds.
+3. **Look for `Rows Removed by Filter`.** Those rows were fetched only to be thrown away. A better index wouldn't have touched them.
+4. **Look at the buffers, not only the time.** The time depends on what was in memory. The number of pages doesn't.
+
+---
+
+## Common questions
+
+**Can I force it to use my index?** Postgres has no hints built in, though there's an extension, `pg_hint_plan`. For an experiment, `SET enable_seqscan = off` makes sequential scans look very expensive, which shows what the alternative would have cost. Leave it out of production: a forced plan stays forced when the data has changed.
+
+**Why is it fast in development and slow in production?** With a hundred rows, everything fits in a page or two, and a sequential scan is right. You're not seeing the same plan. Test with a realistic amount of data, and realistic unevenness.
+
+**Why did the plan change overnight?** Because the statistics did, or the table grew past the point where two plans cost the same. The prices cross over smoothly, but the real cost doesn't if the guess behind it is wrong.
+
+**Do prepared statements matter?** They can. Postgres may switch to one generic plan for all values after five runs, if it doesn't look more expensive. For a column like `status`, the right plan for `failed` and for `done` isn't the same. `plan_cache_mode` controls it.
+
+---
+
+## Looking back
+
+The part of a planner that sounds clever is the search: the join orders, the sets of tables. In my version, that's about thirty lines, and in 300 random joins, brute force never found a cheaper plan. Cheaper *according to the estimates*, that is.
+
+So all the quality comes from a few hundred numbers per column. When they're right, a sample of 30,000 rows gets you within a few percent of perfect. When they're wrong, the same code goes from 18 milliseconds to 298 seconds, and is just as confident about it.
+
+Which is why the most useful habit is also the simplest: before adding an index, look at what the database expected, and what it got.
+
+Next in the series: replication. What happens when the data has to be on more than one machine, and they don't agree.
