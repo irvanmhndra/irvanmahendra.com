@@ -1,0 +1,756 @@
+---
+title: "Designing Raft: How Five Machines Agree Without a Boss"
+excerpt: "One machine can die, so you want five. But then they have to agree, while messages get lost and some of them are frozen. Terms, votes, a log that repairs itself, and the reads that quietly lie. I broke Raft's rules one at a time in a simulated network to see what each of them is for, and one of them never showed up missing in 800 runs."
+publishedAt: 2026-12-25T19:00:00Z
+readingTime: 16
+tags: ["system-design", "distributed-systems", "consensus", "raft"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Somewhere in most large systems there's a small question that must have exactly one answer. Which broker leads this partition? Who holds this lock? Which version of the settings is the current one?
+
+Put the answer on one machine, and it's gone when that machine dies. Put it on two, and they can disagree. Raft is a set of rules for a group of machines, usually five, that lets them agree on one list of commands, even when some of them are dead, slow or cut off. Kubernetes keeps its state in etcd, which uses Raft. CockroachDB uses it for the data itself.
+
+I built it in plain Ruby: the rules, the disk, the network, a small key-value store on top, and a simulator that treats all of it badly. This article explains the rules, and then does something I found more useful than any explanation: it removes them one at a time and looks at what breaks.
+
+**The short version:** one machine is the leader, and everybody writes through it. It sends each command to the others, and once *most* of them have it on their disks, it's final. When the leader goes silent, somebody else asks for votes, and only a machine that has everything final can win. Any two majorities of five share at least one machine, and that machine remembers. So there's never a second truth, and two of the five may be gone.
+
+The code samples are trimmed to what matters, with a tab per language. The Ruby tab follows the app's own code, without snapshots and the pre-vote. I ran 12,000 random steps through all four versions, and the votes and appends among them through the app's own node, too: the same answers everywhere. There's no SQL, because there's no database. This is what databases are built on.
+
+---
+
+## What it has to do
+
+- Keep a list of commands that's the same on all machines.
+- Carry on by itself when some of them die.
+- On top of the list: a key-value store with put, delete, and "change it only if it's still X".
+
+And how well:
+
+- **Strictly correct.** Every read sees every write that was confirmed before it. The word for that is *linearizable*.
+- **Two of five may fail.** They may be dead, slow or cut off.
+- **With three gone, say nothing** rather than something wrong.
+- **A new leader within about a second.**
+
+Left out: adding machines while it runs, and machines that lie. The second needs different algorithms.
+
+---
+
+## The numbers
+
+How many machines?
+
+| Machines | A majority | May fail |
+|---:|---:|---|
+| 1 | 1 | 0 |
+| 2 | 2 | 0, which is worse than one machine |
+| **3** | 2 | 1 |
+| 4 | 3 | 1, no better than three |
+| **5** | 3 | 2 |
+| 7 | 4 | 3, and every write waits for four |
+
+How long does a write take, roughly?
+
+| Step | One data center | Three regions |
+|---|---|---|
+| to the leader's disk | 0.1 to 4 ms | the same |
+| there and back, to the second fastest | 0.5 ms | 30 to 80 ms |
+| to their disks | 0.1 to 4 ms | the same |
+
+What follows:
+
+- **An odd number,** usually 3 or 5.
+- **More machines make it slower, never faster.** Raft is for being right, not for capacity.
+- **So put little into it:** who leads, settings, locks. Or run many small groups, each with a part of the data.
+
+---
+
+## The shape of it
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant L as leader, term 3
+    participant F1 as follower
+    participant F2 as follower
+    C->>L: put city = Bandung
+    Note over L: entry 41, term 3: to the disk first
+    L->>F1: entries after 40 (which was term 3)
+    L->>F2: entries after 40 (which was term 3)
+    F1-->>L: I have up to 41, on the disk
+    Note over L: 41 is on 2 of 3: final
+    L-->>C: ok
+    F2-->>L: I have up to 41
+```
+
+- The **log** is a numbered list of commands. Every machine applies them to its own store, in the same order, so all stores end up the same.
+- A **term** is a number that goes up with every election. It's a clock that counts leaders instead of seconds. Every message carries one, and whoever has the lower number is out of date.
+- **Committed** means final: most machines have the entry.
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Leader | puts commands in order, sends them out | half a second to a second of silence, then a new one |
+| Follower | keeps a copy, votes | nothing, as long as most are left |
+| Log on the disk | remembers entries across a crash | that machine must not return under its old name |
+| Vote on the disk | remembers whom it voted for | two leaders in one term |
+| Client | finds the leader, asks again with the same number | — |
+
+A machine is always in one of a few roles:
+
+```mermaid
+stateDiagram-v2
+    [*] --> follower
+    follower --> candidate : silence for a random while
+    candidate --> leader : most voted for me
+    candidate --> follower : somebody else won
+    candidate --> candidate : nobody won, try again
+    leader --> follower : saw a higher term, or most are silent
+```
+
+---
+
+## The API
+
+For clients:
+
+| Request | Fields | Answer |
+|---|---|---|
+| `write` | operation, key, value, **client, number** | the result, once it's final |
+| `read` | key | the value |
+| `status` | | role, term, how far |
+
+| Error | Means | What the client does |
+|---|---|---|
+| `not_leader` | with a hint who is | asks there |
+| `not_ready` | just elected | asks again in a moment |
+| `lost` | another leader came before it was final | sends it again |
+| `timeout` | **maybe** done | sends it again, with the same number |
+
+The client's number is what makes the last row safe. The store remembers the last answer it gave to each client, and the same number gets the same answer.
+
+Between the machines there are only a few messages: *vote for me*, *append these entries*, *I'm still here*, and *here's everything, you're too far behind*.
+
+---
+
+## The data model
+
+Each machine keeps three files:
+
+| File | What's in it | Written |
+|---|---|---|
+| `state` | the term, and whom I voted for in it | a new file, then renamed |
+| `log` | one line per entry: checksum, number, term, command | appended, or cut at the end |
+| `snapshot` | the whole store up to some entry | a new file, then renamed |
+
+```text
+base 2000 3
+8c1f02aa [2001, 3, {"op":"put","key":"city","value":"Bandung"}]
+19e0c4d1 [2002, 4, null]
+```
+
+What *isn't* saved is just as interesting. How far the log is final, and who leads, can both be forgotten: the leader says it again within moments. What must survive is a promise made to somebody else, which means votes and entries.
+
+---
+
+## Choosing a leader
+
+A follower that hears nothing for a while asks the others for their votes. Each machine votes once per term. That alone guarantees at most one leader per term, because two majorities would have to share a voter.
+
+There's one more condition, and it carries the whole algorithm: **a machine only votes for somebody whose log has everything its own has.**
+
+<CodeTabs>
+
+```go
+type VoteRequest struct{ Term, From, LastIndex, LastTerm int }
+
+// OnVote: somebody asks for a vote, and says how far its log goes.
+func (n *Node) OnVote(m VoteRequest) (term int, granted bool) {
+	if m.Term > n.Term { // a new term: nobody has my vote yet
+		n.Term, n.Vote = m.Term, nobody
+	}
+
+	// Only for somebody who has everything I have. A newer last term
+	// wins; with the same one, the longer log does.
+	upToDate := m.LastTerm > n.lastTerm() ||
+		m.LastTerm == n.lastTerm() && m.LastIndex >= n.lastIndex()
+	free := n.Vote == nobody || n.Vote == m.From
+	granted = m.Term == n.Term && free && upToDate
+
+	if granted {
+		n.Vote = m.From
+	}
+	n.persist() // on the disk before the answer leaves
+	return n.Term, granted
+}
+```
+
+```ts
+interface VoteRequest {
+  term: number; from: number; lastIndex: number; lastTerm: number
+}
+
+// Somebody asks for a vote, and says how far its log goes.
+export function onVote(node: Node, m: VoteRequest) {
+  if (m.term > node.term) { // a new term: nobody has my vote yet
+    node.term = m.term
+    node.vote = null
+  }
+
+  // Only for somebody who has everything I have. A newer last term wins;
+  // with the same one, the longer log does.
+  const mine = node.log.length - 1
+  const myTerm = node.log[mine].term
+  const upToDate = m.lastTerm > myTerm ||
+    (m.lastTerm === myTerm && m.lastIndex >= mine)
+  const free = node.vote === null || node.vote === m.from
+  const granted = m.term === node.term && free && upToDate
+
+  if (granted) node.vote = m.from
+  persist(node) // on the disk before the answer leaves
+  return { term: node.term, granted }
+}
+```
+
+```rust
+pub struct VoteRequest {
+    pub term: u64,
+    pub from: u32,
+    pub last_index: usize,
+    pub last_term: u64,
+}
+
+impl Node {
+    /// Somebody asks for a vote, and says how far its log goes.
+    pub fn on_vote(&mut self, m: &VoteRequest) -> (u64, bool) {
+        if m.term > self.term {
+            self.term = m.term; // a new term: nobody has my vote yet
+            self.vote = None;
+        }
+
+        // Only for somebody who has everything I have. A newer last term
+        // wins; with the same one, the longer log does.
+        let mine = (self.last_term(), self.last_index());
+        let up_to_date = (m.last_term, m.last_index) >= mine;
+        let free = self.vote.is_none_or(|id| id == m.from);
+        let granted = m.term == self.term && free && up_to_date;
+
+        if granted {
+            self.vote = Some(m.from);
+        }
+        self.persist(); // on the disk before the answer leaves
+        (self.term, granted)
+    }
+}
+```
+
+```ruby
+# Somebody asks for a vote, and says how far its log goes.
+def on_vote(message)
+  if message[:term] > @term # a new term: nobody has my vote yet
+    @term = message[:term]
+    @vote = nil
+  end
+
+  # Only for somebody who has everything I have. A newer last term wins;
+  # with the same one, the longer log does.
+  theirs = [message[:last_term], message[:last_index]]
+  up_to_date = (theirs <=> [last_term, last_index]) >= 0
+  free = @vote.nil? || @vote == message[:from]
+  granted = message[:term] == @term && free && up_to_date
+
+  @vote = message[:from] if granted
+  persist # on the disk before the answer leaves
+  { term: @term, granted: }
+end
+```
+
+</CodeTabs>
+
+Why does that work? Something final is on most machines. A winner needs votes from most machines. The two groups share at least one, and that one would have refused a candidate without the entry. So a new leader always has everything that's final, and never needs to ask around for it.
+
+```mermaid
+flowchart TB
+    E["entry 41 is final:<br/>machines 1, 2 and 3 have it"] --> S["machine 3 is<br/>in both groups"]
+    V["somebody wins with the votes<br/>of machines 3, 4 and 5"] --> S
+    S --> R["3 only votes for a log<br/>that has entry 41"]
+    R --> W["so the winner has it"]
+```
+
+### Measured: why the waiting time is random
+
+Each machine waits a *random* while before it asks for votes. I wanted to see how much that matters. In the simulator, I started 200 clusters of five machines with the random time, and 200 where all five wait equally long:
+
+| Waiting time | Clusters with a leader after 500 ticks | Median |
+|---|---:|---:|
+| random, 10 to 19 ticks | 200 of 200 | 15 ticks |
+| the same for all, 10 ticks | **0 of 200** | — |
+
+With equal times, all five ask at the same moment, everyone votes for themselves, and nobody wins. Then they all wait equally long, and do it again. Forever. (The simulated clocks run in perfect step here. Real ones drift a little, but counting on that is not a plan.)
+
+### Measured: the machine that comes back
+
+A machine behind a broken cable hears nothing, so it asks for votes, again and again, and raises its term each time. When the cable is fixed, it returns with a much higher term than everyone else. By the rules, the healthy leader steps down, for nothing.
+
+The cure is to ask first: *would* you vote for me? That question, the **pre-vote**, raises nobody's term. And whoever has heard from a leader lately says no.
+
+One follower cut off for 300 ticks, then back, 200 times:
+
+| | Healthy leader replaced | Term of the lost machine rose by |
+|---|---:|---:|
+| without pre-vote | 200 of 200 | 18 (median) |
+| with pre-vote | 0 of 200 | 0 |
+
+---
+
+## A log that repairs itself
+
+A leader died with entries that nobody else had. It comes back as a follower, and its log is wrong:
+
+```text
+             38  39  40  41  42
+leader        2   2   3   3   3     (terms)
+follower      2   2   2   2
+```
+
+The leader sends its entries along with the number and term of the one *right before* them. If the follower has something else there, it says no, and the leader tries further back.
+
+```mermaid
+sequenceDiagram
+    participant L as leader
+    participant F as follower
+    L->>F: what follows 42 (term 3)
+    F-->>L: no: I end at 41, try from 42
+    L->>F: what follows 41 (term 3)
+    F-->>L: no: I have term 2 there, try from 38
+    Note over L,F: back over a whole term at once,<br/>not entry by entry
+    L->>F: what follows 37 (term 1)
+    F-->>L: that fits
+    Note over F: cuts off its 40 and 41,<br/>takes the leader's
+```
+
+<CodeTabs>
+
+```go
+type AppendReply struct {
+	Success     bool
+	Match, Hint int
+}
+
+// OnAppend: the leader sends entries, and says what stands before them.
+func (n *Node) OnAppend(prev, prevTerm int, entries []Entry,
+	commit int) AppendReply {
+	if prev < n.Commit {
+		// Older than what is final here: nothing to learn from it.
+		return AppendReply{Success: true, Match: n.Commit}
+	}
+	if prev > n.lastIndex() || n.Log[prev].Term != prevTerm {
+		return AppendReply{Hint: n.hint(prev)}
+	}
+	for i, entry := range entries {
+		at := prev + 1 + i
+		if at <= n.lastIndex() && n.Log[at].Term == entry.Term {
+			continue
+		}
+		// Cut, then take the leader's.
+		n.Log = append(n.Log[:at:at], entries[i:]...)
+		break
+	}
+	lastNew := prev + len(entries)
+	n.Commit = max(n.Commit, min(commit, lastNew))
+	return AppendReply{Success: true, Match: lastNew}
+}
+
+// hint says where the leader should try next: before the whole term that
+// doesn't fit, instead of one entry at a time.
+func (n *Node) hint(prev int) int {
+	if prev > n.lastIndex() {
+		return n.lastIndex() + 1
+	}
+	index, wrong := prev, n.Log[prev].Term
+	for index-1 > n.Commit && n.Log[index-1].Term == wrong {
+		index--
+	}
+	return index
+}
+```
+
+```ts
+type AppendReply =
+  | { success: true; match: number }
+  | { success: false; hint: number }
+
+// The leader sends entries, and says what stands right before them.
+export function onAppend(
+  node: Node, prev: number, prevTerm: number,
+  entries: Entry[], commit: number,
+): AppendReply {
+  // Older than what is final here: nothing to learn from it.
+  if (prev < node.commit) return { success: true, match: node.commit }
+
+  // Beyond the end of the log, this is undefined, and doesn't fit either.
+  if (node.log[prev]?.term !== prevTerm) {
+    return { success: false, hint: hint(node, prev) }
+  }
+  for (const [i, entry] of entries.entries()) {
+    const at = prev + 1 + i
+    if (node.log[at]?.term === entry.term) continue
+
+    node.log.splice(at) // cut, then take the leader's
+    node.log.push(...entries.slice(i))
+    break
+  }
+  const lastNew = prev + entries.length
+  node.commit = Math.max(node.commit, Math.min(commit, lastNew))
+  return { success: true, match: lastNew }
+}
+
+// Where the leader should try next: before the whole term that doesn't
+// fit, instead of one entry at a time.
+function hint({ log, commit }: Node, prev: number): number {
+  if (prev >= log.length) return log.length
+  let index = prev
+  while (index - 1 > commit && log[index - 1].term === log[prev].term) {
+    index--
+  }
+  return index
+}
+```
+
+```rust
+pub enum Reply {
+    Match(usize),
+    TryAt(usize),
+}
+
+impl Node {
+    /// The leader sends entries, and says what stands before them.
+    pub fn on_append(&mut self, prev: usize, prev_term: u64,
+                     entries: &[Entry], commit: usize) -> Reply {
+        if prev < self.commit {
+            // Older than what is final here: nothing to learn from it.
+            return Reply::Match(self.commit);
+        }
+        if self.log.get(prev).is_none_or(|e| e.term != prev_term) {
+            return Reply::TryAt(self.hint(prev));
+        }
+        for (i, entry) in entries.iter().enumerate() {
+            let at = prev + 1 + i;
+            if self.log.get(at).is_some_and(|e| e.term == entry.term) {
+                continue;
+            }
+            self.log.truncate(at); // cut, then take the leader's
+            self.log.extend_from_slice(&entries[i..]);
+            break;
+        }
+        let last_new = prev + entries.len();
+        self.commit = self.commit.max(commit.min(last_new));
+        Reply::Match(last_new)
+    }
+
+    /// Where the leader should try next: before the whole term that
+    /// doesn't fit, instead of one entry at a time.
+    fn hint(&self, prev: usize) -> usize {
+        let Some(wrong) = self.log.get(prev) else {
+            return self.log.len();
+        };
+        let mut index = prev;
+        while index > self.commit + 1
+            && self.log[index - 1].term == wrong.term {
+            index -= 1;
+        }
+        index
+    }
+}
+```
+
+```ruby
+# The leader sends entries, and says what stands right before them.
+def on_append(prev, prev_term, entries, commit)
+  # Older than what is final here: nothing to learn from it.
+  return { success: true, match: @commit } if prev < @commit
+
+  if prev > last_index || term_at(prev) != prev_term
+    return { success: false, hint: hint(prev) }
+  end
+
+  entries.each_with_index do |entry, i|
+    at = prev + 1 + i
+    next if at <= last_index && term_at(at) == entry.term
+
+    @log = @log.first(at) + entries[i..] # cut, then take the leader's
+    break
+  end
+  last_new = prev + entries.size
+  @commit = [@commit, [commit, last_new].min].max
+  { success: true, match: last_new }
+end
+
+# Where the leader should try next: before the whole term that doesn't
+# fit, instead of one entry at a time.
+def hint(prev)
+  return last_index + 1 if prev > last_index
+
+  wrong = term_at(prev)
+  index = prev
+  index -= 1 while index - 1 > @commit && term_at(index - 1) == wrong
+  index
+end
+```
+
+</CodeTabs>
+
+This small check gives a strong guarantee. If two logs have an entry with the same number and the same term, then everything before it is the same, too.
+
+May the follower really throw away 40 and 41? Yes. If most machines had had them, this leader could never have been elected without them. So they weren't final, and nobody was told they were.
+
+---
+
+## When is it final?
+
+An entry is final when most machines have it. Sorting how far each one is and picking the right place gives that number. But there's a catch, and it's the most famous one in the paper:
+
+<CodeTabs>
+
+```go
+// MaybeCommit runs on the leader. match: how far each other one has the
+// log.
+func (n *Node) MaybeCommit(match []int) {
+	quorum := (len(match)+1)/2 + 1
+	// Sorted, this is the entry that most have, me included.
+	all := append([]int{n.lastIndex()}, match...)
+	slices.Sort(all)
+	mostHave := all[len(all)-quorum]
+
+	// And only if it's from my own term. An older one can be on most
+	// machines and still be replaced.
+	if mostHave > n.Commit && n.Log[mostHave].Term == n.Term {
+		n.Commit = mostHave
+	}
+}
+```
+
+```ts
+// On the leader. match: how far each of the others has the log.
+export function maybeCommit(node: Node, match: number[]): void {
+  const quorum = Math.floor((match.length + 1) / 2) + 1
+  // Sorted, this is the entry that most have, me included.
+  const all = [node.log.length - 1, ...match].sort((a, b) => a - b)
+  const mostHave = all[all.length - quorum]
+
+  // And only if it's from my own term. An older one can be on most
+  // machines and still be replaced.
+  if (mostHave > node.commit && node.log[mostHave].term === node.term) {
+    node.commit = mostHave
+  }
+}
+```
+
+```rust
+impl Node {
+    /// On the leader. `matched`: how far each other one has the log.
+    pub fn maybe_commit(&mut self, matched: &[usize]) {
+        let quorum = (matched.len() + 1) / 2 + 1;
+        // Sorted, this is the entry that most have, me included.
+        let mut all = matched.to_vec();
+        all.push(self.last_index());
+        all.sort_unstable();
+        let most_have = all[all.len() - quorum];
+
+        // And only if it's from my own term. An older one can be on most
+        // machines and still be replaced.
+        if most_have > self.commit && self.log[most_have].term == self.term {
+            self.commit = most_have;
+        }
+    }
+}
+```
+
+```ruby
+# On the leader. match: how far each of the others has the log.
+def maybe_commit(match)
+  quorum = (match.size + 1) / 2 + 1
+  # Sorted, this is the entry that most have, me included.
+  most_have = [last_index, *match].sort[-quorum]
+
+  # And only if it's from my own term. An older one can be on most
+  # machines and still be replaced.
+  return if most_have <= @commit || term_at(most_have) != @term
+
+  @commit = most_have
+end
+```
+
+</CodeTabs>
+
+An entry from an *older* term doesn't count, even if most machines have it. It can still be replaced:
+
+```mermaid
+flowchart TB
+    A["term 2: a leader writes entry 5<br/>on two machines, and dies"] --> B["term 3: another one writes a different<br/>entry 5, only on itself, and dies"]
+    B --> C["term 4: the first is leader again,<br/>and copies its old entry 5<br/>to a third machine"]
+    C --> D["on 3 of 5: final?"]
+    D --> E["it dies. The one from term 3 has the<br/>newer last term, so it can win"]
+    E --> F["and replaces entry 5 everywhere"]
+```
+
+So a leader only counts entries of its own term. As soon as one of those is final, everything before it is final as well. To have one right away, each new leader starts by writing an empty entry.
+
+---
+
+## Reads can lie
+
+A write needs a majority, so everybody is careful with writes. Reads look harmless: the leader has all the data, so why not simply answer?
+
+Because it may not be the leader any more. It's been cut off, the others have chosen a new one and accepted new writes, and it doesn't know yet. It would answer with yesterday's value, in full confidence.
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant O as old leader, cut off
+    participant N as new leader
+    C->>N: put city = Surabaya
+    N-->>C: ok
+    C->>O: read city
+    O->>O: am I still the leader? Ask most of the others.
+    Note over O: no answers: it must not reply
+    C->>N: read city
+    N->>N: most of them say yes
+    N-->>C: Surabaya
+```
+
+So for every read, the leader notes how far the log is final, asks the others "am I still your leader?", and answers only when most say yes. It costs a round trip, but no disk write. Many reads can share one.
+
+The app's demo has a switch that turns this off. A leader was cut off for five seconds while clients kept reading and writing, and a checker looked for reads that returned an old value. It found some on **12 of 12 keys**. The median read took 0.3 ms instead of 12.5, by the way. That's what makes the mistake so tempting.
+
+---
+
+## Taking the rules away, one at a time
+
+The rules live in one file, with no network, no clock and no threads. Messages go in, messages come out. That makes it possible to run five of them in a simulated network that loses, doubles, delays and splits, and that crashes machines before their disk had the data. The same seed always tells the same story.
+
+After every step, the simulator checks what must always hold: never two leaders in a term, never a different entry at the same place, no leader without everything final, no read that misses a finished write.
+
+I removed one rule at a time and ran it with 100 different seeds, 2,000 ticks each:
+
+| Rule removed | Runs that broke | What the simulator saw |
+|---|---:|---|
+| none | 0 of 100 | |
+| two machines are enough, instead of three of five | 95 of 100 | lost entries, two leaders in one term |
+| vote only for a log that has everything | 70 of 100 | a leader without final entries |
+| one vote per term | 53 of 100 | two leaders in one term |
+| ask the others before a read * | 50 of 100 | a read that missed a finished write |
+| the disk before the network ** | 6 of 100 | a leader without final entries |
+| count only entries of your own term | **0 of 800** | nothing |
+
+\* With all other rules in place, this one broke 0 of 100 runs. A leader that hears nothing from most others steps down by itself, and that happened to be quick enough. The number is from runs without that second safety net. With real processes, where a leader can freeze, I wouldn't count on it.
+
+\*\* With crashes made about 17 times more likely. At the normal rate it was 0 of 100. The untouched version passed 100 of 100 under both of these conditions.
+
+The last row is the one to think about. The rule is necessary, the paper proves it, and I ran 800 different seeds without it, half of them with many more crashes, and nothing failed. It needs a particular chain of three leaders who die at just the wrong moments. In this implementation it's even rarer, because a new leader sends its own empty entry right along with the old ones.
+
+So there's a separate test that builds the situation by hand, message by message. Random tests find what you didn't think of. They don't tell you that a rule is unnecessary.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Two leaders in one term | one vote per term, on the disk before the answer |
+| A new leader that lacks something | votes only for logs that have everything |
+| A log with wrong entries | the number and term of the entry before |
+| An old entry that looks final | only entries of the leader's own term count |
+| A leader that's cut off and answers reads | asking most of the others first |
+| A machine that returns and disturbs | the pre-vote |
+| All asking for votes at once | random waiting times |
+| A command sent twice | client and number, remembered in the store |
+| A crash while replacing the log | the log's first line names the snapshot it belongs to |
+
+---
+
+## When things break
+
+The demo with real processes: 8 clients, 12 keys, 5 machines, 20 seconds. My run:
+
+| Time | What happens |
+|---|---|
+| 2.0 s | the leader is killed; back at 4.0 s |
+| 5.5 s | the leader is cut off; healed at 8.5 s |
+| 10.0 s | the leader is frozen, wakes up at 12.0 s, and thinks it still leads |
+| 13.5 s | two machines are killed; back at 15.0 s |
+| 16.5 s | three are killed: too few to decide anything; back at 18.0 s |
+
+| Checked at the end | Result |
+|---|---|
+| operations answered | 5,962, none left without an answer |
+| every key behaved like a single register | yes |
+| all five machines | the same data, at entry 2,118 |
+| median write / read | 23.6 ms / 12.5 ms |
+| longest silence | 2.0 s, when only two machines were left |
+
+Two seconds of silence instead of a wrong answer. That's the deal.
+
+What I'd watch: how often leaders change, how far each follower is behind, how long the disk takes, and how many entries wait to be final.
+
+### What it costs
+
+Three machines as processes on one laptop, every write waiting for real disk writes:
+
+| | Per second | Median |
+|---|---:|---:|
+| writes, 1 client | 130 | 8.0 ms |
+| writes, 8 clients | 344 | 24.1 ms |
+| writes, 64 clients | 2,242 | 28.3 ms |
+| the same without waiting for the disk | 19,739 | 3.2 ms |
+| reads, 8 clients | 9,452 | 0.8 ms |
+| writes, 64 clients, **five** machines | 1,635 | 39.4 ms |
+
+A write waits for two disks one after the other: the leader's and a follower's. With more clients, many writes share one trip, as in [the stock exchange](/blog/designing-a-stock-exchange). And five machines are slower than three, as promised.
+
+---
+
+## Scaling further
+
+1. **Many small groups.** CockroachDB and TiKV run thousands of Raft groups, each with a small part of the data, and spread the leaders over all machines. That's how something that never gets faster with more machines ends up in fast databases.
+2. **Changing the members** while it runs, one at a time.
+3. **Reading without the round trip,** by trusting clocks for a short while. It's faster, and correct as long as the clocks behave.
+4. **Writing to the leader's disk while sending,** instead of before. The paper allows it.
+5. **Handing over the leadership** on purpose, before a restart.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| One leader | one order, and rules you can explain | everything goes through one machine |
+| Most must agree | never two truths | nothing works without a majority |
+| The disk before answering | a crash forgets nothing | two disk writes, one after the other |
+| Reads ask the others | never an old value | a round trip for each read |
+| Pre-vote | a returning machine doesn't disturb | one more round before an election |
+
+---
+
+## Questions you might get
+
+**Can there be two leaders?** At the same moment, yes: an old one that doesn't know it yet. In the same *term*, never. And the old one can't make anything final.
+
+**Raft or Paxos?** The same guarantees. Raft was designed to be easier to understand, with one strong leader.
+
+**Why not read from any follower?** It may be behind. If "a second old" is good enough, do it, and say so in the API.
+
+**Raft, or a store without a leader?** Raft when a wrong answer is worse than none: locks, money, who leads. [The other kind](/blog/designing-a-key-value-store) when no answer is worse than an old one: carts, likes, sessions.
+
+**A machine lost its disk. Can it come back?** Not under the same name. It has forgotten its votes and its entries, and others are counting on both. It has to join as a new machine.
+
+**How does Kafka use this?** For its controllers, which decide who leads which partition. [The records themselves](/blog/designing-kafka) are copied in a cheaper way, which works *because* a small group votes on who counts.
+
+---
+
+## Looking back
+
+The rules of Raft fit on a page. Knowing them is not the same as knowing which one protects against what, and taking them away one by one shows exactly that. The majority is what everybody remembers. But the vote that depends on the other log is what makes the majority *mean* something.
+
+And the row with zero stays with me. A system can run for a long time without a rule it needs, and every test is green. That's not something more testing fixes. Somebody has to know why the rule is there, and write that down next to the code.
