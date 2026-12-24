@@ -1,0 +1,1036 @@
+---
+title: "Designing Discord's Messages: Order, Gaps and Connections That Drop"
+excerpt: "Accepting a WebSocket is easy. The hard part of a chat system is making saved history and live delivery agree when connections drop, servers die and retries arrive twice. Numbers per channel, an outbox, and a client that refuses to skip, with a measured race where a global counter made a reader miss half the messages."
+publishedAt: 2026-12-25T01:00:00Z
+readingTime: 21
+tags: ["system-design", "postgres", "redis", "websockets"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A chat app looks like the simplest real-time system there is. Somebody types, everybody in the channel sees it. Open a WebSocket per user, push each message down every socket in the channel, done.
+
+That version works on a laptop and fails the moment it meets real phones. A train enters a tunnel and the socket dies for 40 seconds. A server is restarted during a deploy. A request times out, so the app sends the message again. Two people post at the same instant from two different servers. Each time, the question is the same: does everybody still see the same messages, in the same order, each one once?
+
+So the interesting part of "design Discord" isn't how to accept a WebSocket. It's how to make **saved history** and **live delivery** agree, when the live part can disappear at any moment.
+
+**The short version:** posting a message is one Postgres transaction. It locks the channel, takes the channel's next number, and saves the message together with a note "still to be announced" (an **outbox**). A worker announces it through Redis to every server, and each server pushes it down its open sockets. Live delivery may lose or repeat messages, and that's allowed: the numbers let a client notice a gap and fill it from history. I measured the alternative, one global counter for all messages, and a reader following it missed about half of 2,000 messages.
+
+This app is the one in the series written in Rust, so the tabs are the other way round from usual. The Rust tab is the app's own code, trimmed to what matters and type-checked inside the app. The Go, TypeScript and Ruby tabs are translations: the Go one ran against a real Postgres and Redis, the Ruby one against Postgres, and the TypeScript one is type-checked. The catch-up function gives the same output in all four. The SQL tab shows the tables and the statements the code sends, run against Postgres.
+
+---
+
+## What it has to do
+
+- Users create servers (Discord calls them **guilds**), with channels and roles: admins manage, members post, viewers read.
+- Post a message of up to 2,000 characters to a channel, and read its history.
+- Everyone online in the channel sees new messages live.
+- Somebody who was offline catches up, sees how many messages are unread, and finds the ones that @mention them.
+- Who's online, and who's typing.
+- Search a channel's history.
+
+And how well:
+
+- **An accepted message survives anything short of losing the database.** If the server said "saved", it's saved.
+- **Within a channel, everybody sees the same order.** Not "roughly by time": the same list.
+- **Sending twice is posting once.** Phones retry. A retry must not create a second message.
+- **Live delivery is best effort.** It can be late, repeated, or lost, as long as the client can always repair it.
+- **Presence and typing may be wrong for a while,** and may be lost entirely. Nobody minds if "Bob is typing…" vanishes.
+
+Left out: voice and video, attachments, editing and deleting, threads and direct messages. Editing in particular would change one of the design's key choices, and I'll come back to it.
+
+---
+
+## The numbers
+
+An illustrative workload, not Discord's real figures:
+
+| | Calculation | Result |
+|---|---|---:|
+| Messages | 10M daily users × 50 a day ÷ 86,400 s | ~5,800/s, ~29,000/s at peak |
+| Message data | 500M × 500 bytes | ~250 GB a day, ~91 TB a year |
+| Open connections | 2M at once × ~32 KiB each | ~61 GiB across the gateways |
+| Heartbeats | 2M connections ÷ every 20 s | ~100,000/s |
+| One message in a channel with 100,000 readers | 100,000 × 1 KiB | ~100 MB out |
+
+What follows:
+
+- **Writes aren't the hard number.** 29,000 inserts a second is a lot for one database, but it splits cleanly by channel.
+- **Connections and fan-out are.** Holding millions of sockets open, answering their heartbeats, and turning one message into 100,000 socket writes is what sizes the fleet.
+- **Heartbeats alone outnumber messages.** Anything done per heartbeat must be very cheap.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    C["clients"] -- "HTTP: post, history" --> S["servers<br/>API + gateway"]
+    S -- "WebSocket: events" --> C
+    S -- "post: one transaction" --> P[("Postgres<br/>messages, outbox")]
+    P -- "outbox rows, oldest first" --> W["publisher<br/>one at a time"]
+    W -- "PUBLISH" --> R[("Redis Pub/Sub")]
+    R -- "every server subscribes" --> S
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Postgres | the truth: messages, members, cursors, mentions, outbox | nothing can be posted or read |
+| Outbox publisher | announces saved messages, in order | messages are saved but nobody sees them live; they show up on the next catch-up |
+| Redis Pub/Sub | carries announcements to every server | no live delivery; history still works |
+| Redis keys | presence, rate limits | posting fails (no rate limit), presence is unknown |
+| Gateway | holds sockets, forwards events, sends heartbeats | its clients reconnect to another server |
+
+Every server runs all three roles: API, gateway and a publisher candidate. A database lock makes sure only one publisher works at a time. There's no separate broker to run.
+
+Writing and reading go different ways. Writes go over HTTP, because HTTP has status codes, retries and timeouts that everybody understands. The socket only carries what the server wants to tell the client. That split makes the socket disposable: if it dies, nothing that was being *sent* is lost.
+
+---
+
+## The API
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/channels/:id/messages` | `{body, client_nonce}` → `201`, or `200` for a retry, `409` if the nonce came with another body |
+| GET | `/channels/:id/messages` | `?after=<seq>` or `?before=<seq>`, `&limit=` (at most 100) |
+| PUT | `/channels/:id/read` | `{seq}`: "I've seen up to here" |
+| GET | `/channels/:id/search` | `?q=` |
+| GET | `/notifications` | my @mentions |
+| GET | `/gateway` | upgrade to a WebSocket |
+
+Events on the socket:
+
+| Event | Means |
+|---|---|
+| `ready` | you're connected; here is each channel's `last_seq` |
+| `message.created` | a new message, with its `seq` |
+| `heartbeat` | still here; here is `last_seq` again |
+| `typing`, `presence` | who's typing, who's online |
+| `resync_required` | I lost track; reconnect and catch up |
+
+Sequences and ids go out as strings, for the same reason as tweet ids: JavaScript numbers lose precision above 2⁵³.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    guilds ||--o{ members : has
+    guilds ||--o{ channels : has
+    channels ||--o{ messages : holds
+    channels ||--o{ read_cursors : "read up to"
+    messages ||--o{ notifications : mentions
+    channels {
+        uuid id PK
+        text name
+        bigint last_seq "the channel's counter"
+    }
+    messages {
+        uuid channel_id PK
+        bigint seq PK "1, 2, 3 in this channel"
+        uuid author_id
+        uuid client_nonce "unique with channel and author"
+        text body
+    }
+    read_cursors {
+        uuid channel_id PK
+        uuid user_id PK
+        bigint last_read_seq
+    }
+    members {
+        uuid guild_id PK
+        uuid user_id PK
+        text role "admin, member, viewer"
+    }
+    notifications {
+        bigint id PK
+        uuid user_id
+        uuid channel_id
+        bigint message_seq
+    }
+```
+
+| Key or index | The question it answers |
+|---|---|
+| `messages (channel_id, seq)`, primary key | "messages after 41", "messages before 100": history in both directions |
+| `messages (channel_id, author_id, client_nonce)`, unique | "did I already save this one?" |
+| `channels.last_seq` | "what's the newest number here?", and the lock that hands out the next |
+| `read_cursors (channel_id, user_id)` | "how far has this person read?" |
+| `notifications (user_id, id DESC)` | "my mentions, newest first" |
+| a GIN index on the message text | search |
+| Redis `presence:<user>` | which of my sessions sent a heartbeat lately |
+| Redis `rate:<user>` | how many messages this minute |
+
+### A number per channel
+
+How do you put messages in order? There are four common answers, and this choice shapes everything after it.
+
+| Order by | The problem |
+|---|---|
+| Time | two servers' clocks differ, and two messages can share a millisecond |
+| One counter for everything | every channel in the world waits for the same lock |
+| Snowflake-style ids | they sort, but 1007 after 1003 doesn't tell you if 1005 is missing |
+| **1, 2, 3 … in each channel** | each channel takes one post at a time |
+
+The last one buys three things at once:
+
+1. **An order everybody agrees on.** Number 42 is 42 for everybody.
+2. **A way to see a gap.** A client that has 41 and then gets 43 knows 42 is missing. With time-sorted ids it can't know.
+3. **Unread counts by subtraction.** The channel is at 50, I've read up to 42: eight unread. No counting rows.
+
+The price is in the first table: one channel can only take one post at a time. Discord itself uses Snowflake ids, and accepts less exact unread counts and gap detection, because its largest channels can't take a lock per post. For a design you can reason about end to end, per-channel numbers are the clearer choice, and I measured what they cost further down.
+
+The unread count is the payoff, so here it is in SQL. The cursor only moves forward, because two devices can report out of order:
+
+```sql
+CREATE TABLE read_cursors (
+  channel_id     uuid NOT NULL REFERENCES channels ON DELETE CASCADE,
+  user_id        uuid NOT NULL,
+  last_read_seq  bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (channel_id, user_id)
+);
+
+-- "I've seen up to 42." Two devices can report out of order: the
+-- cursor only ever moves forward.
+INSERT INTO read_cursors (channel_id, user_id, last_read_seq)
+VALUES ('7d1f0c4e-0000-4000-8000-000000000001',
+        '7d1f0c4e-0000-4000-8000-0000000000b1', 1)
+ON CONFLICT (channel_id, user_id) DO UPDATE
+SET last_read_seq = GREATEST(read_cursors.last_read_seq,
+                             EXCLUDED.last_read_seq);
+
+-- Unread messages: one subtraction, no counting.
+SELECT c.last_seq - coalesce(r.last_read_seq, 0) AS unread
+FROM channels c
+LEFT JOIN read_cursors r
+  ON r.channel_id = c.id
+ AND r.user_id = '7d1f0c4e-0000-4000-8000-0000000000b1'
+WHERE c.id = '7d1f0c4e-0000-4000-8000-000000000001';
+```
+
+This subtraction is exact only because messages can't be deleted. With deletes, "50 minus 42" would count messages that no longer exist. That's the design change editing and deleting would force.
+
+---
+
+## Posting a message
+
+Here's the whole path, from Alice's phone to Bob's:
+
+```mermaid
+sequenceDiagram
+    participant A as Alice
+    participant S as Server 1
+    participant P as Postgres
+    participant W as Publisher
+    participant R as Redis
+    participant G as Server 2
+    participant B as Bob
+    A->>S: POST message, client_nonce
+    S->>P: BEGIN, check role, lock the channel
+    S->>P: last_seq = 42, insert message 42, outbox row
+    S->>P: COMMIT
+    S-->>A: 201, seq 42
+    W->>P: oldest outbox rows
+    W->>R: PUBLISH message 42
+    R-->>S: message 42
+    R-->>G: message 42
+    G-->>B: message.created 42
+    W->>P: delete the outbox row, COMMIT
+```
+
+Alice's answer doesn't wait for Bob. Everything after her `201` can fail and be repeated without losing the message.
+
+Inside the transaction, in order:
+
+1. Check that Alice may post here. Her membership row is locked for sharing, so a role change waits until this post is done.
+2. **Lock the channel's row.** This is the channel's sequencer: the next post to this channel waits here.
+3. **Look for the nonce.** If this author already sent this nonce, return the saved message. If the body differs, it's a `409`: a nonce means "this exact message", not "any message".
+4. Check the rate limit, 60 messages a minute, in Redis.
+5. Add one to `last_seq`, insert the message with that number, and insert the outbox row.
+6. Commit, and answer `201`, or `200` for a retry.
+
+Step 3 sitting *after* the lock matters. Two copies of the same request, sent at the same moment, both wait at step 2. The first one saves. The second one gets the lock afterwards, finds the nonce, and returns the same message. No second number is taken. I sent the same nonce 20 times at once: one message was created, and the other 19 got it back.
+
+And because a failed transaction rolls back the counter too, there are no holes in the numbers. Number 43 exists if and only if 43 messages were accepted.
+
+<CodeTabs>
+
+```go
+// Send saves a message with the channel's next number. The same nonce
+// sent again returns the first message instead of a second one.
+func Send(ctx context.Context, db *sql.DB, channel, author,
+	nonce uuid.UUID, body string) (Message, bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return Message{}, false, err
+	}
+	defer tx.Rollback()
+
+	// One row lock is the channel's sequencer. It also makes a retry
+	// wait here until the first attempt is committed or gone.
+	_, err = tx.ExecContext(ctx,
+		`SELECT id FROM channels WHERE id = $1 FOR UPDATE`, channel)
+	if err != nil {
+		return Message{}, false, err
+	}
+
+	var m Message
+	err = tx.QueryRowContext(ctx, `
+		SELECT seq, body FROM messages
+		WHERE channel_id = $1 AND author_id = $2 AND client_nonce = $3`,
+		channel, author, nonce).Scan(&m.Seq, &m.Body)
+	if err == nil {
+		if m.Body != body {
+			return Message{}, false, ErrNonceReused // a 409
+		}
+		return m, false, tx.Commit() // a retry: same message, a 200
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Message{}, false, err
+	}
+
+	err = tx.QueryRowContext(ctx, `
+		UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1
+		RETURNING last_seq`, channel).Scan(&m.Seq)
+	if err != nil {
+		return Message{}, false, err
+	}
+	m.Body = body
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO messages (channel_id, seq, author_id, client_nonce, body)
+		VALUES ($1, $2, $3, $4, $5)`, channel, m.Seq, author, nonce, body)
+	if err != nil {
+		return Message{}, false, err
+	}
+	// The announcement is saved with the message: both or neither.
+	event, _ := json.Marshal(map[string]any{
+		"type": "message.created", "channel_id": channel, "seq": m.Seq})
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO outbox (payload) VALUES ($1)`, event)
+	if err != nil {
+		return Message{}, false, err
+	}
+	return m, true, tx.Commit()
+}
+```
+
+```ts
+// Saves a message with the channel's next number. The same nonce sent
+// again returns the first message instead of a second one.
+export async function send(
+  channel: string, author: string, nonce: string, body: string,
+): Promise<{ message: Message; created: boolean }> {
+  return transaction(async (tx) => {
+    // One row lock is the channel's sequencer. It also makes a retry
+    // wait here until the first attempt is committed or gone.
+    await tx.query(
+      'SELECT id FROM channels WHERE id = $1 FOR UPDATE', [channel])
+
+    const found = await tx.query<Message>(
+      `SELECT seq, body FROM messages
+       WHERE channel_id = $1 AND author_id = $2 AND client_nonce = $3`,
+      [channel, author, nonce])
+    const existing = found.rows[0]
+    if (existing) {
+      if (existing.body !== body) throw new NonceReused() // a 409
+      return { message: existing, created: false } // a retry: a 200
+    }
+
+    const { rows: [{ last_seq }] } = await tx.query<{ last_seq: string }>(
+      `UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1
+       RETURNING last_seq`, [channel])
+    await tx.query(
+      `INSERT INTO messages (channel_id, seq, author_id, client_nonce, body)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [channel, last_seq, author, nonce, body])
+    // The announcement is saved with the message: both or neither.
+    const event = { type: 'message.created', channel_id: channel,
+                    seq: last_seq }
+    await tx.query('INSERT INTO outbox (payload) VALUES ($1)', [event])
+    return { message: { seq: last_seq, body }, created: true }
+  })
+}
+```
+
+```rust
+pub async fn send(
+    State(state): State<AppState>,
+    Auth(user): Auth,
+    Path(channel): Path<Uuid>,
+    Json(input): Json<NewMessage>,
+) -> Result<(StatusCode, Json<ChatMessage>)> {
+    validate_text(&input.body, 2000)?;
+    let mut tx = state.db.begin().await?;
+    if channel_role(&mut tx, channel, user).await? == "viewer" {
+        return Err(ApiError::forbidden());
+    }
+    // One row lock is the channel sequencer. It also serializes nonce
+    // checks, so concurrent retries cannot allocate two numbers.
+    sqlx::query("SELECT id FROM channels WHERE id = $1 FOR UPDATE")
+        .bind(channel)
+        .fetch_one(&mut *tx)
+        .await?;
+    if let Some(existing) = sqlx::query_as::<_, ChatMessage>(
+        "SELECT * FROM messages
+         WHERE channel_id = $1 AND author_id = $2 AND client_nonce = $3",
+    )
+    .bind(channel)
+    .bind(user)
+    .bind(input.client_nonce)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        if existing.body != input.body {
+            return Err(ApiError(StatusCode::CONFLICT, "nonce reused"));
+        }
+        tx.commit().await?;
+        return Ok((StatusCode::OK, Json(existing))); // a retry
+    }
+    let seq: i64 = sqlx::query_scalar(
+        "UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1
+         RETURNING last_seq",
+    )
+    .bind(channel)
+    .fetch_one(&mut *tx)
+    .await?;
+    let message = sqlx::query_as::<_, ChatMessage>(
+        "INSERT INTO messages (channel_id, seq, author_id, client_nonce, body)
+         VALUES ($1, $2, $3, $4, $5) RETURNING *",
+    )
+    .bind(channel)
+    .bind(seq)
+    .bind(user)
+    .bind(input.client_nonce)
+    .bind(input.body)
+    .fetch_one(&mut *tx)
+    .await?;
+    // The announcement is saved with the message: both or neither.
+    let payload = json!({
+        "type": "message.created", "channel_id": channel, "message": message,
+    });
+    sqlx::query("INSERT INTO outbox (payload) VALUES ($1)")
+        .bind(payload)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(message)))
+}
+```
+
+```ruby
+# Saves a message with the channel's next number. The same nonce sent
+# again returns the first message instead of a second one.
+def send_message(channel_id, author_id, nonce, body)
+  DB.transaction do |tx|
+    # One row lock is the channel's sequencer. It also makes a retry
+    # wait here until the first attempt is committed or gone.
+    tx.exec_params("SELECT id FROM channels WHERE id = $1 FOR UPDATE",
+                   [channel_id])
+
+    existing = tx.exec_params(<<~SQL, [channel_id, author_id, nonce]).first
+      SELECT seq, body FROM messages
+      WHERE channel_id = $1 AND author_id = $2 AND client_nonce = $3
+    SQL
+    if existing
+      raise NonceReused if existing["body"] != body # a 409
+      next [existing, false]                       # a retry: a 200
+    end
+
+    seq = tx.exec_params(<<~SQL, [channel_id]).getvalue(0, 0)
+      UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1
+      RETURNING last_seq
+    SQL
+    tx.exec_params(<<~SQL, [channel_id, seq, author_id, nonce, body])
+      INSERT INTO messages (channel_id, seq, author_id, client_nonce, body)
+      VALUES ($1, $2, $3, $4, $5)
+    SQL
+    # The announcement is saved with the message: both or neither.
+    event = { type: "message.created", channel_id:, seq: }
+    tx.exec_params("INSERT INTO outbox (payload) VALUES ($1)",
+                   [event.to_json])
+    [{ "seq" => seq, "body" => body }, true]
+  end
+end
+```
+
+```sql
+CREATE TABLE channels (
+  id        uuid PRIMARY KEY,
+  name      text NOT NULL,
+  last_seq  bigint NOT NULL DEFAULT 0  -- the channel's own counter
+);
+
+CREATE TABLE messages (
+  channel_id    uuid NOT NULL REFERENCES channels ON DELETE CASCADE,
+  seq           bigint NOT NULL,
+  author_id     uuid NOT NULL,
+  client_nonce  uuid NOT NULL,  -- made by the app, once per message
+  body          text NOT NULL CHECK (char_length(body) BETWEEN 1 AND 2000),
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (channel_id, seq),               -- history, in order
+  UNIQUE (channel_id, author_id, client_nonce) -- a retry is one message
+);
+
+CREATE TABLE outbox (
+  id       bigserial PRIMARY KEY,
+  payload  jsonb NOT NULL  -- deleted once it has been published
+);
+
+-- One message, one transaction. Any server, any number of them.
+BEGIN;
+-- The channel's row is its sequencer: the next poster waits here.
+SELECT id FROM channels WHERE id = '7d1f0c4e-0000-4000-8000-000000000001'
+FOR UPDATE;
+
+-- Sent before? Then return that message, and stop.
+SELECT seq, body FROM messages
+WHERE channel_id = '7d1f0c4e-0000-4000-8000-000000000001'
+  AND author_id = '7d1f0c4e-0000-4000-8000-0000000000a1'
+  AND client_nonce = '7d1f0c4e-0000-4000-8000-0000000000f1';
+
+UPDATE channels SET last_seq = last_seq + 1
+WHERE id = '7d1f0c4e-0000-4000-8000-000000000001'
+RETURNING last_seq;
+
+INSERT INTO messages (channel_id, seq, author_id, client_nonce, body)
+VALUES ('7d1f0c4e-0000-4000-8000-000000000001', 1,
+        '7d1f0c4e-0000-4000-8000-0000000000a1',
+        '7d1f0c4e-0000-4000-8000-0000000000f1', 'hello');
+
+INSERT INTO outbox (payload) VALUES ('{"type": "message.created",
+  "channel_id": "7d1f0c4e-0000-4000-8000-000000000001", "seq": 1}');
+COMMIT;
+```
+
+</CodeTabs>
+
+The trimmed Rust version leaves out two things the real one does in the same transaction: saving @mentions for up to 20 people, and the Redis rate limit. One detail about that rate limit: it's counted in Redis, outside the transaction. A post that later fails still used up one of the minute's 60. That's fine for abuse control. It would not be fine for anything people pay for.
+
+---
+
+## Why one counter for everything goes wrong
+
+A global sequence, one counter shared by all messages like a `bigserial`, looks like the easy way to number things. It has no lock: each insert takes the next value and moves on. That's exactly the problem.
+
+Numbers are handed out when a transaction *asks* for one, but become visible when it *commits*. Those two orders can differ:
+
+```mermaid
+sequenceDiagram
+    participant T1 as Writer 1
+    participant P as Postgres
+    participant T2 as Writer 2
+    participant C as Client (seen up to 40)
+    T1->>P: insert: gets 41
+    T2->>P: insert: gets 42
+    T2->>P: COMMIT
+    C->>P: messages after 40?
+    P-->>C: 42 (41 isn't committed yet)
+    Note over C: remembers: seen up to 42
+    T1->>P: COMMIT
+    Note over C: asks for "after 42" from now on.<br/>41 is never seen.
+```
+
+The client did nothing wrong. It asked for "everything after the newest I have", and got an honest answer. Message 41 just wasn't visible yet, and by the time it was, the client had moved past it.
+
+I measured it. Eight writers posted 250 messages each into one table, while a reader kept asking "what's after the newest I've seen?" and moved its cursor forward. With the global sequence, each writer waited up to half a millisecond between inserting and committing, as a real request does while it writes the rest of its rows. With the channel lock, writers just called the send function above.
+
+| Numbering | Messages the reader never saw, of 2,000 |
+|---|---:|
+| global sequence, two runs | 1,033 and 944 |
+| channel lock | 0 |
+
+Half the messages, gone from the reader's point of view, without a single error anywhere. With the channel lock, number 42 can't commit before 41, because 42's transaction can't even start numbering until 41's has committed and let go of the lock. Commit order and number order are the same thing.
+
+### What the lock costs
+
+The same lock makes a busy channel a queue. I measured 8 writers posting 200 messages each, straight to Postgres from Go, on my laptop:
+
+| | Messages a second, two runs |
+|---|---:|
+| all 8 in one channel | 3,089 and 3,048 |
+| each in its own channel | 9,812 and 8,620 |
+
+About three times slower in one hot channel. The app's own load script, through HTTP with a Python client, showed the same shape: about 1,070 against 2,260 a second. Either way, a single channel taking 3,000 posts a second is far more than any human conversation. The limit bites for bots and enormous public channels, and that's where Discord's choice of Snowflake ids comes from.
+
+---
+
+## The outbox
+
+Why not just publish to Redis right after the commit? Because the server can die between the two:
+
+```mermaid
+flowchart LR
+    A[COMMIT the message] --> B{server dies here?}
+    B -- "no" --> C[PUBLISH to Redis]
+    B -- "yes" --> D["saved, never announced:<br/>nobody online sees it"]
+```
+
+The message is in the history, so it isn't lost. But nobody online sees it until something else makes their client look. The **outbox** closes that hole: the announcement is a row, saved in the same transaction as the message. Either both exist or neither does. A publisher then reads the outbox in order, publishes, and deletes what it published.
+
+<CodeTabs>
+
+```go
+// PublishBatch announces up to 100 saved messages, oldest first. Every
+// server runs it in a loop; the lock lets one of them work at a time,
+// so messages leave in the order they were saved.
+func PublishBatch(ctx context.Context, db *sql.DB, rdb *redis.Client) (
+	int, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var elected bool
+	err = tx.QueryRowContext(ctx,
+		`SELECT pg_try_advisory_xact_lock(8099, 1)`).Scan(&elected)
+	if err != nil || !elected {
+		return 0, err // another server is publishing
+	}
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, payload FROM outbox ORDER BY id LIMIT 100`)
+	if err != nil {
+		return 0, err
+	}
+	type event struct {
+		id      int64
+		payload string
+	}
+	var batch []event
+	for rows.Next() {
+		var e event
+		if err := rows.Scan(&e.id, &e.payload); err != nil {
+			return 0, err
+		}
+		batch = append(batch, e)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	for _, e := range batch {
+		err := rdb.Publish(ctx, "discord:events", e.payload).Err()
+		if err != nil {
+			return 0, err // nothing is deleted: the batch is tried again
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM outbox WHERE id = $1`, e.id)
+		if err != nil {
+			return 0, err
+		}
+	}
+	// A crash here, after PUBLISH and before COMMIT, sends the batch
+	// again. Clients recognise (channel, seq) and show it once.
+	return len(batch), tx.Commit()
+}
+```
+
+```ts
+// Announces up to 100 saved messages, oldest first. Every server runs
+// it in a loop; the lock lets one of them work at a time, so messages
+// leave in the order they were saved.
+export async function publishBatch(): Promise<number> {
+  return transaction(async (tx) => {
+    const { rows: [{ elected }] } = await tx.query<{ elected: boolean }>(
+      'SELECT pg_try_advisory_xact_lock(8099, 1) AS elected', [])
+    if (!elected) return 0 // another server is publishing
+
+    const { rows } = await tx.query<{ id: string; payload: object }>(
+      'SELECT id, payload FROM outbox ORDER BY id LIMIT 100', [])
+    for (const row of rows) {
+      // If this throws, nothing is deleted: the batch is tried again.
+      await redis.publish('discord:events', JSON.stringify(row.payload))
+      await tx.query('DELETE FROM outbox WHERE id = $1', [row.id])
+    }
+    // A crash here, after PUBLISH and before COMMIT, sends the batch
+    // again. Clients recognise (channel, seq) and show it once.
+    return rows.length
+  })
+}
+```
+
+```rust
+pub async fn publish_batch(state: &AppState) -> anyhow::Result<usize> {
+    let mut tx = state.db.begin().await?;
+    // A single elected publisher preserves order. SKIP LOCKED alone
+    // would let two workers reorder one channel's messages.
+    let elected: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(8099, 1)")
+            .fetch_one(&mut *tx)
+            .await?;
+    if !elected {
+        return Ok(0);
+    }
+    let rows =
+        sqlx::query("SELECT id, payload FROM outbox ORDER BY id LIMIT 100")
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut redis = state.redis.clone();
+    for row in &rows {
+        let id: i64 = row.get("id");
+        let payload: Value = row.get("payload");
+        let _: i64 = redis::cmd("PUBLISH")
+            .arg(TOPIC)
+            .arg(payload.to_string())
+            .query_async(&mut redis)
+            .await?;
+        sqlx::query("DELETE FROM outbox WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    // A crash after PUBLISH but before commit repeats delivery.
+    // (channel, seq) is the event's identity: clients deduplicate.
+    Ok(rows.len())
+}
+```
+
+```ruby
+# Announces up to 100 saved messages, oldest first. Every server runs
+# it in a loop; the lock lets one of them work at a time, so messages
+# leave in the order they were saved.
+def publish_batch
+  DB.transaction do |tx|
+    elected = tx.exec("SELECT pg_try_advisory_xact_lock(8099, 1)")
+                .getvalue(0, 0) == "t"
+    next 0 unless elected # another server is publishing
+
+    rows = tx.exec("SELECT id, payload FROM outbox ORDER BY id LIMIT 100")
+    rows.each do |row|
+      # If this raises, nothing is deleted: the batch is tried again.
+      REDIS.publish("discord:events", row["payload"])
+      tx.exec_params("DELETE FROM outbox WHERE id = $1", [row["id"]])
+    end
+    # A crash here, after PUBLISH and before COMMIT, sends the batch
+    # again. Clients recognise (channel, seq) and show it once.
+    rows.ntuples
+  end
+end
+```
+
+```sql
+BEGIN;
+-- Only one transaction in the whole database gets this lock; the
+-- others get false at once, and try again 100 ms later.
+SELECT pg_try_advisory_xact_lock(8099, 1);
+
+SELECT id, payload FROM outbox ORDER BY id LIMIT 100;
+-- … PUBLISH each payload to Redis, in this order …
+DELETE FROM outbox WHERE id = 1;
+COMMIT;  -- the lock is released with the transaction
+```
+
+</CodeTabs>
+
+Three details make it correct.
+
+**Only one publisher at a time.** Every server tries, and `pg_try_advisory_xact_lock` lets exactly one of them in; the others get `false` immediately and try again 100 ms later. The lock disappears with the transaction, so a publisher that dies doesn't hold it. Why not let several publishers share the work with `FOR UPDATE SKIP LOCKED`, the usual queue trick? Because publisher A could take messages 1 to 100 and publisher B messages 101 to 200, and B could finish first. Channel order would be broken in delivery even though it's perfect in storage. I ran four publishers against 3,201 waiting events: all 3,201 arrived, none out of order.
+
+**Publish, then delete, then commit.** If Redis refuses, nothing is deleted, and the batch is tried again. If the server dies after publishing and before committing, the deletes roll back and the batch is published *again*. So delivery is **at least once**, never "exactly once".
+
+**Redis accepting a publish proves nothing.** Pub/Sub delivers to whoever is subscribed at that moment, and forgets. Zero subscribers is a successful publish. So the outbox guarantees the announcement is *made*, not that anyone *heard* it. That's the client's job.
+
+To scale this, publishers would be split by channel: each takes a share of channels, with its own lock, so order within a channel holds while channels are published in parallel.
+
+---
+
+## The client that refuses to skip
+
+Everything so far leaves the client with three kinds of trouble: messages can arrive twice, messages can be missing, and the last message before a silence can be lost with nothing after it to reveal the gap.
+
+The app's client handles all three with one rule: **the server's events only say how far the channel has got. The messages themselves come from history.** Whenever any event says "this channel is at N" (the `ready` event, a heartbeat, or a live message), the client asks history for everything after the last number it has shown, and walks forward one number at a time. If a number is skipped, it stops.
+
+<CodeTabs>
+
+```go
+// CatchUp is what the client does whenever the server says "this channel
+// is at target": a live message, the ready event, or a heartbeat. It
+// reads history after what it has shown, and refuses to skip a number.
+func CatchUp(cursor *int64, target int64,
+	after func(seq int64) ([]Message, error), show func(Message)) error {
+	for *cursor < target {
+		page, err := after(*cursor) // GET /messages?after=<cursor>
+		if err != nil {
+			return err
+		}
+		if len(page) == 0 {
+			return fmt.Errorf("history did not reach %d", target)
+		}
+		for _, m := range page {
+			if m.Seq != *cursor+1 {
+				return fmt.Errorf("gap after %d: got %d", *cursor, m.Seq)
+			}
+			show(m)
+			*cursor = m.Seq
+		}
+	}
+	return nil // then: PUT /read with the cursor
+}
+```
+
+```ts
+// What the client does whenever the server says "this channel is at
+// target": a live message, the ready event, or a heartbeat. It reads
+// history after what it has shown, and refuses to skip a number.
+// Sequences are bigint: they arrive as strings in the JSON.
+export async function catchUp(
+  state: { cursor: bigint }, target: bigint,
+  after: (seq: bigint) => Promise<Message[]>,
+  show: (m: Message) => void,
+): Promise<void> {
+  while (state.cursor < target) {
+    const page = await after(state.cursor) // GET /messages?after=…
+    if (page.length === 0) {
+      throw new Error(`history did not reach ${target}`)
+    }
+    for (const m of page) {
+      const seq = BigInt(m.seq)
+      if (seq !== state.cursor + 1n) {
+        throw new Error(`gap after ${state.cursor}: got ${seq}`)
+      }
+      show(m)
+      state.cursor = seq
+    }
+  }
+  // then: PUT /read with the cursor
+}
+```
+
+```rust
+// Called whenever the server says "this channel is at target": the
+// ready event, a heartbeat, or a live message.
+async fn catch_up(
+    client: &Client,
+    endpoint: &str,
+    token: &str,
+    cursor: &mut i64,
+    target: i64,
+) -> anyhow::Result<()> {
+    while *cursor < target {
+        let page: Value = client
+            .get(format!("{endpoint}/messages?after={cursor}&limit=100"))
+            .bearer_auth(token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let messages = page["messages"].as_array().context("no history")?;
+        if messages.is_empty() {
+            bail!("history did not reach advertised sequence {target}");
+        }
+        for message in messages {
+            let next = sequence(&message["seq"])?;
+            if next != *cursor + 1 {
+                bail!("history gap after {cursor}: received {next}");
+            }
+            println!("[{next}] {}", message["body"].as_str().unwrap_or(""));
+            *cursor = next;
+        }
+    }
+    // Tell the server what was actually shown: the unread count.
+    client
+        .put(format!("{endpoint}/read"))
+        .bearer_auth(token)
+        .json(&json!({ "seq": cursor.to_string() }))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+```
+
+```ruby
+# What the client does whenever the server says "this channel is at
+# target": a live message, the ready event, or a heartbeat. It reads
+# history after what it has shown, and refuses to skip a number.
+def catch_up(cursor, target, after:, show:)
+  while cursor < target
+    page = after.call(cursor) # GET /messages?after=<cursor>
+    raise "history did not reach #{target}" if page.empty?
+
+    page.each do |m|
+      if m[:seq] != cursor + 1
+        raise "gap after #{cursor}: got #{m[:seq]}"
+      end
+
+      show.call(m)
+      cursor = m[:seq]
+    end
+  end
+  cursor # then: PUT /read with it
+end
+```
+
+</CodeTabs>
+
+Two runs, the same output from all four versions:
+
+```text
+history 1..5, events say 2, 1, 2, 3, 5:  shown [1 2 3 4 5], cursor 5
+history 1, 2, 4, an event says 4:         shown [1 2], then: gap after 2: got 4
+```
+
+The repeated events cost nothing: the first one already fetched everything, and the rest find the cursor already past them. A real gap in history can't happen with per-channel numbers, so finding one means something is broken, and stopping loudly is right.
+
+This client trades extra reads for simplicity: every live event causes an HTTP request. A production client would use the message inside the live event directly when it's exactly the next number, and only fetch history when it isn't. Same rule, fewer requests.
+
+### Reconnecting
+
+When a socket comes back, the order of the first two steps matters:
+
+```mermaid
+sequenceDiagram
+    participant B as Bob's client (shown up to 40)
+    participant G as Server
+    participant P as Postgres
+    Note over B: the train leaves the tunnel
+    B->>G: open the WebSocket
+    G->>G: start buffering live events for Bob
+    G->>P: last_seq of each channel
+    G-->>B: ready: last_seq 42
+    G-->>B: message.created 43 (live)
+    B->>G: GET messages?after=40
+    G-->>B: 41, 42, 43
+    Note over B: shows 41, 42, 43 once each
+```
+
+The server starts listening *before* it reads `last_seq`. The other way round, a message posted between the two reads would be in neither: too new for `ready`, too early for the subscription. Bob's client would wait for the next message to reveal the gap, and in a quiet channel that could be a long time.
+
+That's also why heartbeats carry `last_seq`. If the last message before a quiet hour was lost in transit, no later message will expose the gap. The next heartbeat will, 20 seconds later at most.
+
+### Slow clients
+
+A client on a bad connection reads slowly, and the server's buffer for it grows. Unbounded, one slow phone can exhaust a server's memory. So the buffer is limited to 512 events, and a socket write that takes longer than 5 seconds counts as failure:
+
+```mermaid
+flowchart LR
+    E[new event] --> Q{buffer full, or the<br/>last write took 5 s?}
+    Q -- no --> S[send it]
+    Q -- yes --> X["send resync_required<br/>and close"]
+    X --> RC[client reconnects<br/>and catches up from history]
+```
+
+Closing the socket sounds harsh, but it's the same recovery as a tunnel, and it costs the server nothing to remember. History is the buffer that never fills.
+
+---
+
+## Presence and typing
+
+**Presence** is in Redis, not in a server's memory, so every server sees the same answer. Each connection adds its own entry to a sorted set for its user, scored by the time of its last heartbeat. A user is online while any entry is younger than 60 seconds.
+
+```mermaid
+stateDiagram-v2
+    [*] --> online: a socket connects
+    online --> online: heartbeat (every 20 s)
+    online --> offline: last socket closes
+    online --> offline: no heartbeat for 60 s
+    offline --> online: a socket connects
+```
+
+One entry per connection is what makes several devices work. Closing the laptop removes the laptop's entry only, and the phone keeps Bob online. A server that crashes doesn't clean up anything, and doesn't need to: its entries simply grow old, and Bob goes offline about a minute later. The whole key also expires after 90 seconds without a heartbeat, so dead users don't pile up.
+
+**Typing** is even less important. It's sent at most once every 3 seconds per socket, never saved, never replayed, and the screen forgets it after 5 seconds. If it's lost, nobody notices. When a big channel gets busy, typing is the first thing to drop.
+
+---
+
+## Mentions and search
+
+The unread count covers "there are new messages". An **@mention** needs more: Bob should find it even if he never opens that channel. So mentions are saved as rows, one per person mentioned, in the same transaction as the message. At most 20 people per message, only current members, never the author. The inbox reads them with current membership joined in, so somebody removed from a guild can't read the previews of its old messages.
+
+**Search** uses Postgres' own full-text search: a generated column with the message's words, and a GIN index on it. The query is bound as a parameter and parsed as plain words, so nothing a user types becomes SQL. It matches whole words, not parts of words, and doesn't know that "running" and "run" are related. When that's not enough, messages are copied into a separate search system. That copy is then eventually consistent, and permissions must still be checked before results are shown: the search index is a copy, never the truth.
+
+---
+
+## Every lock and guard
+
+| Race or mistake | What stops it |
+|---|---|
+| Two posts taking the same number | the channel row lock |
+| A number committing before a smaller one | the same lock: numbering waits for the previous commit |
+| A retried post saved twice | unique `(channel, author, nonce)`, checked after the lock |
+| A reused nonce with a different text | `409` |
+| Holes in the numbers after a failed post | the counter rolls back with the transaction |
+| Saved but never announced | the outbox row, in the same transaction |
+| Two publishers reordering a channel | one advisory lock for all publishing |
+| A crash after publishing, before deleting | clients deduplicate by `(channel, seq)` |
+| A live message lost in transit | the next number, or the next heartbeat, reveals the gap |
+| A message between `ready` and subscribing | subscribe first, then read `last_seq` |
+| A slow client eating memory | 512 events and 5 seconds, then reconnect |
+| Two devices reporting "read" out of order | `GREATEST` keeps the cursor moving forward |
+| A role removed while a post is in flight | the member row is locked for sharing; the role change waits |
+
+---
+
+## When things break
+
+| Broken | What happens |
+|---|---|
+| The response to a post is lost | the app retries with the same nonce and gets the original message |
+| The server dies after saving | the outbox row is still there; another server publishes it |
+| The publisher stops | outbox rows pile up; the next one to get the lock publishes them |
+| Redis is down | no live delivery, no presence, no posting (no rate limit); history, search and mentions still work |
+| A server's Redis subscription drops | it tells its sockets `resync_required` and closes them; they reconnect and catch up |
+| A server crashes | its clients reconnect elsewhere and catch up; their presence ages out |
+| Postgres is down | nothing can be posted or read; no false "saved" |
+| A member is removed | HTTP reads are refused at once; sockets recheck access before each event |
+
+One thing no design can do: un-send. An event authorized a moment before somebody's role was removed may already be on its way.
+
+What I'd watch:
+
+- **The outbox's oldest row.** If it's older than a second or two, live delivery is behind, and nothing else will say so.
+- **Resyncs per minute.** A rise means slow clients, dropped subscriptions, or overloaded servers.
+- **Post latency at the 99th percentile, per busiest channel.** That's where the lock shows.
+- **Publish failures**, and Redis latency.
+
+---
+
+## Scaling further
+
+1. **Split the roles.** API, gateway and publisher become separate deployments from the same code, so that a flood of connections doesn't slow posting.
+2. **Shard messages by channel.** Hash the channel id to a database shard. Each channel still has one sequencer, so nothing in the ordering story changes.
+3. **Shard the publishers the same way,** each with its own lock, or replace the outbox's Redis hop with a durable log such as Kafka once replay and other consumers are worth it.
+4. **Route events only where they're needed.** Today every server gets every event. At scale, each gateway subscribes to the channels its clients have open.
+5. **Fan out big channels in layers.** A channel with 100,000 readers sends one copy to each gateway, and the gateways send it on. Typing is dropped first under load.
+6. **Move hot channels to Snowflake ids** if one channel's 3,000 posts a second isn't enough, and accept approximate unread counts there.
+7. **One home region per channel.** Writes go to the channel's region, reads can come from replicas. Two regions numbering the same channel would fork its history, so failover needs fencing.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Lock the channel for each post | exact order, no duplicates, no holes | about 3× slower in one hot channel |
+| Outbox and one publisher | nothing saved goes unannounced | up to ~100 ms delay, and repeats |
+| Redis Pub/Sub | simple and fast | no memory: history must fill every gap |
+| Writes over HTTP, events over the socket | the socket is disposable | two connections to think about |
+| Events only say "the channel is at N" | one recovery path for everything | extra history reads |
+| Messages can't change | unread is one subtraction | editing and deleting need a redesign |
+
+---
+
+## Questions you might get
+
+**Why not just poll for new messages?** Two million clients asking every second is two million requests a second, nearly all answered "nothing new", and messages would still be up to a second late. Sockets let the server speak only when there's something to say.
+
+**Is a message delivered exactly once?** No, and no network can promise that. It's *stored* once, because of the nonce. It may be *delivered* more than once, because of the outbox. And it's *shown* once, because the client recognises `(channel, seq)`.
+
+**How do two servers agree that Bob is online?** Presence lives in Redis, not in either server: one entry per connection, with the time of its last heartbeat. Bob is online while any of his entries is fresh.
+
+**A channel has 100,000 people online. What breaks?** Sending: one message becomes 100,000 socket writes and as many permission checks. Cache roles for a few seconds, group sockets by channel on each gateway, send through a second layer of servers, and drop typing first.
+
+**Why not let the client number its own messages?** Two clients would both pick 43. Numbers have to come from one place per channel; the nonce is the client's own number, for spotting retries, not for ordering.
+
+**What changes if messages can be edited?** An edit is a new event about an old number. The client needs it even if it has already shown that number, so edits get their own sequence, or the channel's counter counts events instead of messages. And unread counts need real counting once deleted messages exist.
+
+---
+
+## Looking back
+
+The surprising part was how much of this design is about the client. The server's job turned out to be small and strict: give every message one number, save it once, and announce it at least once. Everything soft (duplicates, gaps, lost sockets, slow phones) is handled by one rule on the client: never skip a number.
+
+And the race that mattered most was invisible. A global counter produces no errors, no duplicates, no warnings. It just quietly lets a reader walk past messages that commit a little late. Half of 2,000 messages gone, with every component working exactly as designed, is the strongest argument I know for numbering per channel.
