@@ -1,237 +1,123 @@
 ---
 title: "How to Write Effective Blameless Postmortems: A Guide to Learning from Incidents"
-excerpt: "Incidents are inevitable — what matters is how your team responds. Learn how to write blameless postmortems that turn failures into learning opportunities without creating a culture of fear."
+excerpt: "Incidents are inevitable; what matters is what the team learns. How to run and write a blameless postmortem, with a worked example where the obvious answer, someone made a mistake, is the wrong one."
 publishedAt: 2025-12-04
-readingTime: 8
+readingTime: 7
 tags: ["engineering", "devops"]
 ---
 
-In the fast-paced world of software development and operations, incidents are inevitable. Whether it's a service outage, data breach, or performance degradation, how your team responds can make the difference between a learning opportunity and a culture of fear. This is where blameless postmortems come into play – a cornerstone of resilient systems that focus on systemic improvements rather than individual accountability.
+Incidents are inevitable. An outage, a slow page, a duplicated charge: what decides whether the team gets better is what happens afterwards. A postmortem that ends in "who did this?" teaches people to hide mistakes. A blameless one asks what in the system let a reasonable person's action cause harm, and changes that.
 
-## What is a Blameless Postmortem?
+## What "blameless" means, and what it doesn't
 
-A blameless postmortem is a structured analysis of an incident that occurred in production, conducted without assigning fault to any individual or team. Unlike traditional "post-mortems" that often devolve into blame games, blameless postmortems emphasize:
+A blameless postmortem analyses an incident without assigning fault to a person. The starting assumption is that everyone acted reasonably with what they knew and the tools they had at the time. If the outcome was still bad, the knowledge or the tools were missing something, and that is what you fix.
 
-- **Learning from failures:** Understanding what went wrong and why
-- **Systemic improvements:** Identifying root causes and implementing preventive measures
-- **Psychological safety:** Creating an environment where team members feel safe to report issues
+Blameless does **not** mean nobody is responsible. Action items have owners and deadlines. What changes is the question: from "who made the mistake?" to "why was this mistake easy to make, and hard to notice?"
 
-The goal is not to punish, but to prevent future occurrences and build more reliable systems.
+Why it matters:
 
-## Why Blameless Postmortems Matter
+- **People report problems early** when reporting doesn't get them punished. Hidden problems are the expensive ones.
+- **The fixes last.** "Be more careful" fades in a week. A check in CI doesn't.
+- **The whole team learns,** not only the person who was on call.
 
-Traditional postmortems can create a culture of fear where engineers hesitate to take risks or admit mistakes. This leads to hidden issues and slower innovation. Blameless postmortems, on the other hand:
+## Running one
 
-- **Foster innovation:** Teams experiment more freely knowing failures won't result in personal consequences
-- **Improve reliability:** Systematic analysis leads to better processes and tools
-- **Enhance team morale:** Focus on collective improvement rather than individual shortcomings
-- **Accelerate learning:** Quick identification and resolution of systemic issues
+### 1. Gather the facts first
 
-## Key Principles of Blameless Postmortems
+Before the meeting, collect:
 
-Before diving into the writing process, understand these core principles:
+- **A timeline** in UTC: when it started, when it was noticed, each decision, when it ended.
+- **Evidence:** graphs, logs, error rates, the deploy history.
+- **Communication:** the incident channel, support tickets, status page updates.
+- **Impact:** who was affected, how, and for how long.
 
-- **No blame, no shame:** The incident happened – focus on what can be learned
-- **Facts over opinions:** Base analysis on data and evidence
-- **Systemic thinking:** Look for root causes in processes, tools, and systems
-- **Actionable outcomes:** End with concrete steps for improvement
-- **Inclusive participation:** Involve all relevant stakeholders
+### 2. Meet within a few days
 
-## Step-by-Step Guide to Writing Effective Blameless Postmortems
+Soon enough that people remember, late enough that they've slept. A neutral facilitator keeps it on the system: when someone says "I should have…", they ask "what would have told you?"
 
-### 1. Prepare and Gather Data
+### 3. Ask why until you reach the system
 
-Start by collecting all relevant information about the incident:
+The **5 Whys** is the usual tool, and its usual failure is stopping at a person: "the developer forgot". That is a description of the symptom, not the cause. Keep asking: why was it possible to forget? Why didn't anything catch it?
 
-- **Timeline:** Create a detailed chronological account of events
-- **Metrics and logs:** Gather system metrics, error logs, and monitoring data
-- **Communications:** Include chat logs, ticket updates, and stakeholder communications
-- **Impact assessment:** Document affected users, duration, and business impact
+Group what you find:
 
-### 2. Conduct the Meeting
+- **Technical:** code, configuration, infrastructure.
+- **Process:** reviews, tests, deploys, runbooks.
+- **Organisational:** time pressure, unclear ownership, knowledge only one person has.
 
-Schedule the postmortem meeting within 24-72 hours of incident resolution:
+### 4. Write action items that change the system
 
-- **Facilitate neutrally:** Use a neutral facilitator to keep discussions focused
-- **Encourage participation:** Invite all involved parties and stakeholders
-- **Record the session:** Take detailed notes or record for accuracy
+A good action item would have prevented the incident, or made it smaller, **without anyone having to remember anything**. Compare:
 
-### 3. Analyze the Incident
+| Weak | Strong |
+|---|---|
+| Be more careful with retries | A spec helper runs every job twice; CI fails if the second run has effects |
+| Remind the team about idempotency | A unique key on deliveries makes a second send impossible |
+| Monitor more | An alert when the same notification goes to one user twice in an hour |
 
-Use structured analysis techniques:
+Each gets one owner (a person or a team role) and a date, and is tracked like any other work.
 
-- **5 Whys:** Ask "why" repeatedly to drill down to root causes
-- **Fishbone Diagram:** Categorize contributing factors into people, process, technology, and environment
-- **Timeline reconstruction:** Map out the sequence of events and decision points
+### 5. Write it up and share it
 
-### 4. Identify Contributing Factors
+The document: a summary, the timeline, the impact, the analysis, what went well, and the action items. Share it widely. Other teams have the same kind of code.
 
-Categorize factors without assigning blame:
+## A worked example
 
-- **Technical factors:** Code bugs, infrastructure issues, configuration problems
-- **Process factors:** Missing procedures, inadequate testing, poor communication
-- **Organizational factors:** Resource constraints, unclear responsibilities, time pressure
+The incident below is **illustrative**: a composite of a kind of bug that is common when background jobs gain retries, set in the sort of approval workflow I worked on at Mekari. The names, times and counts are invented for the example; the mechanism is real and worth knowing.
 
-### 5. Develop Action Items
+### Approvers notified two or three times
 
-Create specific, measurable improvements:
+**Summary.** After a deploy, some approvers received the same "a document is waiting for your approval" push notification two or three times. No approval was lost or changed. The cause was a background job that sends to many recipients in one run being restarted from the beginning after it was interrupted.
 
-- **Immediate fixes:** Address urgent issues that could cause similar incidents
-- **Long-term improvements:** Implement systemic changes like better monitoring or training
-- **Preventive measures:** Add safeguards to catch similar issues early
+**Background.** A month earlier, the team had moved its old cron-style jobs to Sidekiq workers with automatic retries, so that a failure no longer meant a lost notification. That was the right change, and it had cut lost notifications to nearly zero.
 
-### 6. Document and Share
+**Timeline (UTC, illustrative)**
 
-Write a comprehensive document that includes:
+- **09:58** A deploy starts. Sidekiq processes receive `TERM` and have 25 seconds to finish running jobs.
+- **09:58** `NotifyApproversJob` for a document with 40 approvers is halfway through its loop. It doesn't finish in time; Sidekiq puts it back on the queue, as designed.
+- **09:59** The new process picks the job up and runs it **from the first approver**. The first 20 get a second notification.
+- **10:20** Support receives the first question: "why did I get this twice?"
+- **10:35** An engineer finds the same `approval_id` in the job log twice, minutes apart, both times after a deploy.
+- **10:50** The team pauses deploys for the day while the fix is written.
+- **15:30** The fix ships (below). Deploys resume.
 
-- **Executive summary:** High-level overview for leadership
-- **Detailed timeline:** Chronological account of the incident
-- **Root cause analysis:** What led to the incident
-- **Impact assessment:** Who was affected and how
-- **Lessons learned:** Key insights and takeaways
-- **Action items:** Specific tasks with owners and deadlines
+**Impact.** Duplicate notifications for approvers of documents whose jobs were running during the two deploys that day. Confusion and a handful of support tickets. No data was wrong.
 
-## Best Practices for Effective Blameless Postmortems
+**What went well.** The duplicates were obvious in the job log, because the job logged its arguments. Pausing deploys stopped new cases immediately.
 
-### Make It a Habit
+**5 Whys**
 
-Conduct postmortems for all significant incidents, not just major outages. This builds a culture of continuous improvement.
+1. *Why did approvers get duplicates?* The same job ran twice for the same document.
+2. *Why did it run twice?* Sidekiq re-queues a job that is still running when the process shuts down. Retries do the same after an error. Both are designed behaviour.
+3. *Why did running again repeat the sends?* The job sent to every approver in one loop and recorded nothing per approver, so a second run couldn't know who already had the message.
+4. *Why was the job written that way?* It was moved over from the old cron-style runner, where it ran once and was never retried. The move added retries, but nothing told the person moving it that every job now had to be safe to run twice.
+5. *Why didn't tests catch it?* The specs ran each job once. Nothing ran a job a second time and checked that nothing happened.
 
-### Use Templates
+**The tempting conclusion, and why it is wrong.** "The engineer should have made the job idempotent." True, and useless: the next engineer moving the next job is in the same position. The system made the safe path invisible. That is what to fix.
 
-Standardize your process with a postmortem template that includes all necessary sections. This ensures consistency and completeness.
+**Root cause.** Jobs had become retryable without being safe to repeat, and neither the guidelines nor the tests made that requirement visible.
 
-### Focus on Systems, Not People
+**Action items**
 
-When discussing human actions, frame them as opportunities for process improvement rather than personal failings.
+| # | Action | Owner | Due |
+|---|---|---|---|
+| 1 | One job per approver instead of one loop for all; record each delivery with a unique `(approval_id, user_id)` before sending, and skip if it exists | backend team | this sprint |
+| 2 | A spec helper that runs a job twice and fails if the second run has side effects; required for every job | backend team | this sprint |
+| 3 | Audit the other migrated jobs for the same pattern | backend team | in two weeks |
+| 4 | Write down: "every job may run more than once" in the job guidelines and the PR template | tech lead | this week |
+| 5 | Alert when one user receives the same notification twice in an hour | on-call rotation | in two weeks |
 
-### Follow Up Regularly
+Notice what isn't on the list: training, "being careful", or a name.
 
-Schedule follow-up meetings to track progress on action items and ensure accountability without blame.
+The deeper version of this problem, delivering a message at most once when every step can fail, is the subject of [Never Lost, Never Twice: Designing a Notification System](/blog/designing-a-notification-system).
 
-### Celebrate Successes
+## Pitfalls
 
-Acknowledge when action items lead to improvements. This reinforces the value of the postmortem process.
-
-## Common Pitfalls to Avoid
-
-- **Blaming individuals:** Even subtle finger-pointing can undermine psychological safety
-- **Over-focusing on symptoms:** Address root causes, not just surface-level issues
-- **Lack of follow-through:** Action items must be tracked and completed
-- **Excluding stakeholders:** Include all relevant parties for comprehensive analysis
-
-## Tools and Templates
-
-Several tools can help streamline the postmortem process:
-
-- **Incident management platforms:** Tools like PagerDuty or Opsgenie for tracking
-- **Collaboration tools:** Google Docs or Notion for collaborative writing
-- **Templates:** Use standardized templates from sources like Google's SRE handbook
-
-## Sample Blameless Postmortem Document
-
-To illustrate the concepts discussed, here's a sample blameless postmortem document based on a hypothetical incident. This template can be adapted for your organization's needs.
-
-### Incident Title: Payment Processing Failure - Null Pointer Exception in Checkout Flow
-
-**Date of Incident:** November 15, 2024  
-**Reported By:** Customer Support & Error Monitoring  
-**Incident Duration:** 1 hour 20 minutes  
-**Severity Level:** High (Critical business function impacted)
-
-### Executive Summary
-
-On November 15, 2024, our payment processing system experienced a critical failure that prevented customers from completing purchases. The issue was caused by a null pointer exception in the checkout service when processing orders with promotional codes. Approximately 230 transactions failed during the incident window, resulting in an estimated revenue loss of $45,000. The root cause was traced to insufficient null checking in a recent feature deployment that added support for stackable discount codes.
-
-### Timeline of Events
-
-- **10:15 UTC:** New discount stacking feature deployed to production
-- **10:22 UTC:** First customer support ticket received about checkout errors
-- **10:25 UTC:** Error monitoring system triggers alert for increased exception rate
-- **10:30 UTC:** On-call engineer begins investigation
-- **10:45 UTC:** Root cause identified as null pointer in discount calculation logic
-- **10:50 UTC:** Hotfix developed to add null safety checks
-- **11:05 UTC:** Hotfix deployed to staging for verification
-- **11:20 UTC:** Hotfix deployed to production
-- **11:35 UTC:** Incident declared resolved, monitoring confirms normal error rates
-
-### Impact Assessment
-
-- **User Impact:** 230 failed transactions, customers unable to complete purchases
-- **Business Impact:** Estimated $45,000 in lost revenue, 15 customer complaints
-- **Internal Impact:** Engineering team redirected from sprint work, customer support overwhelmed with tickets
-
-### Root Cause Analysis
-
-Using the 5 Whys technique:
-
-1. **Why did the checkout fail?** The discount calculation threw a null pointer exception.
-2. **Why was there a null pointer exception?** The code didn't handle cases where promotional metadata was null.
-3. **Why wasn't null metadata handled?** The developer assumed all promotions would have metadata fields populated.
-4. **Why was this assumption made?** The legacy promotions always had metadata, but the new stacking feature allowed promotions without certain metadata fields.
-5. **Why didn't testing catch this?** Test cases only covered happy path scenarios with fully populated promotion data.
-
-**Primary Root Cause:** Insufficient edge case testing and lack of defensive programming practices for null handling in the new discount stacking feature.
-
-**Contributing Factors:**
-
-- **Code Quality:** Missing null safety checks and defensive programming
-- **Testing Process:** Test coverage focused on happy paths, missing edge cases
-- **Code Review:** Reviewers didn't identify potential null pointer scenarios
-- **Deployment Process:** No canary deployment to catch issues with small user percentage
-
-### Lessons Learned
-
-- Edge case testing must be mandatory for features handling external data
-- Code review checklist should include null safety verification
-- Defensive programming practices need to be reinforced across the team
-- Canary deployments should be standard for customer-facing features
-- Error monitoring alerts should trigger faster incident response
-
-### Action Items
-
-**1. Add comprehensive edge case tests for discount calculation module**
-- Owner: QA Team
-- Due: November 22, 2024
-- Status: In Progress
-
-**2. Implement code linting rules for null safety checks**
-- Owner: Engineering Team
-- Due: November 30, 2024
-- Status: Open
-
-**3. Update code review checklist to include null handling verification**
-- Owner: Engineering Team Lead
-- Due: November 20, 2024
-- Status: Open
-
-**4. Establish canary deployment process for production releases**
-- Owner: DevOps Team
-- Due: December 15, 2024
-- Status: Open
-
-**5. Conduct team training on defensive programming practices**
-- Owner: Senior Engineers
-- Due: December 1, 2024
-- Status: Open
-
-**6. Review and improve error monitoring alert thresholds**
-- Owner: Engineering Team
-- Due: November 25, 2024
-- Status: Open
-
-### Follow-up
-
-A follow-up review will be scheduled for December 1, 2024, to assess progress on action items and discuss any additional improvements.
-
----
-
-This sample demonstrates how to structure a blameless postmortem: focusing on facts, systemic issues, and actionable improvements rather than individual mistakes. Customize this template to fit your organization's specific needs and incident types.
+- **Blame in disguise.** "Human error" as a root cause, or an action item that only one person has to carry out.
+- **Fixing the symptom.** Deleting the duplicate messages instead of making duplicates impossible.
+- **Action items that die.** If they aren't tracked like features, they don't happen.
+- **Postmortems only for big outages.** Small incidents are cheaper lessons in the same failure modes.
 
 ## Conclusion
 
-Effective blameless postmortems are more than just documentation – they're a catalyst for building resilient, high-performing teams. By focusing on learning rather than blame, organizations can create environments where innovation thrives and reliability improves continuously.
-
-Remember, the goal isn't perfection; it's continuous improvement. Each incident, when handled with a blameless approach, becomes a stepping stone toward better systems and stronger teams.
-
-Start small: Choose your next incident and apply these principles. Over time, you'll see improvements in both system reliability and team dynamics.
+A blameless postmortem is not about being kind instead of accountable. It is about being accountable to the right thing: the system that let a reasonable decision go wrong. Fix that, and the next person in the same position can't make the same mistake.
