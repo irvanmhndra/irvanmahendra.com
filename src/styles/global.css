@@ -674,6 +674,25 @@ a {
   font-weight: var(--shiki-dark-font-weight) !important;
 }
 
+.prose .diagram {
+  overflow-x: auto;
+  text-align: center;
+}
+
+.prose .diagram svg {
+  display: inline-block;
+  height: auto;
+}
+
+.diagram-dark,
+[data-theme='dark'] .diagram-light {
+  display: none;
+}
+
+[data-theme='dark'] .diagram-dark {
+  display: block;
+}
+
 .prose table {
   display: block;
   width: 100%;
