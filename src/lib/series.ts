@@ -6,6 +6,11 @@ export const SERIES = {
     description:
       'Systems I built to learn how they work, each written up end to end: requirements, numbers, data model, the hard parts, what breaks, and the bugs I found.',
   },
+  databases: {
+    title: 'Databases',
+    description:
+      'How databases work inside, built small and measured: storage engines, the write-ahead log, MVCC, the query planner, replication, and then Postgres, MongoDB, Redis, Elasticsearch, Cassandra and ClickHouse one by one.',
+  },
 } as const
 
 export type SeriesKey = keyof typeof SERIES

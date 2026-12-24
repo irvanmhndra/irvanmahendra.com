@@ -1,0 +1,861 @@
+---
+title: "B-Trees and LSM Trees: How Databases Store Data on Disk"
+excerpt: "Almost every database stores its data in one of two shapes. B-trees update pages in place and are fast to read; LSM trees never update anything and are fast to write. I built a small version of each and measured what that really means: bytes written per byte stored, pages read per lookup, space used, and why a random UUID as a primary key writes almost four times more WAL in Postgres."
+publishedAt: 2026-12-26T11:00:00Z
+readingTime: 17
+tags: ["databases", "storage-engines", "postgres", "b-tree"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Every database, whatever its query language, eventually has to answer one boring question: where on the disk does this row go, and how do I find it again? The answer is the **storage engine**, and almost every storage engine in use today is one of two shapes.
+
+The first is the **B-tree**: Postgres, MySQL's InnoDB, SQLite, Oracle, SQL Server, MongoDB's WiredTiger. Data lives in fixed-size pages, sorted, and a change rewrites the page it belongs to. The second is the **LSM tree** (log-structured merge tree): RocksDB, LevelDB, Cassandra, ScyllaDB, and the engines inside CockroachDB and TiDB. A change is never written in place. It's appended, and files are merged later.
+
+Everyone who has done some system design knows the slogan: B-trees are good at reads, LSM trees are good at writes. I wanted to know what that means in numbers, and why. So I built a small version of each, in Go, behind the same interface, and ran the same work on both. Then I checked the B-tree's numbers against Postgres.
+
+This is the first part of a series about how databases work inside. The parts after this one build on it: the write-ahead log, MVCC, the query planner, replication, and then one article per database, Postgres, MongoDB, Redis, Elasticsearch, Cassandra and ClickHouse, explained with these pieces.
+
+**The short version:** a B-tree keeps keys sorted in pages and finds any key in three or four page reads. It changes a page in place, so one small row can cost a whole page write, and random inserts leave pages about 70% full. An LSM tree buffers writes in memory, writes them out once as sorted files, and merges those files in the background. That writes several times less for random inserts, but a read may have to look in several files, which bloom filters mostly fix, and a range scan has to merge them all. Neither is better. They spend the same three things, write work, read work and disk space, in different proportions.
+
+The engines are about 850 lines of Go, with tests that check both against a plain map through 300,000 random inserts, overwrites and deletes. The code samples below are simplified from them, with a tab per language. Each sample ran in all four languages on the same input, with identical results.
+
+---
+
+## The problem: disks read pages, not rows
+
+A disk, spinning or solid state, doesn't read a byte. It reads a block, and the operating system and the database read in pages of 4, 8 or 16 KB. Reading one 100-byte row costs the same as reading the 8 KB page around it. Writing one row means writing its whole page.
+
+So a storage engine is really an answer to: how do I arrange rows in pages so that
+
+- finding a key takes as few page reads as possible,
+- writing a key takes as few page writes as possible,
+- and the pages aren't mostly empty?
+
+Those three pull against each other. Database people call them **read amplification**, **write amplification** and **space amplification**: how much the engine reads, writes or stores for each byte you asked for. Every design in this article is a choice of which one to pay.
+
+---
+
+## The B-tree: sorted pages, changed in place
+
+A B-tree is a sorted list of keys, cut into pages, with an index on top of it, and an index on top of that index, until the top fits in one page.
+
+```mermaid
+flowchart TB
+  R["root: 40 | 80"] --> A["10 | 20 | 30"]
+  R --> B["50 | 60 | 70"]
+  R --> C["90 | 95"]
+  A --> L1["leaf: 1 … 9"]
+  A --> L2["leaf: 10 … 19"]
+  B --> L3["leaf: 50 … 59"]
+  C --> L4["leaf: 95 … 99"]
+  L1 -.->|next| L2
+  L2 -.->|next| L3
+  L3 -.->|next| L4
+```
+
+The **leaves** hold the keys and their values, in order. The **inner pages** hold only separator keys: "keys below 40 are on the left". Finding a key means reading the root, picking a child, and repeating until you reach a leaf. The leaves also point at the next leaf, so a range scan finds its first key and then walks sideways. (That's the B+tree variant, which is what databases mean when they say B-tree.)
+
+Because an inner page holds hundreds of separators, the tree is very flat. With 8 KB pages and short keys, three levels cover millions of rows and four cover billions. My engine, with 4 KB pages, stored a million keys in a tree four levels high. Every lookup read exactly four pages.
+
+### Inserting: find the leaf, and split it when it's full
+
+An insert finds its leaf and puts the key in its sorted place. Most of the time that's it: one page changed. When the leaf is full, it **splits**: the upper half moves to a new page, and the first key of the new page goes up into the parent as a separator. If the parent is full too, it splits as well, and so on up. When the root splits, the tree grows a new root, one level taller. That's the only way a B-tree grows, which is why every leaf is always at the same depth.
+
+```mermaid
+flowchart TB
+  subgraph before["Before: the leaf is full"]
+    direction TB
+    P1["parent: … | 40 | …"] --> F["10 11 12 13 14 15 16 17"]
+  end
+  subgraph after["After inserting 18"]
+    direction TB
+    P2["parent: … | 14 | 40 | …"] --> X["10 11 12 13"]
+    P2 --> Y["14 15 16 17 18"]
+  end
+  before --> after
+```
+
+<CodeTabs>
+
+```go
+const maxKeys = 64 // keys per page; the real engine counts bytes
+
+type Node struct {
+	Keys []string
+	Vals []string // leaves only
+	Kids []*Node  // inner nodes only, one more than Keys
+	Next *Node    // leaves only: the leaf to the right
+}
+
+func (n *Node) leaf() bool { return n.Kids == nil }
+
+// Insert adds or replaces a key and returns the root, which is new
+// only when the old root split: that's the only way the tree grows.
+func Insert(root *Node, key, val string) *Node {
+	sep, right := insert(root, key, val)
+	if right == nil {
+		return root
+	}
+	return &Node{Keys: []string{sep}, Kids: []*Node{root, right}}
+}
+
+// insert returns a separator and a new right sibling if n split.
+func insert(n *Node, key, val string) (string, *Node) {
+	i := sort.SearchStrings(n.Keys, key) // first key >= key
+	if n.leaf() {
+		if i < len(n.Keys) && n.Keys[i] == key {
+			n.Vals[i] = val // replace in place
+			return "", nil
+		}
+		n.Keys = slices.Insert(n.Keys, i, key)
+		n.Vals = slices.Insert(n.Vals, i, val)
+	} else {
+		if i < len(n.Keys) && n.Keys[i] == key {
+			i++ // a key equal to a separator lives on its right
+		}
+		sep, right := insert(n.Kids[i], key, val)
+		if right == nil {
+			return "", nil
+		}
+		n.Keys = slices.Insert(n.Keys, i, sep)
+		n.Kids = slices.Insert(n.Kids, i+1, right)
+	}
+	if len(n.Keys) <= maxKeys {
+		return "", nil
+	}
+	return split(n)
+}
+
+// split moves the upper half of a full page into a new one.
+func split(n *Node) (string, *Node) {
+	mid := len(n.Keys) / 2
+	if n.leaf() {
+		right := &Node{Keys: slices.Clone(n.Keys[mid:]),
+			Vals: slices.Clone(n.Vals[mid:]), Next: n.Next}
+		n.Keys, n.Vals, n.Next = n.Keys[:mid], n.Vals[:mid], right
+		return right.Keys[0], right // copied up: leaves keep every key
+	}
+	right := &Node{Keys: slices.Clone(n.Keys[mid+1:]),
+		Kids: slices.Clone(n.Kids[mid+1:])}
+	sep := n.Keys[mid] // moved up: inner nodes only route
+	n.Keys, n.Kids = n.Keys[:mid], n.Kids[:mid+1]
+	return sep, right
+}
+```
+
+```ts
+const MAX_KEYS = 64 // keys per page; the real engine counts bytes
+
+interface Node {
+  keys: string[]
+  vals: string[] // leaves only
+  kids: Node[] | null // inner nodes only, one more than keys
+  next: Node | null // leaves only: the leaf to the right
+}
+
+// Adds or replaces a key and returns the root, which is new only when
+// the old root split: that's the only way the tree grows.
+export function insert(root: Node, key: string, val: string): Node {
+  const split = insertInto(root, key, val)
+  if (!split) return root
+  return { keys: [split[0]], vals: [], kids: [root, split[1]], next: null }
+}
+
+// The first index whose key is >= key.
+function search(keys: string[], key: string): number {
+  let lo = 0, hi = keys.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (keys[mid] < key) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+// Returns a separator and a new right sibling if n split.
+function insertInto(
+  n: Node, key: string, val: string,
+): [string, Node] | null {
+  let i = search(n.keys, key)
+  if (n.kids === null) {
+    if (n.keys[i] === key) {
+      n.vals[i] = val // replace in place
+      return null
+    }
+    n.keys.splice(i, 0, key)
+    n.vals.splice(i, 0, val)
+  } else {
+    if (n.keys[i] === key) i++ // equal to a separator: go right
+    const split = insertInto(n.kids[i], key, val)
+    if (!split) return null
+    n.keys.splice(i, 0, split[0])
+    n.kids.splice(i + 1, 0, split[1])
+  }
+  return n.keys.length <= MAX_KEYS ? null : splitNode(n)
+}
+
+// Moves the upper half of a full page into a new one.
+function splitNode(n: Node): [string, Node] {
+  const mid = n.keys.length >> 1
+  if (n.kids === null) {
+    const right: Node = { keys: n.keys.splice(mid),
+      vals: n.vals.splice(mid), kids: null, next: n.next }
+    n.next = right
+    return [right.keys[0], right] // copied up: leaves keep every key
+  }
+  const right: Node = { keys: n.keys.splice(mid + 1), vals: [],
+    kids: n.kids.splice(mid + 1), next: null }
+  return [n.keys.pop()!, right] // moved up: inner nodes only route
+}
+```
+
+```rust
+const MAX_KEYS: usize = 64; // keys per page; the engine counts bytes
+
+pub struct Node {
+    keys: Vec<String>,
+    vals: Vec<String>,   // leaves only
+    kids: Vec<Node>,     // inner nodes only, one more than keys
+}
+// No next pointer here: in Rust a leaf can't easily point at its
+// sibling while its parent owns both. The app's pages use page ids.
+
+impl Node {
+    fn leaf(&self) -> bool { self.kids.is_empty() }
+}
+
+/// Adds or replaces a key. The root only changes when it splits:
+/// that's the only way the tree grows.
+pub fn insert(root: Node, key: &str, val: &str) -> Node {
+    let mut root = root;
+    match insert_into(&mut root, key, val) {
+        None => root,
+        Some((sep, right)) => Node { keys: vec![sep], vals: vec![],
+                                     kids: vec![root, right] },
+    }
+}
+
+/// Returns a separator and a new right sibling if n split.
+fn insert_into(n: &mut Node, key: &str, val: &str)
+    -> Option<(String, Node)> {
+    let found = n.keys.binary_search_by(|k| k.as_str().cmp(key));
+    if n.leaf() {
+        match found {
+            Ok(i) => { n.vals[i] = val.to_string(); return None }
+            Err(i) => {
+                n.keys.insert(i, key.to_string());
+                n.vals.insert(i, val.to_string());
+            }
+        }
+    } else {
+        // A key equal to a separator lives on its right.
+        let i = match found { Ok(i) => i + 1, Err(i) => i };
+        let (sep, right) = insert_into(&mut n.kids[i], key, val)?;
+        n.keys.insert(i, sep);
+        n.kids.insert(i + 1, right);
+    }
+    if n.keys.len() <= MAX_KEYS { None } else { Some(split(n)) }
+}
+
+/// Moves the upper half of a full page into a new one.
+fn split(n: &mut Node) -> (String, Node) {
+    let mid = n.keys.len() / 2;
+    if n.leaf() {
+        let right = Node { keys: n.keys.split_off(mid),
+                           vals: n.vals.split_off(mid), kids: vec![] };
+        (right.keys[0].clone(), right) // copied up
+    } else {
+        let right = Node { keys: n.keys.split_off(mid + 1), vals: vec![],
+                           kids: n.kids.split_off(mid + 1) };
+        (n.keys.pop().unwrap(), right) // moved up: inner nodes route
+    }
+}
+```
+
+```ruby
+MAX_KEYS = 64 # keys per page; the real engine counts bytes
+
+# kids is nil for a leaf; a leaf points at the leaf to its right.
+Node = Struct.new(:keys, :vals, :kids, :next_leaf) do
+  def leaf? = kids.nil?
+end
+
+# Adds or replaces a key and returns the root, which is new only when
+# the old root split: that's the only way the tree grows.
+def insert(root, key, val)
+  sep, right = insert_into(root, key, val)
+  return root unless right
+
+  Node.new([sep], nil, [root, right], nil)
+end
+
+# Returns a separator and a new right sibling if node split.
+def insert_into(node, key, val)
+  i = node.keys.bsearch_index { |k| k >= key } || node.keys.size
+  if node.leaf?
+    if node.keys[i] == key
+      node.vals[i] = val # replace in place
+      return
+    end
+    node.keys.insert(i, key)
+    node.vals.insert(i, val)
+  else
+    i += 1 if node.keys[i] == key # equal to a separator: go right
+    sep, right = insert_into(node.kids[i], key, val)
+    return unless right
+
+    node.keys.insert(i, sep)
+    node.kids.insert(i + 1, right)
+  end
+  split(node) if node.keys.size > MAX_KEYS
+end
+
+# Moves the upper half of a full page into a new one.
+def split(node)
+  mid = node.keys.size / 2
+  if node.leaf?
+    right = Node.new(node.keys.slice!(mid..), node.vals.slice!(mid..),
+                     nil, node.next_leaf)
+    node.next_leaf = right
+    [right.keys.first, right] # copied up: leaves keep every key
+  else
+    right = Node.new(node.keys.slice!(mid + 1..), nil,
+                     node.kids.slice!(mid + 1..), nil)
+    [node.keys.pop, right] # moved up: inner nodes only route
+  end
+end
+```
+
+</CodeTabs>
+
+The sample splits by key count to stay short; my engine, like a real database, splits by bytes, because keys and values have different sizes.
+
+### Measured: how full the pages are
+
+Splitting in half means a page is half full right after it splits. How full the tree is on average depends on the order the keys arrive in. A million keys, in three orders:
+
+| Keys arrive | Leaves | Average fill | File |
+|---|---:|---:|---:|
+| in order, split in half | 58,823 | 50.0% | 232 MB |
+| in order, rightmost page split 90/10 | 33,334 | 88.1% | 131 MB |
+| in random order | 42,137 | 69.7% | 165 MB |
+
+Keys that only grow, like an auto-increment id or a timestamp, always land on the rightmost leaf. Split it in half, and the left half is never touched again: it stays 50% full forever, and the table takes almost twice the space. That's why Postgres, and my engine with `RightmostFill`, split the rightmost page unevenly: the old page keeps 90% and the new one starts nearly empty, ready for the next keys.
+
+Random keys land everywhere, and the pages settle at about 69%. That's not a coincidence of my code: it's a classic result, ln 2 ≈ 0.69, for B-trees under random inserts. The fixture for the code samples above, 50,000 random keys into pages of 64, came out at 70.8%.
+
+Postgres agrees. A million rows each, with three kinds of primary key, measured with the `pgstattuple` extension:
+
+```sql
+SELECT s.tree_level, s.leaf_pages, s.avg_leaf_density,
+       pg_size_pretty(s.index_size)
+  FROM pgstatindex('v4_pkey') s;
+```
+
+| Primary key | Leaf density | Index size |
+|---|---:|---:|
+| `bigint`, sequential | 90.0% | 21 MB |
+| `uuidv7()`, time-ordered | 90.0% | 30 MB |
+| `gen_random_uuid()` | 70.4% | 38 MB |
+
+The sequential key and the time-ordered UUID (new in Postgres 18) both get the 90% from the rightmost split. The random UUID gets ln 2. Same rows, 27% bigger index. And that's not even the expensive part, as we'll see in a moment.
+
+### Writing in place, and what a page write costs
+
+A B-tree changes pages in place. The database doesn't write each change to disk right away: changed pages ("dirty" pages) wait in memory, the **buffer pool**, and are written back at a **checkpoint**. Crash safety comes from a separate log, the write-ahead log, which is the next article in this series.
+
+So the cost of a write depends on how many *different* pages change between checkpoints. A hundred updates to the same page cost one page write. A hundred updates to a hundred pages cost a hundred.
+
+### Measured: bytes written per byte stored
+
+A million 116-byte records, counting every byte written: the log plus the pages at each checkpoint.
+
+| | Bytes written per byte stored |
+|---|---:|
+| B-tree, random keys, checkpoint every 1,000 inserts | 37.0× |
+| B-tree, random keys, checkpoint every 100,000 inserts | 9.0× |
+| B-tree, sequential keys | 2.3× |
+
+With random keys and frequent checkpoints, almost every insert dirties a different 4 KB page to store 116 bytes: 37 times more written than stored. Rarer checkpoints help, because more inserts share a page before it's written, but that means more dirty pages in memory and a longer recovery after a crash. Sequential keys all hit the same rightmost page, so it's cheap no matter what.
+
+Postgres makes the random case worse in a way worth knowing. The first time a page changes after a checkpoint, it writes the **whole page** into the write-ahead log, a "full-page image", to protect against a crash in the middle of writing the page. I inserted another million rows into each UUID table, with a checkpoint every 100,000:
+
+| Primary key | WAL written | Full-page images |
+|---|---:|---:|
+| `uuidv7()` | 149 MB | 40 |
+| `gen_random_uuid()` | 558 MB | 72,776 |
+
+Random UUIDs touch almost every leaf between two checkpoints, so almost every leaf gets copied into the log, again and again. That's 3.7 times more WAL for the same rows, and the WAL is also what gets shipped to replicas and backups. If you use UUIDs as primary keys in a B-tree database, a time-ordered UUID like v7 is one of the cheapest performance fixes there is.
+
+---
+
+## The LSM tree: never change anything, merge later
+
+The LSM tree starts from the opposite idea. Writing to a random place on disk is what's expensive, so never do it. Every write is either an append to a log, or a whole new file written from start to finish.
+
+```mermaid
+flowchart TB
+  W[Write] --> WAL[(Log: append)]
+  W --> M[Memtable: sorted, in memory]
+  M -->|full at 4 MB: write once| L0[Level 0: small sorted files]
+  L0 -->|4 files: merge| L1[Level 1: one sorted run]
+  L1 -->|10x bigger: merge| L2[Level 2: 10x bigger again]
+```
+
+A write goes to the log, for crash safety, and into the **memtable**, a sorted structure in memory. When the memtable reaches a few megabytes, it's written out in one go as a sorted, immutable file: an **SSTable** (sorted string table). The log can then be thrown away.
+
+Files pile up in level 0. When there are four, they're merged into level 1, a single sorted run. When level 1 gets ten times bigger than the memtable budget, it's merged into level 2, and so on, each level ten times bigger than the one above. That background merging is **compaction**, and it's where an LSM tree spends its write work.
+
+Updates and deletes work the same way as inserts. An update is just a newer version of the key, written somewhere above the old one. A delete writes a **tombstone**, a record saying "this key is gone", because the old value is still in some older file, and only something newer can hide it.
+
+### Reading: newest first
+
+A read has to find the newest version of a key. So it looks in the memtable first, then in level 0 from newest to oldest, then each level down, and stops at the first file that knows the key, tombstones included.
+
+```mermaid
+sequenceDiagram
+  participant G as Get(k)
+  participant M as Memtable
+  participant T3 as Table 3, newest
+  participant T2 as Table 2
+  participant T1 as Table 1, oldest
+  G->>M: k?
+  M-->>G: no
+  G->>T3: Bloom filter: k?
+  T3-->>G: no: skipped, no disk read
+  G->>T2: Bloom filter: k?
+  T2-->>G: maybe
+  G->>T2: read the one block the index points at
+  T2-->>G: found
+  Note over T1: never touched
+```
+
+Looking in five files is five times the work of looking in one, unless most files can be skipped without reading them. Each SSTable keeps two small things in memory: the first key of every block, so finding the right block costs no disk reads, and a **Bloom filter** of all its keys.
+
+A Bloom filter answers "is this key in the file?" with "definitely not" or "maybe". It's a bit array. Adding a key sets a few bits, chosen by hashing the key. Asking about a key checks those bits: if any is zero, the key was never added. With ten bits per key and seven hashes, it's wrong about 1% of the time, and only in the safe direction: it may say "maybe" for a key that isn't there, never "no" for a key that is.
+
+<CodeTabs>
+
+```go
+// A Bloom filter answers "might this table hold the key?" with "no" or
+// "maybe". Ten bits per key and seven hashes give about 1% false maybes.
+type Bloom struct{ bits []byte }
+
+func NewBloom(keys int) *Bloom {
+	return &Bloom{bits: make([]byte, (keys*10+7)/8)}
+}
+
+// positions derives seven bit positions from two hashes of the key.
+func (b *Bloom) positions(key string) [7]uint64 {
+	h1 := uint64(fnv1a(key))
+	h2 := uint64(fnv1a(key)*0x9E3779B1) | 1
+	m := uint64(len(b.bits) * 8)
+	var p [7]uint64
+	for i := range p {
+		p[i] = (h1 + uint64(i)*h2) % m
+	}
+	return p
+}
+
+func (b *Bloom) Add(key string) {
+	for _, p := range b.positions(key) {
+		b.bits[p/8] |= 1 << (p % 8)
+	}
+}
+
+// MayContain is never wrong about "no": every bit of an added key is set.
+func (b *Bloom) MayContain(key string) bool {
+	for _, p := range b.positions(key) {
+		if b.bits[p/8]&(1<<(p%8)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func fnv1a(s string) uint32 {
+	h := uint32(2166136261)
+	for i := 0; i < len(s); i++ {
+		h = (h ^ uint32(s[i])) * 16777619
+	}
+	return h
+}
+```
+
+```ts
+// A Bloom filter answers "might this table hold the key?" with "no" or
+// "maybe". Ten bits per key and seven hashes give about 1% false maybes.
+export class Bloom {
+  private bits: Uint8Array
+
+  constructor(keys: number) {
+    this.bits = new Uint8Array(Math.ceil((keys * 10) / 8))
+  }
+
+  // Seven bit positions, derived from two hashes of the key.
+  private positions(key: string): number[] {
+    const h1 = fnv1a(key)
+    const h2 = (Math.imul(fnv1a(key), 0x9e3779b1) | 1) >>> 0
+    const m = this.bits.length * 8
+    return Array.from({ length: 7 }, (_, i) => (h1 + i * h2) % m)
+  }
+
+  add(key: string): void {
+    for (const p of this.positions(key)) this.bits[p >> 3] |= 1 << (p & 7)
+  }
+
+  // Never wrong about "no": every bit of an added key is set.
+  mayContain(key: string): boolean {
+    return this.positions(key)
+      .every((p) => (this.bits[p >> 3] & (1 << (p & 7))) !== 0)
+  }
+}
+
+function fnv1a(s: string): number { // bytes, for ASCII keys
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0
+  }
+  return h
+}
+```
+
+```rust
+/// A Bloom filter answers "might this table hold the key?" with "no" or
+/// "maybe". Ten bits per key and seven hashes: about 1% false maybes.
+pub struct Bloom { bits: Vec<u8> }
+
+impl Bloom {
+    pub fn new(keys: usize) -> Self {
+        Bloom { bits: vec![0; (keys * 10).div_ceil(8)] }
+    }
+
+    /// Seven bit positions, derived from two hashes of the key.
+    fn positions(&self, key: &str) -> impl Iterator<Item = usize> {
+        let h1 = fnv1a(key) as u64;
+        let h2 = (fnv1a(key).wrapping_mul(0x9E3779B1) | 1) as u64;
+        let m = (self.bits.len() * 8) as u64;
+        (0..7u64).map(move |i| ((h1 + i * h2) % m) as usize)
+    }
+
+    pub fn add(&mut self, key: &str) {
+        for p in self.positions(key).collect::<Vec<_>>() {
+            self.bits[p / 8] |= 1 << (p % 8);
+        }
+    }
+
+    /// Never wrong about "no": every bit of an added key is set.
+    pub fn may_contain(&self, key: &str) -> bool {
+        self.positions(key).all(|p| self.bits[p / 8] & (1 << (p % 8)) != 0)
+    }
+}
+
+fn fnv1a(s: &str) -> u32 {
+    s.bytes()
+        .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
+}
+```
+
+```ruby
+# A Bloom filter answers "might this table hold the key?" with "no" or
+# "maybe". Ten bits per key and seven hashes give about 1% false maybes.
+class Bloom
+  MASK = 0xFFFFFFFF
+
+  def initialize(keys)
+    @bits = "\0".b * ((keys * 10 + 7) / 8)
+  end
+
+  def add(key)
+    positions(key).each do |p|
+      @bits.setbyte(p / 8, @bits.getbyte(p / 8) | (1 << (p % 8)))
+    end
+  end
+
+  # Never wrong about "no": every bit of an added key is set.
+  def may_contain?(key)
+    positions(key).all? { |p| @bits.getbyte(p / 8)[p % 8] == 1 }
+  end
+
+  private
+
+  # Seven bit positions, derived from two hashes of the key.
+  def positions(key)
+    h1 = fnv1a(key)
+    h2 = ((h1 * 0x9E3779B1) & MASK) | 1
+    m = @bits.bytesize * 8
+    (0...7).map { |i| (h1 + i * h2) % m }
+  end
+
+  def fnv1a(s)
+    s.each_byte.reduce(2166136261) { |h, b| ((h ^ b) * 16777619) & MASK }
+  end
+end
+```
+
+</CodeTabs>
+
+The fixture added 100,000 keys and asked about 100,000 others: 877 false "maybe"s, 0.88%, in all four languages.
+
+### Measured: what Bloom filters save
+
+A million random keys, loaded into both engines. The LSM tree had four tables: three in level 0 and one in level 1. Then 100,000 lookups, of keys that exist and of keys that don't:
+
+| | Present: reads per lookup | Missing: reads per lookup |
+|---|---:|---:|
+| B-tree | 4.00 pages | 4.00 pages |
+| LSM, no Bloom filters | 3.69 blocks | 4.00 blocks |
+| LSM, with Bloom filters | 1.00 block | 0.03 blocks |
+
+Without the filters, the LSM tree reads a block from every file until it finds the key, and reads a block from all four for a key that doesn't exist. With them, it skipped 2.69 files per lookup and read exactly the one block that had the key. A missing key cost almost nothing: the filters ruled out every file, except about 3 lookups in 100 that hit a false "maybe".
+
+That last row is why LSM trees are popular for "does this exist?" workloads, like checking whether a username is taken or whether a crawler has seen a URL.
+
+Two honest caveats. A real B-tree database keeps the root and inner pages in memory, because they're few and used by every lookup, so its four page reads are usually one disk read. And my B-tree keeps every page in memory while the LSM reads its blocks through the file system, so I compare counts here, not times. With the filters switched on or off, though, the LSM's own times are comparable: 9.3 µs against 3.5 µs for present keys, and 10.0 µs against 0.27 µs for missing ones.
+
+### Compaction: merging sorted runs
+
+Compaction merges several sorted files into one. Because they're sorted, that's a single pass, like the merge step of merge sort: walk all inputs at once, always take the smallest key, and when two files have the same key, keep the newer one and drop the older. Tombstones are kept until the bottom level, because further up they still have older versions to hide. At the bottom, nothing older is left, and the tombstone and its key can finally go.
+
+```mermaid
+flowchart TB
+  subgraph inputs["Three runs, oldest to newest"]
+    direction LR
+    O["a=1 b=1 c=1"] ~~~ D["b=deleted d=2"] ~~~ N["a=3 d=deleted"]
+  end
+  inputs -->|merge: newest version wins| U["a=3 b=deleted c=1 d=deleted"]
+  U -->|only at the bottom level| B["a=3 c=1"]
+```
+
+<CodeTabs>
+
+```go
+// KV is one record. A nil Val is a tombstone: "this key was deleted".
+type KV struct {
+	Key string
+	Val *string
+}
+
+// merge2 merges two sorted runs in one pass. On the same key, the newer
+// run wins, and the older version is simply not copied.
+func merge2(older, newer []KV) []KV {
+	out := make([]KV, 0, len(older)+len(newer))
+	i, j := 0, 0
+	for i < len(older) && j < len(newer) {
+		switch {
+		case older[i].Key < newer[j].Key:
+			out = append(out, older[i])
+			i++
+		case older[i].Key > newer[j].Key:
+			out = append(out, newer[j])
+			j++
+		default: // same key: keep the newer, drop the older
+			out = append(out, newer[j])
+			i, j = i+1, j+1
+		}
+	}
+	out = append(out, older[i:]...)
+	return append(out, newer[j:]...)
+}
+
+// Compact merges runs given oldest first. Tombstones can only go at the
+// bottom level: higher up, they still hide older versions below.
+func Compact(runs [][]KV, bottom bool) []KV {
+	out := []KV{}
+	for _, r := range runs {
+		out = merge2(out, r)
+	}
+	if bottom {
+		out = slices.DeleteFunc(out, func(kv KV) bool {
+			return kv.Val == nil
+		})
+	}
+	return out
+}
+```
+
+```ts
+// One record. A null val is a tombstone: "this key was deleted".
+export interface KV { key: string; val: string | null }
+
+// Merges two sorted runs in one pass. On the same key, the newer run
+// wins, and the older version is simply not copied.
+function merge2(older: KV[], newer: KV[]): KV[] {
+  const out: KV[] = []
+  let i = 0, j = 0
+  while (i < older.length && j < newer.length) {
+    if (older[i].key < newer[j].key) out.push(older[i++])
+    else if (older[i].key > newer[j].key) out.push(newer[j++])
+    else { out.push(newer[j++]); i++ } // same key: keep the newer
+  }
+  return out.concat(older.slice(i), newer.slice(j))
+}
+
+// Merges runs given oldest first. Tombstones can only go at the bottom
+// level: higher up, they still hide older versions below.
+export function compact(runs: KV[][], bottom: boolean): KV[] {
+  const out = runs.reduce(merge2, [])
+  return bottom ? out.filter((kv) => kv.val !== null) : out
+}
+```
+
+```rust
+/// One record. A `None` value is a tombstone: "this key was deleted".
+#[derive(Clone)]
+pub struct Kv { pub key: String, pub val: Option<String> }
+
+/// Merges two sorted runs in one pass. On the same key, the newer run
+/// wins, and the older version is simply not copied.
+fn merge2(older: Vec<Kv>, newer: Vec<Kv>) -> Vec<Kv> {
+    let mut out = Vec::with_capacity(older.len() + newer.len());
+    let (mut a, mut b) = (older.into_iter().peekable(),
+                          newer.into_iter().peekable());
+    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+        match x.key.cmp(&y.key) {
+            Ordering::Less => out.push(a.next().unwrap()),
+            Ordering::Greater => out.push(b.next().unwrap()),
+            Ordering::Equal => { // same key: keep the newer
+                a.next();
+                out.push(b.next().unwrap());
+            }
+        }
+    }
+    out.extend(a);
+    out.extend(b);
+    out
+}
+
+/// Merges runs given oldest first. Tombstones can only go at the bottom
+/// level: higher up, they still hide older versions below.
+pub fn compact(runs: Vec<Vec<Kv>>, bottom: bool) -> Vec<Kv> {
+    let mut out = runs.into_iter().fold(vec![], merge2);
+    if bottom {
+        out.retain(|kv| kv.val.is_some());
+    }
+    out
+}
+```
+
+```ruby
+# A record is [key, value]; a nil value is a tombstone, "deleted".
+
+# Merges two sorted runs in one pass. On the same key, the newer run
+# wins, and the older version is simply not copied.
+def merge2(older, newer)
+  out = []
+  i = j = 0
+  while i < older.size && j < newer.size
+    case older[i][0] <=> newer[j][0]
+    when -1 then out << older[i]; i += 1
+    when 1 then out << newer[j]; j += 1
+    else out << newer[j]; i += 1; j += 1 # same key: keep the newer
+    end
+  end
+  out.concat(older[i..], newer[j..])
+end
+
+# Merges runs given oldest first. Tombstones can only go at the bottom
+# level: higher up, they still hide older versions below.
+def compact(runs, bottom:)
+  out = runs.reduce([]) { |acc, run| merge2(acc, run) }
+  bottom ? out.reject { |_key, val| val.nil? } : out
+end
+```
+
+</CodeTabs>
+
+Five runs of 2,000 keys with some tombstones merged into 7,838 records, or 6,236 after dropping the tombstones at the bottom, with identical output in all four languages. My engine does the same with a heap over all inputs at once instead of merging two at a time, which is how real engines do it.
+
+### Measured: write amplification grows with levels
+
+The same million random keys:
+
+| Engine | Levels | Bytes written per byte stored |
+|---|---|---:|
+| B-tree, checkpoint every 1,000 | | 37.0× |
+| B-tree, checkpoint every 100,000 | | 9.0× |
+| LSM, 4 MB memtable | 2 | 5.3× |
+| LSM, 1 MB memtable | 3 | 8.5× |
+| LSM, 256 KB memtable | 4 | 14.1× |
+
+Every byte is written once to the log and once when the memtable is flushed. Then it's rewritten each time its level is merged into the next. Shrinking the memtable gives the same shape a sixteen times bigger dataset would have, and the cost grows with each level. My compaction merges whole levels at once; RocksDB merges one file's key range at a time, which writes less, but the trend is the same, and production LSM stores commonly report write amplification in the tens.
+
+So "LSM trees are better at writes" is true for random writes against a B-tree that checkpoints often. Against a B-tree with sequential keys, the B-tree wrote less: 2.3× against 5.3×. And an LSM tree doesn't stop paying: compaction keeps rewriting data long after it was inserted, in the background, competing with your queries for disk bandwidth.
+
+### Range scans: every file has a say
+
+A range scan in a B-tree finds the first key and walks the leaves. In an LSM tree, any file at any level may hold keys in the range, so the scan has to read from all of them and merge as it goes. Bloom filters can't help: they answer "is this exact key here?", not "is anything between A and B here?".
+
+| 100-key scans | Pages or blocks read |
+|---|---:|
+| B-tree | 8.2 |
+| LSM, 4 files | 15.7 |
+
+Twice the reads with only four files, and the gap grows with the number of files.
+
+Getting the scan right was also the subtlest code in the engine. My first version read up to the requested number of keys from each file and merged them. But if a newer file was cut off at, say, key `m`, a tombstone for key `n` in that file was never read, and the older file's `n` would wrongly appear in the result. The fix is to cut the merged result at the smallest "last key read" among the files that were cut off, and read more if that leaves too few. The test catches it: with the cut-off disabled, it fails within 200 scans.
+
+### Space: holes against old versions
+
+| 110 MB of live data | Disk used |
+|---|---:|
+| B-tree | 165 MB |
+| LSM | 116 MB |
+| LSM, after a million overwrites of the same keys | 128 MB |
+
+The B-tree's extra space is the empty part of its 70%-full pages. The LSM's tables are written full, so it's compact, until updates arrive: then old versions sit in lower levels until compaction reaches them. Here that was 16% extra, but it depends on timing: right before a big compaction, an LSM tree can hold several versions of the same keys.
+
+---
+
+## The scoreboard
+
+| | B-tree | LSM tree |
+|---|---|---|
+| Point lookup | a few pages, inner pages cached: ~1 disk read | ~1 block with Bloom filters |
+| Lookup of a missing key | a few pages | almost free |
+| Range scan | walk the leaves | merge every file |
+| Random writes | a page per write between checkpoints | sequential writes, then compaction |
+| Sequential writes | very cheap | still compacted |
+| Space | pages ~70% full under random inserts | compact, plus old versions until merged |
+| Background work | checkpoints, vacuum | constant compaction |
+| Predictability | steady | compaction can stall writes if it falls behind |
+
+That last row matters in practice. If writes come in faster than compaction can merge, level 0 fills up, and the engine has to slow writes down until it catches up. B-trees have their own background work, but nothing that grows quite so directly with write volume.
+
+---
+
+## Who uses what
+
+| Engine | Used by |
+|---|---|
+| B-tree | Postgres, MySQL (InnoDB), SQLite, Oracle, SQL Server, MongoDB (WiredTiger) |
+| LSM tree | RocksDB and LevelDB, Cassandra, ScyllaDB, CockroachDB (Pebble), TiDB (TiKV) |
+| LSM-like | Elasticsearch (Lucene segments), ClickHouse (MergeTree parts) |
+
+The pattern follows the workload. General-purpose relational databases, where reads, range scans and transactions dominate, use B-trees. Systems built for heavy write streams, like time series, messaging, metrics, or anything sharded over many machines, lean towards LSM trees. Lucene and ClickHouse aren't classic LSM trees, but they share the core idea: write immutable sorted pieces, and merge them in the background. That comes back in their own articles later in this series.
+
+---
+
+## Questions you might get
+
+**Why not a binary tree, or a hash table?** A binary tree has two children per node, so a million keys need twenty levels, and on disk each level is a page read. A B-tree packs hundreds of children into one page. A hash table finds one key in one read, but can't do ranges or sorted order, which almost every database query needs.
+
+**Why do UUID primary keys make Postgres slow?** Random keys insert into random leaves: pages end up 70% full instead of 90%, almost every insert dirties a different page, and every page touched after a checkpoint is copied whole into the WAL. Measured above: 27% bigger index, 3.7× more WAL. A time-ordered UUID (v7) behaves like a sequential id.
+
+**What does an LSM tree do with a delete?** Writes a tombstone. The old value stays on disk until a compaction merges the tombstone with it at the bottom level. Delete-heavy workloads can fill an LSM tree with tombstones that slow down reads, which is a well-known Cassandra headache.
+
+**Can an LSM tree do transactions?** Yes: CockroachDB and TiDB are transactional SQL databases on top of LSM engines. The engine stores versioned keys; the transaction layer sits above it. That's the topic of the MVCC article.
+
+**Which would you pick for a new system?** Whatever the database you pick already uses. The engine is rarely the deciding factor on its own, but it explains the behaviour you'll see: why your Postgres index bloats, or why your Cassandra cluster's disk I/O never goes quiet.
+
+---
+
+## Looking back
+
+The thing I didn't expect was how much the B-tree's cost depends on *when* pages are written, not just how many keys change. The same million random inserts wrote 37 times their size with frequent checkpoints and 9 times with rare ones. And Postgres's full-page images turn that into a direct cost you can see in the WAL. "B-trees are slow at writes" really means "B-trees are slow at writes scattered over many pages".
+
+The LSM tree's cost, on the other hand, hides in compaction, which keeps rewriting data that was inserted long ago. Neither design gets writes, reads and space all cheap at once. The useful question is never which one is faster, but which of the three your workload can afford to pay.
+
+Next in the series: the write-ahead log, the piece both engines here rely on but never use. What it means for a database to survive a crash, why both engines write a log before anything else, and what full-page images actually protect against.
