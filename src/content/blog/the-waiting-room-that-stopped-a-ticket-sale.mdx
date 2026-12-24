@@ -2,7 +2,7 @@
 title: "One Seat, a Thousand Buyers: The Waiting Room That Stopped a Ticket Sale"
 excerpt: "Every part of my ticket sale was correct on its own: the waiting room, the seat locks, the careful handling of lost payment answers. Together they stopped selling with 16 seats free and 241 people in line. Here is how, and the five lines that fixed it."
 publishedAt: 2026-12-24
-readingTime: 9
+readingTime: 10
 tags: ["system-design", "concurrency", "redis", "postgres", "engineering"]
 ---
 
@@ -44,6 +44,140 @@ flowchart TB
 1. Commit the order as `paying`. From now on its seats can't expire.
 2. Call the payment company, with an idempotency key for this attempt.
 3. Commit the result: `paid`, or back to `pending` if the card was declined.
+
+Trimmed down, it looks like this:
+
+<CodeTabs>
+
+```ruby
+def pay(order, card:)
+  # 1. Commit "paying". Only a pending order in time can start.
+  started = Order.where(id: order.id, status: "pending")
+                 .where("expires_at > now()")
+                 .update_all("status = 'paying', " \
+                             "payment_attempt = payment_attempt + 1")
+  raise OrderExpired if started.zero?
+  attempt = order.reload.payment_attempt
+
+  # 2. Call the payment company, with a key for this attempt.
+  begin
+    key = "order-#{order.id}-#{attempt}"
+    Gateway.charge(key:, amount_cents: order.total_cents, card:)
+  rescue Gateway::Declined
+    return finish(order, attempt, "declined") # back to "pending"
+  rescue Gateway::Unknown
+    # No answer is not a "no". Stay "paying"; a job asks in a minute.
+    return
+  end
+
+  # 3. Commit the result.
+  finish(order, attempt, "succeeded")
+end
+```
+
+```go
+func Pay(ctx context.Context, db *sql.DB, order Order, card string) error {
+	// 1. Commit "paying". Only a pending order in time can start.
+	var attempt int
+	err := db.QueryRowContext(ctx, `
+		UPDATE orders
+		SET status = 'paying', payment_attempt = payment_attempt + 1
+		WHERE id = $1 AND status = 'pending' AND expires_at > now()
+		RETURNING payment_attempt`, order.ID).Scan(&attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrOrderExpired
+	}
+	if err != nil {
+		return err
+	}
+
+	// 2. Call the payment company, with a key for this attempt.
+	key := fmt.Sprintf("order-%d-%d", order.ID, attempt)
+	err = gateway.Charge(ctx, key, order.TotalCents, card)
+	switch {
+	case errors.Is(err, ErrDeclined):
+		// Back to "pending".
+		return finish(ctx, db, order, attempt, "declined")
+	case errors.Is(err, ErrUnknown):
+		// No answer is not a "no". Stay "paying"; a job asks in a minute.
+		return nil
+	case err != nil:
+		return err
+	}
+
+	// 3. Commit the result.
+	return finish(ctx, db, order, attempt, "succeeded")
+}
+```
+
+```rust
+pub async fn pay(
+    db: &PgPool,
+    gateway: &Gateway,
+    order: &Order,
+    card: &str,
+) -> Result<(), PayError> {
+    // 1. Commit "paying". Only a pending order in time can start.
+    let attempt: i32 = sqlx::query_scalar(
+        "UPDATE orders
+         SET status = 'paying', payment_attempt = payment_attempt + 1
+         WHERE id = $1 AND status = 'pending' AND expires_at > now()
+         RETURNING payment_attempt",
+    )
+    .bind(order.id)
+    .fetch_optional(db)
+    .await?
+    .ok_or(PayError::OrderExpired)?;
+
+    // 2. Call the payment company, with a key for this attempt.
+    let key = format!("order-{}-{}", order.id, attempt);
+    let charged = gateway.charge(&key, order.total_cents, card).await;
+    let outcome = match charged {
+        Ok(()) => Outcome::Succeeded,
+        // Back to "pending".
+        Err(GatewayError::Declined) => Outcome::Declined,
+        // No answer is not a "no". Stay "paying"; a job asks in a minute.
+        Err(GatewayError::Unknown) => return Ok(()),
+    };
+
+    // 3. Commit the result.
+    finish(db, order, attempt, outcome).await
+}
+```
+
+```ts
+export async function pay(order: Order, card: string): Promise<void> {
+  // 1. Commit "paying". Only a pending order in time can start.
+  const { rows } = await db.query<{ payment_attempt: number }>(
+    `UPDATE orders
+     SET status = 'paying', payment_attempt = payment_attempt + 1
+     WHERE id = $1 AND status = 'pending' AND expires_at > now()
+     RETURNING payment_attempt`,
+    [order.id],
+  )
+  if (rows.length === 0) throw new OrderExpiredError()
+  const attempt = rows[0].payment_attempt
+
+  // 2. Call the payment company, with a key for this attempt.
+  try {
+    const key = `order-${order.id}-${attempt}`
+    await gateway.charge(key, order.totalCents, card)
+  } catch (err) {
+    // Declined: back to "pending".
+    if (err instanceof GatewayDeclinedError) {
+      return finish(order, attempt, 'declined')
+    }
+    // No answer is not a "no". Stay "paying"; a job asks in a minute.
+    if (err instanceof GatewayUnknownError) return
+    throw err
+  }
+
+  // 3. Commit the result.
+  await finish(order, attempt, 'succeeded')
+}
+```
+
+</CodeTabs>
 
 The interesting case is step 2 when **no answer comes back**. A timeout is not a "no". The charge may have gone through, and the answer got lost on the way back. If we guess "failed", we sell a seat that someone has already paid for. If we guess "paid", we give away a seat for free. So we don't guess: the order stays `paying`, the customer sees "we are checking your payment", and a job asks the payment company a minute later what happened to that key.
 
@@ -163,12 +297,13 @@ end
 ```go
 err := gw.Charge(ctx, order.PaymentKey, order.TotalCents, card)
 if errors.Is(err, ErrUnknown) {
-	// Say so, and let the job find out. Guessing "failed" would sell a paid
-	// seat again; guessing "paid" would give it away.
+	// Say so, and let the job find out. Guessing "failed" would sell a
+	// paid seat again; guessing "paid" would give it away.
 	//
-	// They can't choose more seats while this is open, and paying again needs no
-	// turn. If they kept their place, a gateway that's down would fill the room
-	// with people who wait, and stop the sale for everybody.
+	// They can't choose more seats while this is open, and paying
+	// again needs no turn. If they kept their place, a gateway that's
+	// down would fill the room with people who wait, and stop the sale
+	// for everybody.
 	waitingRoom.Leave(ctx, order.EventID, order.UserID)
 	return nil
 }
@@ -178,12 +313,13 @@ if errors.Is(err, ErrUnknown) {
 match gateway.charge(&order.payment_key, card).await {
     Ok(()) => Ok(()),
     Err(GatewayError::Unknown) => {
-        // Say so, and let the job find out. Guessing "failed" would sell a paid
-        // seat again; guessing "paid" would give it away.
+        // Say so, and let the job find out. Guessing "failed" would sell a
+        // paid seat again; guessing "paid" would give it away.
         //
-        // They can't choose more seats while this is open, and paying again needs no
-        // turn. If they kept their place, a gateway that's down would fill the room
-        // with people who wait, and stop the sale for everybody.
+        // They can't choose more seats while this is open, and paying
+        // again needs no turn. If they kept their place, a gateway that's
+        // down would fill the room with people who wait, and stop the sale
+        // for everybody.
         waiting_room.leave(order.event_id, order.user_id).await;
         Ok(())
     }
