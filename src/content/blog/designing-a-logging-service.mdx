@@ -1,0 +1,756 @@
+---
+title: "Designing a Logging Service: Write Everything, Read Almost Nothing"
+excerpt: "A checkout fails somewhere between three services on three machines. Where is the line that says why? A logging service that accepts lines without ever slowing the caller, survives its own workers crashing, stores nothing twice, and throws away a whole day of logs in one statement. Built on Redis Streams and Postgres partitions, and measured."
+publishedAt: 2026-12-26T09:00:00Z
+readingTime: 17
+tags: ["system-design", "postgres", "redis", "observability"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A customer's checkout fails. The request went through a gateway, an order service and a payment service, each on a different machine, each writing its own log file. Somewhere in one of them is the line that says why. Finding it means logging in to three machines and grepping three files, if the machines still exist.
+
+A logging service collects the lines of every service in one place and finds them again. "Design a logging service for microservices" is a common interview question, and it's a good one, because it's the opposite of most systems you design. **Almost everything is written and almost nothing is read.** Nothing is ever changed. And after a week, the data is worthless.
+
+I built a small one to see what those three facts do to a design. Services send lines in batches over HTTP. A Redis Stream buffers them, a job moves them to Postgres a thousand at a time, and the table has one partition per day. This article walks through why each piece is there, and what happens when each one breaks.
+
+**The short version:** the service that logs must never wait for us, so we check a batch, put it in a buffer and answer `202` at once. The buffer is a stream with a consumer group, so a worker that crashes halfway doesn't take lines with it. Delivery is therefore at least once, and the store skips duplicates by a key the client sets. Lines are written in batches of 1,000, into one table per day, so a day of logs goes away with one `DROP TABLE`. And when the database can't keep up, we say `503` instead of filling memory until everything falls over.
+
+Every number below is measured on my laptop. The flush and partition code ran in Go and Rust, against real Redis and Postgres; the TypeScript is type-checked against a minimal Redis and database client. The Ruby tabs are the app's own code, trimmed.
+
+---
+
+## What it has to do
+
+- Take structured log lines over HTTP: level, message, time, trace id, and any extra attributes.
+- Search them by service, level, time and words.
+- Show one request's path through all services, by its trace id.
+- Count lines per service and level.
+
+And how well:
+
+- **Logging must never slow down or break the service that logs.** A shop must keep selling even when its log system is on fire.
+- A line we've accepted isn't lost when one of our workers crashes.
+- Lines are searchable within seconds.
+- Keep seven days.
+
+Left out: alerts, dashboards, and sign-in for searching. In a company, the search would sit behind the company's single sign-on.
+
+---
+
+## The numbers
+
+| | Calculation | Result |
+|---|---|---:|
+| Lines | 100 services × 200 a second | 20,000/s, 1.7 billion a day |
+| Volume | 1.7 billion × ~500 bytes | ~850 GB a day, ~6 TB for 7 days |
+| Inserts, one per line | | 20,000/s: too many |
+| Inserts, 1,000 lines each | 20,000 ÷ 1,000 | **20/s** |
+| Searches | a few engineers during an incident | under 1/s |
+| Buffer for a 10-minute database outage | 20,000/s × 600 s | 12 million lines |
+
+Four things follow from this table, and they shape everything else:
+
+- Write in batches, never line by line.
+- Deleting 1.7 billion rows a day with `DELETE` would cost about as much as writing them. Whole days have to go at once.
+- A search without a time range would read 6 TB. The API mustn't allow one.
+- At 850 GB a day, Postgres is not the final answer. The design stays the same at bigger scale, and the parts get swapped. More on that under scaling.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+  S[Services] -->|batches| I[Ingest: check, limit, clean]
+  I -.->|202, 429 or 503| S
+  I -->|XADD| B[(Redis Stream)]
+  B -->|XREADGROUP| F[Flusher, every 5 s]
+  F -->|INSERT 1,000 at once| P[(Postgres, a table per day)]
+  M[Partition job, hourly] --> P
+  E[Engineer: search, trace] --> P
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Ingest | check a batch, answer fast | services keep their batches and retry |
+| Redis Stream | absorb bursts, remember who took what | ingest fails; services keep their batches |
+| Flusher | move lines to Postgres in batches | lines wait in the buffer, until it's full |
+| Postgres | store and search | the buffer fills, then ingest says `503` |
+| Partition job | keep tomorrow's table ready, drop last week's | three days later, inserts fail |
+
+The buffer is the heart of it. It separates two speeds: services log in bursts, the database writes steadily. As long as the buffer has room, the two don't need to match.
+
+---
+
+## The API
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/v1/logs` | service key as a bearer token; JSON `{"logs": [...]}` or one JSON object per line; at most 1,000 |
+| GET | `/v1/logs` | `service`, `level`, `q`, `trace_id`, `since`, `until`, `cursor`; the last hour by default, at most 7 days |
+| GET | `/v1/traces/:trace_id` | one request across all services, in time order |
+| GET | `/v1/stats?minutes=60` | lines per service and level, and how many wait in the buffer |
+
+```
+POST /v1/logs
+{"logs": [{"event_id": "0d5c…", "ts": "2026-12-24T09:00:00.123456Z",
+           "level": "error", "message": "payment declined",
+           "trace_id": "a1b2", "attributes": {"order_id": 1007}}]}
+
+202 {"accepted": 1, "rejected": []}
+```
+
+| Answer | What the client does |
+|---|---|
+| `202` | forget the accepted lines; `rejected` names each bad one with a reason |
+| `429 rate_limited` | keep the batch, try again next minute |
+| `503 buffer_full` | keep the batch, wait longer after each try |
+| `413 batch_too_large` | send smaller batches |
+
+`202 Accepted`, not `201 Created`, because the lines aren't stored yet, only promised. And a bad line is rejected on its own: if one invalid level in a batch of 500 refused the whole batch, the client would send it again, forever.
+
+---
+
+## The data model
+
+One table, partitioned by day:
+
+```sql
+CREATE TABLE log_entries (
+  id          bigint GENERATED ALWAYS AS IDENTITY,
+  event_id    uuid NOT NULL,        -- set by the client, once
+  ts          timestamptz NOT NULL, -- when it happened: partition key
+  received_at timestamptz NOT NULL, -- our clock
+  service     text NOT NULL,
+  level       text NOT NULL,
+  message     text NOT NULL,
+  trace_id    text,
+  attrs       jsonb NOT NULL DEFAULT '{}',
+  search      tsvector GENERATED ALWAYS AS
+                (to_tsvector('simple', message)) STORED,
+  PRIMARY KEY (ts, id),
+  UNIQUE (event_id, ts) -- every unique key must include ts
+) PARTITION BY RANGE (ts);
+
+CREATE INDEX ON log_entries (service, ts DESC);
+CREATE INDEX ON log_entries (ts DESC) WHERE level IN ('error', 'fatal');
+CREATE INDEX ON log_entries (trace_id) WHERE trace_id IS NOT NULL;
+CREATE INDEX ON log_entries USING gin (search);
+```
+
+| Index | The question it answers |
+|---|---|
+| `(service, ts DESC)` | "orders, the last hour" |
+| `(ts DESC) WHERE level IN ('error', 'fatal')` | "all errors"; small, because errors are few |
+| `(trace_id) WHERE trace_id IS NOT NULL` | one request |
+| GIN on `search` | words in the message |
+| `UNIQUE (event_id, ts)` | nothing stored twice |
+
+Every index slows down writing, and writing is what this system does all day. So each one has to earn its place. The two partial ones are cheap because they leave most rows out.
+
+There's no foreign key from a line to its service. Checking it 20,000 times a second buys nothing, and deleting a service shouldn't touch its logs.
+
+The `search` column uses Postgres's `simple` text configuration, which doesn't stem words. With the English one, "failed" becomes "fail", which is nice in prose. Logs are mostly codes, ids and names, where guessing at grammar does more harm than good.
+
+---
+
+## Do as little as possible while the caller waits
+
+The ingest path checks the batch, cleans it, appends it to the buffer and answers. No database query per request: even the question "which days have a partition?" is cached for a minute.
+
+Before anything else, it asks two questions:
+
+- **Is the buffer full?** Then `503`.
+- **Is this service over its rate limit?** Then `429`. The limit counts **lines**, not requests. Otherwise a service with a bug that logs in a loop could fill the buffer for everybody with a few big requests.
+
+Then each line is checked on its own: a known level, a message, a valid `event_id`, a timestamp no more than an hour in the future, and a day we still keep. The good lines go to the stream in one round trip. That's the whole request.
+
+---
+
+## The buffer, and the worker that dies
+
+A plain Redis list won't do as the buffer. A worker that pops 1,000 lines and then crashes takes them to the grave. A **stream with a consumer group** remembers who took what:
+
+| Command | Meaning |
+|---|---|
+| `XADD` | append a line |
+| `XREADGROUP … >` | give me lines nobody has; they're now *pending* under my name |
+| `XACK` | done, forget them |
+| `XAUTOCLAIM` | give me lines pending for over a minute; their owner probably died |
+
+It's a small Kafka: several flushers work side by side, each on different lines, and a dead one's work is picked up by the others.
+
+```mermaid
+sequenceDiagram
+  participant B as Redis Stream
+  participant A as Flusher A
+  participant C as Flusher C
+  participant P as Postgres
+  A->>B: XREADGROUP: 1,000 new lines
+  Note over A: crashes before storing them
+  Note over B: the lines stay pending under A
+  C->>B: a minute later: XAUTOCLAIM
+  B-->>C: A's 1,000 lines
+  C->>P: INSERT … ON CONFLICT DO NOTHING
+  C->>B: XACK, XDEL
+```
+
+The order matters: store first, acknowledge second. A crash in between means the lines are stored *and* still pending, so they'll be stored again. The other order, acknowledge first, would lose them in the same crash. So delivery is **at least once**, and the store has to make the second copy harmless. That's what `ON CONFLICT (event_id, ts) DO NOTHING` is for:
+
+<CodeTabs>
+
+```go
+const (
+	stream = "logs:stream"
+	group  = "flushers"
+)
+
+var claimAfter = time.Minute // pending this long: its flusher died
+
+// FlushOnce moves up to 1,000 buffered lines to Postgres. Lines another
+// flusher took over a minute ago and never acknowledged come first: that
+// flusher probably died. Acknowledging only after the INSERT means a
+// crash in between stores a line twice, so the INSERT skips duplicates.
+func FlushOnce(ctx context.Context, rdb *redis.Client, db *sql.DB,
+	me string) (int, error) {
+	msgs, _, err := rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+		Stream: stream, Group: group, Consumer: me,
+		MinIdle: claimAfter, Start: "0-0", Count: 1000,
+	}).Result()
+	if err != nil {
+		return 0, err
+	}
+	if len(msgs) == 0 { // nothing to rescue: take new lines
+		res, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group: group, Consumer: me, Streams: []string{stream, ">"},
+			Count: 1000, Block: -1, // -1: don't wait if empty
+		}).Result()
+		if err != nil && err != redis.Nil {
+			return 0, err
+		}
+		if len(res) > 0 {
+			msgs = res[0].Messages
+		}
+	}
+	if len(msgs) == 0 {
+		return 0, nil
+	}
+	lines, ids := make([]string, len(msgs)), make([]string, len(msgs))
+	for i, m := range msgs {
+		lines[i], ids[i] = m.Values["e"].(string), m.ID
+	}
+	batch := "[" + strings.Join(lines, ",") + "]"
+	if _, err := db.ExecContext(ctx, insertBatch, batch); err != nil {
+		return 0, err // nothing acknowledged: tried again later
+	}
+	pipe := rdb.TxPipeline()
+	pipe.XAck(ctx, stream, group, ids...)
+	pipe.XDel(ctx, stream, ids...) // so the stream's length = backlog
+	_, err = pipe.Exec(ctx)
+	return len(msgs), err
+}
+```
+
+```ts
+const STREAM = 'logs:stream'
+const GROUP = 'flushers'
+
+// Moves up to 1,000 buffered lines to Postgres. Lines another flusher
+// took over a minute ago and never acknowledged come first: it probably
+// died. Acknowledging only after the INSERT means a crash in between
+// stores a line twice, so the INSERT skips duplicates.
+export async function flushOnce(
+  redis: Redis, db: Pool, me: string,
+): Promise<number> {
+  let msgs = await redis.xautoclaim(STREAM, GROUP, me, 60_000, 1000)
+  if (msgs.length === 0) {
+    msgs = await redis.xreadgroup(GROUP, me, STREAM, '>', 1000)
+  }
+  if (msgs.length === 0) return 0
+  const batch = '[' + msgs.map((m) => m.fields.e).join(',') + ']'
+  await db.query(INSERT_BATCH, [batch]) // throws: nothing acknowledged
+  const ids = msgs.map((m) => m.id)
+  await redis.multi([
+    ['XACK', STREAM, GROUP, ...ids],
+    ['XDEL', STREAM, ...ids], // so the stream's length = backlog
+  ])
+  return msgs.length
+}
+```
+
+```rust
+const STREAM: &str = "logs:stream";
+const GROUP: &str = "flushers";
+
+/// Moves up to 1,000 buffered lines to Postgres. Lines another flusher
+/// took over a minute ago and never acknowledged come first: it probably
+/// died. Acknowledging only after the INSERT means a crash in between
+/// stores a line twice, so the INSERT skips duplicates.
+pub async fn flush_once(rdb: &mut MultiplexedConnection, db: &PgPool,
+                        me: &str) -> anyhow::Result<usize> {
+    let claimed: StreamAutoClaimReply = rdb.xautoclaim_options(
+        STREAM, GROUP, me, 60_000, "0-0",
+        StreamAutoClaimOptions::default().count(1000)).await?;
+    let mut msgs = claimed.claimed;
+    if msgs.is_empty() {
+        let opts = StreamReadOptions::default()
+            .group(GROUP, me).count(1000);
+        let new: Option<StreamReadReply> =
+            rdb.xread_options(&[STREAM], &[">"], &opts).await?;
+        msgs = new.into_iter().flat_map(|r| r.keys)
+            .flat_map(|k| k.ids).collect();
+    }
+    if msgs.is_empty() {
+        return Ok(0);
+    }
+    let lines: Vec<String> = msgs.iter()
+        .map(|m| m.get("e").unwrap_or_default()).collect();
+    let batch = format!("[{}]", lines.join(","));
+    // An error here returns before XACK: the lines are tried again.
+    sqlx::query(INSERT_BATCH).bind(batch).execute(db).await?;
+    let ids: Vec<&str> = msgs.iter().map(|m| m.id.as_str()).collect();
+    redis::pipe().atomic()
+        .xack(STREAM, GROUP, &ids)
+        .xdel(STREAM, &ids) // so the stream's length = backlog
+        .query_async::<()>(rdb).await?;
+    Ok(msgs.len())
+}
+```
+
+```ruby
+# Yields batches of up to 1,000 lines, and acknowledges them after the
+# block returns. If the block raises, nothing is acknowledged and the
+# batch is tried again, by us or by another flusher.
+def consume(consumer:, count: 1_000)
+  ensure_group
+  loop do
+    batch = claim_stale(consumer, count) # pending > 60 s: owner died
+    if batch.empty?
+      batch = redis.xreadgroup(GROUP, consumer, STREAM, ">", count:)
+                   &.fetch(STREAM, []) || []
+    end
+    break if batch.empty?
+
+    yield(batch.map { |id, fields| [id, JSON.parse(fields.fetch("e"))] })
+    ids = batch.map(&:first)
+    redis.multi do |m|
+      m.xack(STREAM, GROUP, ids)
+      m.xdel(STREAM, ids) # keep XLEN == backlog
+    end
+  end
+end
+
+# FlushLogsJob: insert_all skips rows whose (event_id, ts) exists.
+LogBuffer.consume(consumer:) do |batch|
+  rows = batch.map { |_id, entry| entry.slice(*COLUMNS) }
+  rows.select! { window&.cover?(Time.iso8601(it["ts"])) } # day dropped?
+  LogEntry.insert_all(rows) if rows.any?
+end
+```
+
+```sql
+-- 1,000 lines in one statement, sent as one JSON array. A line that was
+-- stored before (a retry, or a flusher that died before XACK) has the
+-- same (event_id, ts) and is skipped.
+INSERT INTO log_entries
+  (event_id, ts, received_at, service, level, message, trace_id, attrs)
+SELECT event_id, ts, received_at, service, level, message, trace_id,
+       coalesce(attrs, '{}')
+  FROM jsonb_to_recordset($1::jsonb) AS l(
+         event_id uuid, ts timestamptz, received_at timestamptz,
+         service text, level text, message text, trace_id text,
+         attrs jsonb)
+    ON CONFLICT (event_id, ts) DO NOTHING;
+```
+
+</CodeTabs>
+
+The whole batch goes to Postgres as one JSON array, unpacked with `jsonb_to_recordset`. That's one parameter, one round trip, and one statement for 1,000 rows, in any language.
+
+### Measured: three ways to crash
+
+Ten thousand lines in the stream. Flusher A takes 1,000 and dies before storing them. Flusher B takes 1,000, **stores them**, and dies before acknowledging. Then flusher C runs:
+
+| | Result |
+|---|---:|
+| Rows stored after the crashes | 1,000 (B's) |
+| Lines pending | 2,000 (A's and B's) |
+| Lines C handled | 10,000, in 10 rounds |
+| Rows stored at the end | 10,000 |
+| Distinct event ids | 10,000 |
+| Left in the stream, left pending | 0, 0 |
+
+C claimed A's and B's lines, stored all of them, and B's thousand were skipped as duplicates. Nothing was lost, and nothing was stored twice. The Rust version did the same with client retries: 5,000 lines plus a second copy of 500 of them, 5,500 handled, 5,000 stored.
+
+### Why the client sets the key
+
+The duplicate check is on `(event_id, ts)`, not `event_id` alone. In a partitioned table, Postgres checks uniqueness inside each partition, so every unique key has to include the partition key.
+
+That has a consequence for clients. They must set **both** `event_id` and `ts` when the event happens, so a retry carries identical values. If a client leaves `ts` out, the server fills in its own clock, a retry gets a different time, and the same line is stored twice. The app has a spec that shows exactly that.
+
+---
+
+## One bad line that blocks everything
+
+A log line may contain the character `NUL` (`\u0000`). It's valid in JSON, and impossible in a Postgres text column. An early version of this app accepted it, and then the insert failed **for all 1,000 lines of the batch**. Nothing was acknowledged, so a minute later the batch was claimed again, and failed again, forever. All the lines behind it waited.
+
+This is a **poison message**, and I measured it in isolation: one `NUL` in the 501st of 1,000 lines, and Postgres refused the statement. Zero rows stored.
+
+The fix is to clean text before it enters the buffer, at the point where a bad line can still be refused alone:
+
+```ruby
+# Postgres can't store NUL in text, and rejects bytes that aren't UTF-8.
+def storable(value)
+  case value
+  when String then value.scrub("\uFFFD").delete("\u0000")
+  when Hash then value.to_h { |k, v| [storable(k.to_s), storable(v)] }
+  when Array then value.map { storable(it) }
+  else value
+  end
+end
+```
+
+That fixes this one cause. The general defence, which this app doesn't have, is a **dead letter queue**: after a few failures, split the batch in halves until the bad line is alone, store the rest, and put that one aside for a person to look at. The cleaning catches the poison you know about; the dead letter queue catches the one you don't.
+
+---
+
+## Batches, and what indexes cost
+
+### Measured: batch size
+
+Twenty thousand lines, inserted through the same `jsonb_to_recordset` statement, with different batch sizes:
+
+| Lines per INSERT | Lines/s |
+|---:|---:|
+| 1 | 5,442 |
+| 10 | 16,128 |
+| 100 | 39,366 |
+| 1,000, all indexes | 44,210 |
+| 1,000, only the keys | 95,339 |
+
+One line per statement manages about 5,000 a second on this laptop, a quarter of the 20,000 the estimate asks for. Batching makes it eight times faster, mostly by the time you reach 100 lines. Going from 100 to 1,000 adds little more speed, but it does cut the number of statements by ten.
+
+The last row is the price of the four search indexes: they cost more than half the write speed. That's fine for this design, where searching matters too. It's also the reason specialized log stores index much less than this, as we'll see under scaling.
+
+---
+
+## Days as tables
+
+```mermaid
+flowchart TB
+  L[log_entries<br/>holds no rows itself] --> D1[log_entries_20261218<br/>past the 7 days: dropped]
+  L --> D2[log_entries_20261219 … 25]
+  L --> D3[log_entries_20261226<br/>today: all writes go here]
+  L --> D4[log_entries_20261227 … 29<br/>empty, ready]
+```
+
+The parent table holds nothing. Each day is its own table, and Postgres sends each row to the right one by its `ts`. That buys two things.
+
+**Retention becomes a `DROP TABLE`.** Deleting a day row by row means touching every row and every index entry, and the disk only becomes reusable after vacuum. Dropping the day's table removes its files.
+
+**Searches only touch the days they need.** "The last hour" reads today's table and ignores the rest. That's called **partition pruning**.
+
+The danger is a missing table: an insert for a day without a partition fails. So the job creates tables three days ahead and runs every hour, which means it would have to miss 72 runs in a row before today had nowhere to write:
+
+<CodeTabs>
+
+```go
+// Maintain makes sure a table exists for yesterday, today and the next
+// three days, and drops every day older than the retention period. It
+// runs every hour, so a missed run or two never leaves today without a
+// table to write to.
+func Maintain(ctx context.Context, db *sql.DB, today time.Time,
+	keep int) error {
+	for d := -1; d <= 3; d++ {
+		day := today.AddDate(0, 0, d)
+		_, err := db.ExecContext(ctx, fmt.Sprintf(`
+			CREATE TABLE IF NOT EXISTS log_entries_%s
+			PARTITION OF log_entries FOR VALUES FROM ('%s') TO ('%s')`,
+			day.Format("20060102"), day.Format(time.DateOnly),
+			day.AddDate(0, 0, 1).Format(time.DateOnly)))
+		if err != nil {
+			return err
+		}
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT c.relname FROM pg_inherits i
+		  JOIN pg_class c ON c.oid = i.inhrelid
+		 WHERE i.inhparent = 'log_entries'::regclass`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var old []string
+	cutoff := today.AddDate(0, 0, -keep).Format("20060102")
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if strings.TrimPrefix(name, "log_entries_") < cutoff {
+			old = append(old, name)
+		}
+	}
+	for _, name := range old { // a whole day, gone at once
+		if _, err := db.ExecContext(ctx, "DROP TABLE "+name); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+```
+
+```ts
+const day = (d: Date, plus: number) =>
+  new Date(d.getTime() + plus * 86_400_000).toISOString().slice(0, 10)
+
+// Makes sure a table exists for yesterday, today and the next three
+// days, and drops every day older than the retention period. It runs
+// every hour, so a missed run or two never leaves today without a table.
+export async function maintain(
+  db: Pool, today: Date, keep: number,
+): Promise<void> {
+  for (let d = -1; d <= 3; d++) {
+    const from = day(today, d)
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS log_entries_${from.replaceAll('-', '')}
+      PARTITION OF log_entries
+      FOR VALUES FROM ('${from}') TO ('${day(today, d + 1)}')`)
+  }
+  const { rows } = await db.query<{ relname: string }>(`
+    SELECT c.relname FROM pg_inherits i
+      JOIN pg_class c ON c.oid = i.inhrelid
+     WHERE i.inhparent = 'log_entries'::regclass`)
+  const cutoff = day(today, -keep).replaceAll('-', '')
+  for (const { relname } of rows) {
+    if (relname.replace('log_entries_', '') < cutoff) {
+      await db.query(`DROP TABLE ${relname}`) // a whole day, at once
+    }
+  }
+}
+```
+
+```rust
+/// Makes sure a table exists for yesterday, today and the next three
+/// days, and drops every day older than the retention period. It runs
+/// every hour, so a missed run or two never leaves today without a table.
+pub async fn maintain(db: &PgPool, today: NaiveDate, keep: i64)
+    -> Result<(), sqlx::Error> {
+    for d in -1..=3 {
+        let day = today + Duration::days(d);
+        let next = day + Duration::days(1);
+        let name = day.format("log_entries_%Y%m%d");
+        // Built from a date we formatted ourselves, never from input:
+        // sqlx makes you say so before it runs a string it can't bind.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE TABLE IF NOT EXISTS {name} PARTITION OF log_entries
+             FOR VALUES FROM ('{day}') TO ('{next}')")))
+            .execute(db).await?;
+    }
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_inherits i
+           JOIN pg_class c ON c.oid = i.inhrelid
+          WHERE i.inhparent = 'log_entries'::regclass")
+        .fetch_all(db).await?;
+    let cutoff = (today - Duration::days(keep))
+        .format("log_entries_%Y%m%d").to_string();
+    for name in names.iter().filter(|n| **n < cutoff) {
+        // A whole day, gone at once.
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP TABLE {name}")))
+            .execute(db).await?;
+    }
+    Ok(())
+}
+```
+
+```ruby
+AHEAD = 3 # days created in advance, so a late job never fails inserts
+
+def maintain!(today: Date.current, retention_days: 7)
+  # Yesterday too: clients may send slightly old logs.
+  (today - 1..today + AHEAD).each { create_for(it) }
+  existing.each { |day| drop_for(day) if day < today - retention_days }
+end
+
+def create_for(day)
+  conn.execute(<<~SQL)
+    CREATE TABLE IF NOT EXISTS #{name(day)} PARTITION OF log_entries
+    FOR VALUES FROM ('#{day.iso8601}') TO ('#{(day + 1).iso8601}')
+  SQL
+end
+
+# Retention = DROP TABLE: instant, frees disk at once, no vacuum.
+def drop_for(day) = conn.execute("DROP TABLE IF EXISTS #{name(day)}")
+```
+
+</CodeTabs>
+
+Lines with a timestamp more than an hour in the future, or in a day that's already dropped, are refused at ingest with a reason. A line that waited in the buffer while its day was dropped is skipped by the flusher, instead of failing its batch forever.
+
+### Measured: DELETE against DROP
+
+One day partition with a million rows and all its indexes, 457 MB on disk:
+
+| | Time | Disk afterwards |
+|---|---:|---:|
+| `DELETE` the day | 7.8 s | 457 MB: nothing freed |
+| then `VACUUM` | 3.3 s | 248 MB, and the rest only reusable by this table |
+| `DROP TABLE` of the same day | 1.2 s | 0: the files are gone |
+
+And this is a million rows. The real day has 1.7 billion. `DELETE` grows with the number of rows, so at that size it's hours of extra work every night, competing with the 20,000 writes a second. Dropping an empty partition took 10 ms, so most of the 1.2 seconds is the file system removing 457 MB.
+
+### Measured: pruning
+
+The plan for "orders, the last hour, newest first":
+
+```
+Limit
+  ->  Index Scan using log_entries_20261226_service_ts_idx
+        on log_entries_20261226
+```
+
+One partition, one index. The same query without a time range turns into an `Append` over every partition, ten of them here. With 6 TB, that's why the API always applies a time range, the last hour unless you say otherwise, and refuses one longer than seven days.
+
+---
+
+## Search, and following a request
+
+Pages continue at `(ts, id)`, newest first, rather than using `OFFSET`. New lines arrive all the time, and with `OFFSET` every page would shift under you while you read. The `id` is part of the cursor because two lines can share a timestamp.
+
+`level=warn` means "warn and worse", which is what you want while debugging. And `q` takes a web-search style query, so `"insufficient funds" -retry` works as you'd expect.
+
+The trace view is what makes this useful in an incident. It depends on one thing that happens *outside* this service: every service passes the trace id along.
+
+```mermaid
+sequenceDiagram
+  participant G as gateway
+  participant O as orders
+  participant P as payments
+  participant L as Log service
+  G->>O: POST /orders, traceparent: a1b2
+  O->>P: POST /charges, traceparent: a1b2
+  G-)L: lines with trace_id a1b2
+  O-)L: lines with trace_id a1b2
+  P-)L: lines with trace_id a1b2
+  Note over L: GET /v1/traces/a1b2:<br/>all three, in time order
+```
+
+The first service makes the id and sends it in the `traceparent` header (a W3C standard) with every call it makes. Each service puts it into every line it logs. Then one query by trace id shows the whole checkout, across three machines, in order.
+
+---
+
+## Saying no: backpressure
+
+If the database stops, the buffer grows. Without a limit, Redis eventually runs out of memory, and then everything in it is lost at once. So ingest checks the buffer's length first, and above a limit it answers `503`.
+
+```mermaid
+flowchart TB
+  A[Database slow] --> B[Buffer grows]
+  B -->|below the limit| C[202: services<br/>notice nothing]
+  B -->|at the limit| D[503: services keep<br/>lines on their disk]
+  D -->|database back| E[Buffer drains,<br/>services resend]
+```
+
+That's **backpressure**: the problem travels back to where there's room. The services' log agents have disks, and a batch waiting on disk for a few minutes harms nobody. The alternative, accepting everything until Redis dies, loses what was already accepted.
+
+How big should the limit be? I measured what a waiting line costs in Redis: 293 bytes for a line of 265 bytes, so about 30 bytes of overhead per stream entry. For the 10-minute outage the estimate asks for, that's 12 million lines of ~500 bytes, around 6.4 GB. The app's default limit is 500,000 lines, which is sized for a laptop: at 20,000 lines a second, it's only 25 seconds of outage. In production, that's a setting to raise, with Redis's memory to match.
+
+---
+
+## Every guard in one place
+
+| Risk | What handles it |
+|---|---|
+| A slow database slows the services | `202` after the buffer; storing happens later |
+| A worker dies holding lines | consumer group: pending lines are claimed after a minute |
+| A line is stored twice | `ON CONFLICT (event_id, ts) DO NOTHING` |
+| One bad line blocks its batch | clean text before the buffer |
+| One service floods everyone | rate limit per service, counting lines |
+| The buffer eats all memory | `503` above a limit |
+| A day without a table | created three days ahead, every hour |
+| Deleting old logs costs hours | `DROP TABLE` per day |
+| A search reads 6 TB | always a time range, at most seven days |
+
+---
+
+## When things break
+
+| Broken | Effect |
+|---|---|
+| Postgres slow or down | services notice nothing until the buffer is full, then get `503` |
+| A flusher crashes | another takes its lines after a minute; nothing twice |
+| Redis down | ingest fails, and clients keep their batches |
+| Redis loses its memory | **accepted lines are lost**; with its append-only file on, up to a second |
+| A service's clock is wrong | over an hour ahead: refused; slightly off: stored, and `received_at` shows it |
+| This whole service down | the services keep working; that's a rule for their logging library |
+
+What I'd watch:
+
+- **Buffer length, and the age of the oldest waiting line.** A growing buffer is the first sign of trouble, long before any `503`.
+- **Accepted against stored, per minute.** If they drift apart, lines are being lost somewhere.
+- **The same batch failing again and again.** That's a poison message, and everything behind it is stuck.
+- **Whether tomorrow's partition exists.** A cheap check that prevents a very loud failure.
+
+---
+
+## Scaling further
+
+```mermaid
+flowchart TB
+  A[App writes<br/>to stdout] --> V[Agent on<br/>every machine]
+  V --> K[(Kafka)]
+  K --> S[(Store:<br/>ClickHouse, Loki<br/>or OpenSearch)]
+  K --> AL[Alerting:<br/>errors per minute]
+  S --> O[(Object storage:<br/>older than a week)]
+```
+
+1. **An agent on every machine** (Fluent Bit, Vector). The app only writes to standard output or a file; the agent batches, retries, and keeps lines on disk while we say `503`. No app ever waits for a log system.
+2. **Kafka instead of a Redis Stream**: replicated across machines, and read by several consumers independently. The [Kafka](/blog/designing-kafka) article in this series builds one.
+3. **A store made for logs:**
+
+| | Good at | Costs |
+|---|---|---|
+| Elasticsearch, OpenSearch | any word in any field, at once | the index can be as big as the data |
+| ClickHouse | filtering and counting billions of rows; compresses ~10× | word search is weaker |
+| Loki | very cheap: only labels are indexed, text sits in object storage | slow without good labels |
+
+4. **Hot and cold**: a week on fast disks, a year in object storage, slow to search but cheap.
+5. **Sampling**: keep every error, and 1 in 100 successful requests, chosen by trace id so a request is kept whole or not at all.
+
+Alerting deserves its own reader of the stream, counting errors per service and minute. It shouldn't query the store every minute: the alert has to work when the store doesn't.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| `202` and a buffer | callers never wait for storage | a line appears seconds later, and may be lost with Redis |
+| At least once, with a unique key | nothing lost in a crash, nothing twice | one more index on the busiest table; clients must set the key |
+| A partition per day | retention for free, pruned searches | every unique key and every query needs `ts` |
+| `503` when full | a visible, limited problem | clients must be able to wait |
+| Postgres | one well-known database, enough for a small company | not for 850 GB a day |
+
+---
+
+## Questions you might get
+
+**Why not write to the database directly?** It works with ten services. With a hundred, every slow moment of the database becomes a slow moment of every service.
+
+**How do you know lines are getting lost?** Compare what was accepted with what was stored, per minute, and watch the age of the oldest waiting line.
+
+**What about passwords and personal data in logs?** Best removed before they leave the service, in the logging library. A second filter here can look for known patterns. Assume it misses some, and restrict who can search.
+
+**Why not `DELETE` old rows in small batches at night?** It works, but it's still a write for every row and every index entry, plus vacuum, and the disk isn't returned to the system. With daily partitions, retention costs nothing.
+
+**How is this different from an [ad click aggregator](/blog/designing-an-ad-click-aggregator)?** Both take a flood of events. Clicks are money, so each must count exactly once, and the result is a few sums. Logs aren't money: losing a second's worth in a Redis crash is acceptable, and the result is the lines themselves.
+
+---
+
+## Looking back
+
+The thing I took from this one is how much the shape of the data decides. "Written constantly, read rarely, never changed, worthless after a week" leads almost directly to a buffer, batches, at-least-once with a client key, and a table per day. None of those are clever on their own. Together they make a system where the expensive things, waiting, deleting and duplicating, simply don't happen.
+
+The bug I'd tell people about is the poison message. One character, valid where it entered and invalid where it landed, stopped every line behind it, and the retry logic that was supposed to make the system reliable made it retry forever. It's the question worth asking of any consumer that retries a batch: what happens when one item in it can never succeed?
