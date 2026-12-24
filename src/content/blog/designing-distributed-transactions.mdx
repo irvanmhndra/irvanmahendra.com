@@ -1,0 +1,1026 @@
+---
+title: "Designing Distributed Transactions: Two-Phase Commit and Sagas"
+excerpt: "Moving money between two machines means a moment when one is done and the other isn't. Two ways to make it all or nothing, built side by side on one bank and broken on purpose: a two-phase commit that's exact but makes everybody wait when its coordinator dies, and a saga that never waits but lets anyone watch the money in flight."
+publishedAt: 2026-12-26T01:00:00Z
+readingTime: 15
+tags: ["system-design", "transactions", "distributed-systems", "postgres"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Inside one database, moving money is one transaction: take 100 from A, give 100 to B, commit. Either both happen or neither does, and nobody ever sees the in-between.
+
+Now put A and B on different machines. There is no "both at once" any more. One machine finishes first, and in the moment before the other one does, anything can die: the machine, the network, the process that was coordinating it. Sooner or later, something does.
+
+I built a small bank to look at the two classic answers side by side. Thirty accounts over three shards, a coordinator, and failpoints to kill any part at the worst moment. This article explains both answers, shows what each one costs, and measures where each one hurts.
+
+**The short version:** a **two-phase commit** first collects a promise from every shard, then writes the decision in one place, then tells everybody. It's exact, but a shard that promised must wait, with its accounts locked, until it hears the decision. A **saga** does one local step after the other and undoes the first one if the second fails. It never locks anything, but between the steps the money is visibly nowhere. Most real systems pick the saga, and the reasons are more practical than theoretical.
+
+The code samples are trimmed to what matters, with a tab per language. I ran all of them on the same scenarios, and they give the same results as the app's own code. The Ruby tab is the app's code, trimmed. The SQL tabs show the same ideas in Postgres, which can take part in a two-phase commit itself.
+
+---
+
+## What it has to do
+
+- Move money between two accounts, on the same shard or on two.
+- Say no when there's too little money, or the account is closed.
+- Add up all accounts at one moment: an audit.
+- Do it both ways, and survive being killed at any point.
+
+And how well:
+
+- **All or nothing.** Never taken from one and not given to the other.
+- **Once,** however often a client asks.
+- **Back on its feet alone** after any crash.
+- With two-phase commit, **nobody ever sees half a transfer.**
+
+---
+
+## The numbers
+
+A bank with 10 million transfers a day:
+
+| | Calculation | Result |
+|---|---|---:|
+| Transfers | 10M / 86,400 s | ~116/s, ~1,000/s on payday |
+| On two shards | with 16 shards | 15 of 16 transfers |
+| Disk syncs, 2PC | prepare, decision, then a commit on each shard | 4 in a row |
+| Time, 2PC | 4 syncs + 3 network trips | 2 to 6 ms |
+| Locked | that whole time | |
+| One account's limit | 1 / 5 ms | **~200 transfers/s** |
+
+The total isn't the problem. One *hot* account is: a merchant, a payroll account, a fee account. It can do one locked transfer after the other, and that's it, however many shards you add.
+
+The cheapest distributed transaction is the one you don't need. Splitting accounts by customer rather than by number keeps most transfers on one shard, where an ordinary transaction does the job.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    C["clients"] --> K["coordinator<br/>with its own journal"]
+    K --> S0["shard 0<br/>A00, A03, A06 …"]
+    K --> S1["shard 1<br/>A01, A04, A07 …"]
+    K --> S2["shard 2<br/>A02, A05, A08 …"]
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Coordinator | runs both protocols, keeps the decisions | 2PC: promised accounts stay locked. Saga: money stays in flight |
+| Shard | its accounts, its locks, its promises | transfers that touch it fail or wait |
+| Journals | one per process, only appended, synced | everything is replayed from them after a crash |
+
+Every process writes a journal: one checksummed line per record, only appended. State is whatever replaying the journal gives, the same way live as after a crash. Many threads append, and the first one that waits syncs for all of them, so a hundred promises can share one `fsync`.
+
+---
+
+## The API
+
+| Request | To | What it does |
+|---|---|---|
+| `transfer` id, mode, from, to, amount | coordinator | `committed`, `aborted`, `done`, `failed` or `compensated` |
+| `audit` | coordinator | the sum of all accounts at one moment |
+| `status` tx | coordinator | asked by a shard that's still waiting |
+| `prepare`, `commit`, `abort` | shard | the two phases |
+| `step` id | shard | one saga step, done once |
+
+The client picks the transfer's id. Asked again with the same id, the coordinator gives the same answer, or `in_progress` while the first request is still at work. A client that got no answer simply asks again.
+
+---
+
+## Two-phase commit
+
+```mermaid
+sequenceDiagram
+    participant C as coordinator
+    participant S1 as shard 1 (A01)
+    participant S2 as shard 2 (A02)
+    C->>S1: prepare: A01 −100
+    C->>S2: prepare: A02 +100
+    S1-->>C: yes (on its disk, A01 locked)
+    S2-->>C: yes (on its disk, A02 locked)
+    Note over C: "commit" on its disk:<br/>from here on, it has happened
+    C->>S1: commit
+    C->>S2: commit
+```
+
+Phase one asks every shard: can you do this, and keep it possible until I tell you? A *yes* is a promise. The shard writes it to its disk before answering and locks the accounts, because the promise must survive a crash. After a yes, the shard may no longer decide alone.
+
+<CodeTabs>
+
+```go
+type Op struct {
+	Account string
+	Amount  int
+}
+
+type Vote struct{ Kind, Reason string } // "yes", "no" or "wait"
+
+type promise struct {
+	ops  []Op
+	born float64
+}
+
+type Shard struct {
+	balances map[string]int
+	closed   map[string]bool
+	locks    map[string]string // account -> transaction
+	prepared map[string]promise
+	steps    map[string]Result // saga steps, see below
+	journal  Journal
+}
+
+// Prepare: can you do this, and keep it possible until the coordinator
+// decides? A yes is a promise: the accounts stay locked until then.
+func (s *Shard) Prepare(tx string, ops []Op, born float64) Vote {
+	if _, ok := s.prepared[tx]; ok {
+		return Vote{Kind: "yes"} // asked again
+	}
+	for _, op := range ops {
+		holder, held := s.locks[op.Account]
+		if !held {
+			continue
+		}
+		// Wait-die: the older may wait for the younger, never the other
+		// way around. So nobody ever waits in a circle.
+		if born < s.prepared[holder].born {
+			return Vote{"wait", op.Account}
+		}
+		return Vote{"no", op.Account + " is held"}
+	}
+	for _, op := range ops {
+		if op.Amount > 0 && s.closed[op.Account] {
+			return Vote{"no", op.Account + " is closed"}
+		}
+		if s.balances[op.Account]+op.Amount < 0 {
+			return Vote{"no", op.Account + " has too little"}
+		}
+	}
+	// On the disk before the yes: the promise has to survive a crash.
+	s.journal.WriteAndSync(map[string]any{"t": "prepare", "tx": tx,
+		"ops": ops})
+	s.prepared[tx] = promise{ops, born}
+	for _, op := range ops {
+		s.locks[op.Account] = tx
+	}
+	return Vote{Kind: "yes"}
+}
+
+func (s *Shard) Commit(tx string) {
+	for _, op := range s.prepared[tx].ops {
+		s.balances[op.Account] += op.Amount
+		delete(s.locks, op.Account)
+	}
+	delete(s.prepared, tx)
+}
+
+func (s *Shard) Abort(tx string) {
+	for _, op := range s.prepared[tx].ops {
+		delete(s.locks, op.Account)
+	}
+	delete(s.prepared, tx)
+}
+```
+
+```ts
+type Op = [account: string, amount: number]
+interface Vote { vote: 'yes' | 'no' | 'wait'; reason?: string }
+
+export class Shard {
+  private locks = new Map<string, string>() // account -> transaction
+  private prepared = new Map<string, { ops: Op[]; born: number }>()
+
+  constructor(
+    private balances: Map<string, number>,
+    private closed: Set<string>,
+    private journal: Journal,
+  ) {}
+
+  // Can you do this, and keep it possible until the coordinator decides?
+  // A yes is a promise: the accounts stay locked until then.
+  prepare(tx: string, ops: Op[], born: number): Vote {
+    if (this.prepared.has(tx)) return { vote: 'yes' } // asked again
+
+    const held = ops.map(([account]) => account)
+      .find((account) => this.locks.has(account))
+    if (held) {
+      // Wait-die: the older may wait for the younger, never the other
+      // way around. So nobody ever waits in a circle.
+      const holder = this.prepared.get(this.locks.get(held)!)!
+      if (born < holder.born) return { vote: 'wait', reason: held }
+      return { vote: 'no', reason: `${held} is held` }
+    }
+    for (const [account, amount] of ops) {
+      if (amount > 0 && this.closed.has(account)) {
+        return { vote: 'no', reason: `${account} is closed` }
+      }
+      if (this.balances.get(account)! + amount < 0) {
+        return { vote: 'no', reason: `${account} has too little` }
+      }
+    }
+    // On the disk before the yes: the promise has to survive a crash.
+    this.journal.writeAndSync({ t: 'prepare', tx, ops })
+    this.prepared.set(tx, { ops, born })
+    for (const [account] of ops) this.locks.set(account, tx)
+    return { vote: 'yes' }
+  }
+
+  commit(tx: string): void {
+    for (const [account, amount] of this.prepared.get(tx)!.ops) {
+      this.balances.set(account, this.balances.get(account)! + amount)
+      this.locks.delete(account)
+    }
+    this.prepared.delete(tx)
+  }
+
+  abort(tx: string): void {
+    for (const [account] of this.prepared.get(tx)?.ops ?? []) {
+      this.locks.delete(account)
+    }
+    this.prepared.delete(tx)
+  }
+}
+```
+
+```rust
+pub type Op = (String, i64);
+
+#[derive(Debug, PartialEq)]
+pub enum Vote { Yes, No(String), Wait(String) }
+
+struct Promise { ops: Vec<Op>, born: f64 }
+
+pub struct Shard<J: Journal> {
+    balances: HashMap<String, i64>,
+    closed: HashSet<String>,
+    locks: HashMap<String, String>, // account -> transaction
+    prepared: HashMap<String, Promise>,
+    journal: J,
+}
+
+impl<J: Journal> Shard<J> {
+    /// Can you do this, and keep it possible until the coordinator
+    /// decides? A yes is a promise: the accounts stay locked until then.
+    pub fn prepare(&mut self, tx: &str, ops: Vec<Op>, born: f64) -> Vote {
+        if self.prepared.contains_key(tx) {
+            return Vote::Yes; // asked again
+        }
+        if let Some((held, _)) =
+            ops.iter().find(|(account, _)| self.locks.contains_key(account))
+        {
+            // Wait-die: the older may wait for the younger, never the
+            // other way around. So nobody ever waits in a circle.
+            let holder = &self.prepared[&self.locks[held]];
+            return if born < holder.born {
+                Vote::Wait(held.clone())
+            } else {
+                Vote::No(format!("{held} is held"))
+            };
+        }
+        for (account, amount) in &ops {
+            if *amount > 0 && self.closed.contains(account) {
+                return Vote::No(format!("{account} is closed"));
+            }
+            if self.balances[account] + amount < 0 {
+                return Vote::No(format!("{account} has too little"));
+            }
+        }
+        // On the disk before the yes: the promise has to survive a crash.
+        self.journal.write_and_sync(&format!("prepare {tx} {ops:?}"));
+        for (account, _) in &ops {
+            self.locks.insert(account.clone(), tx.to_string());
+        }
+        self.prepared.insert(tx.to_string(), Promise { ops, born });
+        Vote::Yes
+    }
+
+    pub fn commit(&mut self, tx: &str) {
+        for (account, amount) in self.prepared.remove(tx).unwrap().ops {
+            *self.balances.get_mut(&account).unwrap() += amount;
+            self.locks.remove(&account);
+        }
+    }
+
+    pub fn abort(&mut self, tx: &str) {
+        if let Some(promise) = self.prepared.remove(tx) {
+            for (account, _) in promise.ops {
+                self.locks.remove(&account);
+            }
+        }
+    }
+}
+```
+
+```ruby
+class Shard
+  def initialize(balances, closed, journal)
+    @balances, @closed, @journal = balances, closed, journal
+    @locks = {}    # account => transaction
+    @prepared = {} # transaction => {ops:, born:}
+  end
+
+  # Can you do this, and keep it possible until the coordinator decides?
+  # A yes is a promise: the accounts stay locked until then.
+  def prepare(tx, ops, born)
+    return yes if @prepared.key?(tx) # asked again
+
+    if (held = ops.map(&:first).find { |account| @locks.key?(account) })
+      # Wait-die: the older may wait for the younger, never the other
+      # way around. So nobody ever waits in a circle.
+      return vote("wait", held) if born < @prepared[@locks[held]][:born]
+
+      return vote("no", "#{held} is held")
+    end
+    ops.each do |account, amount|
+      if amount > 0 && @closed.include?(account)
+        return vote("no", "#{account} is closed")
+      end
+      if @balances[account] + amount < 0
+        return vote("no", "#{account} has too little")
+      end
+    end
+    # On the disk before the yes: the promise has to survive a crash.
+    @journal.write_and_sync("t" => "prepare", "tx" => tx, "ops" => ops)
+    @prepared[tx] = { ops:, born: }
+    ops.each { |account, _| @locks[account] = tx }
+    yes
+  end
+
+  def commit(tx)
+    @prepared.delete(tx)[:ops].each do |account, amount|
+      @balances[account] += amount
+      @locks.delete(account)
+    end
+  end
+
+  def abort(tx)
+    promise = @prepared.delete(tx) or return
+    promise[:ops].each { |account, _| @locks.delete(account) }
+  end
+
+  private
+
+  def yes = { "vote" => "yes" }
+  def vote(kind, reason) = { "vote" => kind, "reason" => reason }
+end
+```
+
+```sql
+-- Postgres can be a shard in somebody else's two-phase commit.
+-- (It needs max_prepared_transactions above 0; the default is 0.)
+CREATE TABLE accounts (
+  id      text PRIMARY KEY,
+  balance bigint NOT NULL CHECK (balance >= 0),
+  closed  boolean NOT NULL DEFAULT false
+);
+
+-- Phase one, sent by the coordinator to the shard that holds A01.
+BEGIN;
+SET LOCAL lock_timeout = '100ms'; -- held? then vote no, don't queue
+UPDATE accounts SET balance = balance - 100
+ WHERE id = 'A01' AND balance >= 100;
+-- 0 rows: vote no, and ROLLBACK. Otherwise promise it:
+PREPARE TRANSACTION 't-1';
+-- It's on the disk now, the row stays locked, and this connection
+-- can go away. The transaction survives even a restart.
+
+-- Phase two, from any connection, once the coordinator has decided:
+COMMIT PREPARED 't-1'; -- or ROLLBACK PREPARED 't-1'
+
+-- After a crash: what did this shard promise, and to whom?
+SELECT gid, prepared, owner FROM pg_prepared_xacts;
+```
+
+</CodeTabs>
+
+The SQL tab isn't decoration. Postgres has this built in: `PREPARE TRANSACTION` turns an open transaction into a promise that's on the disk, keeps its locks, and outlives the connection that made it. Any connection can later finish it with `COMMIT PREPARED`. That's how Postgres takes part in somebody else's two-phase commit.
+
+### The moment it happens is one line
+
+Phase two starts with one line in the coordinator's journal: `commit t-1`. Everything turns on it:
+
+| Shard 1 | Coordinator | Shard 2 |
+|---|---|---|
+| `prepare t-1 A01 −100` | | `prepare t-1 A02 +100` |
+| | **`commit t-1`** | |
+| `commit t-1` | | |
+| | | `commit t-1` |
+| | `done t-1` | |
+
+Cut this table at any line and ask what each process does after a restart. Above the coordinator's line, the transfer is aborted. Below it, it's committed, and whoever hasn't heard yet will be told. There's no third case. That's the whole trick: a decision about two machines is turned into a write on one disk.
+
+<CodeTabs>
+
+```go
+// TwoPhase runs both phases. The "commit" line in the coordinator's
+// journal is the moment the transfer happens: before it nothing has,
+// after it all has.
+func (c *Coordinator) TwoPhase(tx string, parts map[int][]Op) bool {
+	c.setPhase(tx, "voting")
+	votes := make(chan bool, len(parts))
+	for shard, ops := range parts {
+		go func() { votes <- c.prepare(shard, tx, ops) }() // no answer: no
+	}
+	commit := true
+	for range parts {
+		commit = <-votes && commit
+	}
+
+	c.mu.Lock()
+	if c.aborted[tx] { // a shard asked meanwhile, and heard abort
+		commit = false
+	}
+	var seq int
+	if commit {
+		c.phase[tx] = "deciding"
+		seq = c.journal.Append(map[string]any{"t": "commit", "tx": tx})
+	} else {
+		c.phase[tx] = "aborting"
+	}
+	c.mu.Unlock()
+
+	if commit {
+		c.journal.Wait(seq) // on the disk before anybody hears it
+		c.mu.Lock()
+		c.committed[tx] = true
+		c.mu.Unlock()
+	}
+	// Whoever doesn't answer now is told again later.
+	for shard := range parts {
+		c.tell(shard, tx, commit)
+	}
+	return commit
+}
+
+// Status answers a shard that promised and heard nothing. Only commits
+// are written, so "I don't know it" means abort ("presumed abort").
+func (c *Coordinator) Status(tx string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.committed[tx]:
+		return "commit"
+	case c.phase[tx] == "deciding": // on its way to the disk
+		return "wait"
+	case c.phase[tx] == "voting":
+		c.aborted[tx] = true // aborted now, and may never be committed
+	}
+	return "abort"
+}
+```
+
+```ts
+// Both phases. The "commit" line in the coordinator's journal is the
+// moment the transfer happens: before it nothing has, after it all has.
+// (One thread: nothing runs between two lines without an await.)
+async twoPhase(tx: string, parts: Map<number, Op[]>): Promise<boolean> {
+  this.phase.set(tx, 'voting')
+  const votes = await Promise.all([...parts].map(
+    ([shard, ops]) => this.prepare(shard, tx, ops))) // no answer: no
+  let commit = votes.every((yes) => yes)
+  if (this.aborted.delete(tx)) commit = false // a shard asked: abort
+
+  if (commit) {
+    this.phase.set(tx, 'deciding')
+    // On the disk before anybody hears it.
+    await this.journal.appendAndSync({ t: 'commit', tx })
+    this.committed.add(tx)
+  } else {
+    this.phase.set(tx, 'aborting')
+  }
+  // Whoever doesn't answer now is told again later.
+  await Promise.all([...parts.keys()].map(
+    (shard) => this.tell(shard, tx, commit)))
+  return commit
+}
+
+// A shard that promised and heard nothing asks. Only commits are
+// written, so "I don't know it" means abort ("presumed abort").
+status(tx: string): 'commit' | 'wait' | 'abort' {
+  if (this.committed.has(tx)) return 'commit'
+  if (this.phase.get(tx) === 'deciding') return 'wait' // being synced
+  // Still voting: it's aborted now, and may never be committed.
+  if (this.phase.get(tx) === 'voting') this.aborted.add(tx)
+  return 'abort'
+}
+```
+
+```rust
+/// Both phases. The "commit" line in the coordinator's journal is the
+/// moment the transfer happens: before it nothing has, after it all has.
+pub async fn two_phase(&self, tx: &str, parts: Vec<(usize, Vec<Op>)>)
+    -> bool {
+    self.state().phase.insert(tx.into(), Phase::Voting);
+    let votes = join_all(parts.iter()
+        .map(|(shard, ops)| self.prepare(*shard, tx, ops))).await;
+    let mut commit = votes.iter().all(|yes| *yes); // no answer: no
+
+    let seq = {
+        let mut state = self.state();
+        if state.aborted.remove(tx) {
+            commit = false; // a shard asked meanwhile, and heard abort
+        }
+        let phase = if commit { Phase::Deciding } else { Phase::Aborting };
+        state.phase.insert(tx.into(), phase);
+        commit.then(|| self.journal.append(&format!("commit {tx}")))
+    };
+    if let Some(seq) = seq {
+        self.journal.wait(seq).await; // on the disk before anybody hears
+        self.state().committed.insert(tx.into());
+    }
+    // Whoever doesn't answer now is told again later.
+    join_all(parts.iter().map(|(shard, _)| self.tell(*shard, tx, commit)))
+        .await;
+    commit
+}
+
+/// A shard that promised and heard nothing asks. Only commits are
+/// written, so "I don't know it" means abort ("presumed abort").
+pub fn status(&self, tx: &str) -> &'static str {
+    let mut state = self.state();
+    if state.committed.contains(tx) {
+        return "commit";
+    }
+    match state.phase.get(tx) {
+        Some(Phase::Deciding) => "wait", // on its way to the disk
+        Some(Phase::Voting) => {
+            state.aborted.insert(tx.into()); // and may never be committed
+            "abort"
+        }
+        _ => "abort",
+    }
+}
+```
+
+```ruby
+# Both phases. The "commit" line in the coordinator's journal is the
+# moment the transfer happens: before it nothing has, after it all has.
+def two_phase(tx, parts) # parts: shard => ops
+  @lock.synchronize { @phase[tx] = "voting" }
+  votes = parts.map { |shard, ops| Thread.new { prepare(shard, tx, ops) } }
+               .map(&:value) # in parallel; no answer counts as no
+  commit = votes.all? { |vote| vote["vote"] == "yes" }
+  seq = @lock.synchronize do
+    commit = false if @aborted.delete?(tx) # a shard asked, heard abort
+    @phase[tx] = commit ? "deciding" : "aborting"
+    @journal.append("t" => "commit", "tx" => tx) if commit
+  end
+  if commit
+    @journal.wait(seq) # on the disk before anybody hears it
+    @lock.synchronize { @committed << tx }
+  end
+  # Whoever doesn't answer now is told again later.
+  parts.each_key { |shard| tell(shard, tx, commit ? "commit" : "abort") }
+  commit
+end
+
+# A shard that promised and heard nothing asks. Only commits are written,
+# so "I don't know it" means abort ("presumed abort").
+def status(tx)
+  @lock.synchronize do
+    next "commit" if @committed.include?(tx)
+    next "wait" if @phase[tx] == "deciding" # on its way to the disk
+    # Still voting: it's aborted now, and may never be committed.
+    @aborted << tx if @phase[tx] == "voting"
+    "abort"
+  end
+end
+```
+
+</CodeTabs>
+
+### Presumed abort
+
+Only `commit` is written before anybody is told. An abort isn't written at all, and that's fine: a coordinator that comes back finds its commits and sends them again, and everything else is aborted by *not* being in the journal.
+
+A shard that has promised and hears nothing for 1.5 seconds asks. "I don't know it" means abort. The tricky case is a shard that asks while the votes are still coming in:
+
+```mermaid
+flowchart TB
+    Q["a shard asks: what became of t-1?"] --> A["committed and on the disk:<br/>commit"]
+    Q --> B["commit being written right now:<br/>wait, ask again"]
+    Q --> D["votes still coming in:<br/>abort, and remember that"]
+    Q --> E["never heard of it:<br/>abort"]
+```
+
+The third line matters. The shard that asked will let go of its locks as soon as it hears "abort". If the coordinator then collected the last yes and committed anyway, one shard would commit and the other wouldn't. So the coordinator remembers what it said, and that transaction can no longer be committed. In the samples, that's the `aborted` set.
+
+Seen from a shard, a transaction has only a few states, and only one of them is uncomfortable:
+
+```mermaid
+stateDiagram-v2
+    [*] --> promised : prepare, yes
+    [*] --> aborted : prepare, no
+    promised --> committed : told, or asked and heard commit
+    promised --> aborted : told, or asked and nobody knows it
+    promised --> promised : the coordinator doesn't answer
+```
+
+In `promised`, the accounts are locked, and the shard can't leave that state by itself.
+
+### What it costs: the waiting
+
+Now let the coordinator die right after the votes:
+
+```mermaid
+sequenceDiagram
+    participant C as coordinator
+    participant S1 as shard 1
+    participant T as another transfer
+    C->>S1: prepare: A01 −100
+    S1-->>C: yes, A01 locked
+    Note over C: dies before deciding
+    T->>S1: prepare: A01 −20
+    S1-->>T: no: A01 is held
+    S1->>C: what became of it? (no answer)
+    Note over S1: still waiting, still locked
+    Note over C: back 2 s later
+    S1->>C: what became of it?
+    C-->>S1: not in my journal: abort
+```
+
+The shard *can't* decide alone. Maybe the coordinator wrote "commit" a microsecond before it died, and the other shard has already moved the money. Maybe it didn't. Until somebody knows, the account stays locked, and every other transfer that touches it fails.
+
+I checked this with Postgres, using the SQL tab above on a throwaway instance. One connection prepared a transaction on A01 and closed. Another transfer on A01 then waited until its 2-second lock timeout ran out. Then I killed Postgres itself, without a clean shutdown, and started it again. The prepared transaction was still there in `pg_prepared_xacts`, and A01 was *still* locked. Only `COMMIT PREPARED` released it. A plain read, meanwhile, saw the old balance without waiting, because Postgres keeps old versions of rows for readers.
+
+That's the defining property of two-phase commit. It's safe, and it can block, and if the coordinator's disk is gone for good, a person has to decide.
+
+### No waiting in a circle: wait-die
+
+Two transfers, each holding one account and waiting for the other's, wait forever. The shards use **wait-die**: a transaction that finds an account held may wait only if it's older than the holder. A younger one gives up at once. Waits only go from old to young, so they can never form a circle, and nobody has to search for deadlocks.
+
+```mermaid
+flowchart TB
+    T["transfer T finds A01 held by H"] --> O["T is older than H:<br/>T may wait"]
+    T --> Y["T is younger than H:<br/>T is refused at once"]
+    O --> N["waits only point from old to young,<br/>so they never close a circle"]
+    Y --> N
+```
+
+The app's first version only had "give up at once", and the demo showed the cost: an audit needs all 30 accounts at the same moment, and with transfers running it never got them. Not one audit went through. Now an audit tries again, keeping the age of its first try, until it's the oldest one around and may wait.
+
+---
+
+## Sagas
+
+A saga gives up on "at the same time". It's a sequence of local transactions, each committed on its own, with a way back for each:
+
+```mermaid
+sequenceDiagram
+    participant C as coordinator
+    participant S1 as shard 1 (A01)
+    participant S0 as shard 0 (A27, closed)
+    Note over C: "saga t-9 begins" on its disk
+    C->>S1: t-9:debit, A01 −100
+    S1-->>C: ok (done, everybody can see it)
+    Note over S1,S0: here, 100 are nowhere
+    C->>S0: t-9:credit, A27 +100
+    S0-->>C: no: closed
+    C->>S1: t-9:refund, A01 +100
+    S1-->>C: ok
+    Note over C: "compensated"
+```
+
+<CodeTabs>
+
+```go
+type Result struct {
+	OK     bool
+	Reason string
+}
+
+// RunSaga: one step after the other, and back if needed. step asks the
+// right shard until it answers; every step has a name, so asking again
+// is always safe.
+func RunSaga(id, from, to string, amount int,
+	step func(name, account string, amount int, refund bool) Result,
+) string {
+	if !step(id+":debit", from, -amount, false).OK {
+		return "failed" // nothing happened
+	}
+	// Here the money is nowhere, and anybody can see that.
+	if step(id+":credit", to, amount, false).OK {
+		return "done"
+	}
+	step(id+":refund", from, amount, true)
+	return "compensated"
+}
+
+// Step runs on a shard: once. Asked again, the same answer.
+func (s *Shard) Step(id, account string, amount int, refund bool) Result {
+	if r, ok := s.steps[id]; ok {
+		return r
+	}
+	r := Result{OK: true}
+	switch {
+	case !refund && amount > 0 && s.closed[account]:
+		r = Result{false, account + " is closed"}
+	case s.balances[account]+amount < 0:
+		r = Result{false, account + " has too little"}
+	}
+	// A refund gives back what was taken: it may not fail, or the saga
+	// is stuck half way.
+	s.journal.WriteAndSync(map[string]any{"t": "step", "id": id,
+		"account": account, "amount": amount, "result": r})
+	if r.OK {
+		s.balances[account] += amount
+	}
+	s.steps[id] = r
+	return r
+}
+```
+
+```ts
+interface Result { ok: boolean; reason?: string }
+type Step = (name: string, account: string, amount: number,
+  refund: boolean) => Promise<Result>
+
+// One step after the other, and back if needed. step asks the right
+// shard until it answers; every step has a name, so asking again is safe.
+export async function runSaga(
+  id: string, from: string, to: string, amount: number, step: Step,
+): Promise<'failed' | 'done' | 'compensated'> {
+  const debit = await step(`${id}:debit`, from, -amount, false)
+  if (!debit.ok) return 'failed' // nothing happened
+
+  // Here the money is nowhere, and anybody can see that.
+  const credit = await step(`${id}:credit`, to, amount, false)
+  if (credit.ok) return 'done'
+
+  await step(`${id}:refund`, from, amount, true)
+  return 'compensated'
+}
+
+// On a shard: a step happens once. Asked again, the same answer.
+// Books: a shard's balances, closed accounts, steps and journal.
+export function shardStep(
+  shard: Books, id: string, account: string, amount: number,
+  refund: boolean,
+): Result {
+  const known = shard.steps.get(id)
+  if (known) return known
+
+  let result: Result = { ok: true }
+  if (!refund && amount > 0 && shard.closed.has(account)) {
+    result = { ok: false, reason: `${account} is closed` }
+  } else if (shard.balances.get(account)! + amount < 0) {
+    result = { ok: false, reason: `${account} has too little` }
+  }
+  // A refund gives back what was taken: it may not fail, or the saga
+  // is stuck half way.
+  shard.journal.writeAndSync({ t: 'step', id, account, amount, result })
+  if (result.ok) {
+    shard.balances.set(account, shard.balances.get(account)! + amount)
+  }
+  shard.steps.set(id, result)
+  return result
+}
+```
+
+```rust
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outcome { pub ok: bool, pub reason: Option<String> }
+
+/// One step after the other, and back if needed. `step` asks the right
+/// shard until it answers; every step has a name, so asking again is
+/// always safe.
+pub fn run_saga(id: &str, from: &str, to: &str, amount: i64,
+                mut step: impl FnMut(&str, &str, i64, bool) -> Outcome)
+    -> &'static str {
+    if !step(&format!("{id}:debit"), from, -amount, false).ok {
+        return "failed"; // nothing happened
+    }
+    // Here the money is nowhere, and anybody can see that.
+    if step(&format!("{id}:credit"), to, amount, false).ok {
+        return "done";
+    }
+    step(&format!("{id}:refund"), from, amount, true);
+    "compensated"
+}
+
+// Books: a shard's balances, closed accounts, steps and journal.
+impl<J: Journal> Books<J> {
+    /// On a shard: a step happens once. Asked again, the same answer.
+    pub fn step(&mut self, id: &str, account: &str, amount: i64,
+                refund: bool) -> Outcome {
+        if let Some(known) = self.steps.get(id) {
+            return known.clone();
+        }
+        let refused = |reason| Outcome { ok: false, reason: Some(reason) };
+        let closed = !refund && amount > 0 && self.closed.contains(account);
+        let result = if closed {
+            refused(format!("{account} is closed"))
+        } else if self.balances[account] + amount < 0 {
+            refused(format!("{account} has too little"))
+        } else {
+            Outcome { ok: true, reason: None }
+        };
+        // A refund gives back what was taken: it may not fail, or the
+        // saga is stuck half way.
+        self.journal.write_and_sync(&format!("step {id} {result:?}"));
+        if result.ok {
+            *self.balances.get_mut(account).unwrap() += amount;
+        }
+        self.steps.insert(id.to_string(), result.clone());
+        result
+    }
+}
+```
+
+```ruby
+# The coordinator: one step after the other, and back if needed. Every
+# step has a name, so asking again is always safe.
+def run_saga(id, from, to, amount)
+  debit = step("#{id}:debit", from, -amount)
+  return "failed" unless debit["ok"] # nothing happened
+
+  # Here the money is nowhere, and anybody can see that.
+  credit = step("#{id}:credit", to, amount)
+  return "done" if credit["ok"]
+
+  step("#{id}:refund", from, amount, compensation: true)
+  "compensated"
+end
+
+# A shard: a step happens once. Asked again, the same answer.
+def step(id, account, amount, compensation: false)
+  return @steps[id] if @steps.key?(id)
+
+  result =
+    if !compensation && amount > 0 && @closed.include?(account)
+      { "ok" => false, "reason" => "#{account} is closed" }
+    elsif @balances[account] + amount < 0
+      { "ok" => false, "reason" => "#{account} has too little" }
+    else
+      { "ok" => true }
+    end
+  # A refund gives back what was taken: it may not fail, or the
+  # saga is stuck half way.
+  @journal.write_and_sync("t" => "step", "id" => id, "result" => result,
+                          "account" => account, "amount" => amount)
+  @balances[account] += amount if result["ok"]
+  @steps[id] = result
+end
+```
+
+```sql
+CREATE TABLE steps (
+  id     text PRIMARY KEY, -- 't-17:debit': a step happens once
+  ok     boolean NOT NULL,
+  reason text
+);
+
+-- One saga step on one shard, in one local transaction.
+CREATE FUNCTION saga_step(step_id text, account text, amount bigint,
+                          refund boolean) RETURNS steps AS $$
+DECLARE
+  done steps;
+  acc accounts;
+BEGIN
+  SELECT * INTO done FROM steps WHERE id = step_id;
+  IF FOUND THEN RETURN done; END IF; -- asked again: the same answer
+
+  SELECT * INTO acc FROM accounts WHERE id = account FOR UPDATE;
+  IF NOT refund AND amount > 0 AND acc.closed THEN
+    done := (step_id, false, account || ' is closed');
+  ELSIF acc.balance + amount < 0 THEN
+    done := (step_id, false, account || ' has too little');
+  ELSE
+    -- A refund gives back what was taken: it may not fail.
+    UPDATE accounts SET balance = balance + amount WHERE id = account;
+    done := (step_id, true, NULL);
+  END IF;
+  INSERT INTO steps VALUES (done.*); -- the same id twice at once: one
+  RETURN done;                       -- of them fails, and asks again
+END $$ LANGUAGE plpgsql;
+```
+
+</CodeTabs>
+
+Two rules carry all the weight.
+
+**A step happens once.** Every step has a name, `t-9:debit`, and a shard that's asked again answers as it did the first time. So the coordinator can repeat anything it isn't sure of, including a whole saga after a crash.
+
+**A refund can't fail.** A closed account refuses new money, but not money that's being given back. If the way back could fail, a saga could get stuck halfway, with the money gone and nowhere to return it.
+
+### Measured: the money in flight
+
+During the saga phase of the demo, the coordinator ran audits while transfers were going on. **46 of 49 audits saw less than the 30,000 that's in the bank**, up to 643 short: money that had been debited and not yet credited. During the two-phase phase, all 7 audits saw exactly 30,000.
+
+Nothing was lost: afterwards, every saga had ended as done, failed or compensated, and the books added up. But anybody looking at the right moment sees half a transfer. That's normal for a saga, and it's why real ones show a "pending" state, or move the money through a transit account that's visible to everyone.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Half a transfer after a crash (2PC) | the decision is one line on one disk; promises are on disk before the yes |
+| A shard that never hears the decision | it asks; not written down means abort |
+| A shard asks while votes come in | answered abort, and that transaction may never commit |
+| Two transactions waiting for each other | wait-die: only the older one may wait |
+| An audit that never gets all accounts | it retries with the age of its first try |
+| A step done twice (saga) | steps have names; asked again, the same answer |
+| A refund that fails | refunds skip every check that could refuse them |
+| A client that asks twice | the transfer's id; the same answer again |
+| A half-written journal line | checksums; an unsynced tail is cut off, damage before it stops the start |
+
+---
+
+## When things break
+
+The app's demo runs 8 clients for 12 seconds with two-phase commit, then 10 seconds with sagas. In each phase the coordinator dies at each of its failpoints, one shard is killed and another frozen. My run:
+
+| | Two-phase commit | Saga |
+|---|---:|---:|
+| Succeeded | 369 committed | 692 done |
+| Refused, nothing happened | 1,093 aborted | 167 failed |
+| Taken and given back | | 85 |
+| Without an answer | 0 | 0 |
+| Median time | 25.5 ms | 38.9 ms |
+| Audits that saw exactly 30,000 | 7 of 7 | 3 of 49 |
+
+And afterwards, the books: 2,406 transfers and 2,292 money movements checked against what every shard recorded, each one whole or not at all, none twice, 30,000 in total.
+
+Look at why two-phase commit aborted so much: 718 times because an account was held and 267 because a shard was dead, but only 107 times for reasons that had to do with the money itself: too little of it, or a closed account. With 8 clients on 30 accounts, each transfer holding two accounts for the whole protocol, most transfers bump into another one. Contention is the other price of two-phase commit. While the coordinator was down, up to 13 accounts stayed locked, waiting for it.
+
+| Broken | Two-phase commit | Saga |
+|---|---|---|
+| Coordinator, before the decision | shards wait, then hear abort | nothing was begun |
+| Coordinator, after the decision | shards wait, then hear commit | goes on with the next step |
+| A shard, after its promise | finds the promise in its journal, asks | the same step gets the same answer |
+| The client gets no answer | asks again with the same id | the same |
+| The coordinator's disk is gone | **locked until a person decides** | half-done sagas stay half done |
+
+---
+
+## Measured: what the waiting costs
+
+The app's benchmark, with every process on my laptop, and each client on its own two accounts so that nobody waits for a lock:
+
+| | 2PC per second | median | Saga per second | median |
+|---|---:|---:|---:|---:|
+| 1 client | 68 | 15.1 ms | 117 | 8.8 ms |
+| 4 clients | 88 | 43.8 ms | 137 | 29.1 ms |
+| 13 clients | 129 | 97.2 ms | 188 | 67.0 ms |
+| 1 client, no fsync | 2,918 | 0.3 ms | 5,540 | 0.2 ms |
+
+The last line tells you where the time goes: almost all of it is waiting for the disk. A two-phase transfer waits for four syncs in a row, a saga for three. All the processes share one SSD here, and a Mac's full `fsync` takes several milliseconds, so more clients mostly share syncs rather than run in parallel. On a server SSD a sync takes well under a millisecond, and everything above gets that much faster.
+
+Then the hot account, with Postgres as the shard. Eight clients updating either their own account or all the same one, as a plain transaction or as `PREPARE TRANSACTION` plus `COMMIT PREPARED`:
+
+| | Own accounts | One shared account |
+|---|---:|---:|
+| plain, 1 client | 15,785/s | 15,289/s |
+| plain, 8 clients | 48,317/s | 19,920/s |
+| 2PC, 1 client | 7,205/s | 7,450/s |
+| 2PC, 8 clients | 20,602/s | **7,632/s** |
+
+With their own accounts, eight clients get nearly three times as far as one. On one shared account, eight clients get exactly as far as one: the account is locked from the prepare to the commit, so transfers on it happen one after the other, however many there are. These numbers are flattering, by the way. Postgres on a Mac doesn't force the drive's cache to disk by default, there's no network, and no coordinator writing its decision in the middle. Each of those adds to the time an account is locked, and lowers that ceiling directly.
+
+---
+
+## Scaling further
+
+1. **A coordinator that can't die.** If its disk is gone, so is every decision. Real systems write the decision into a replicated log: Spanner's coordinators are Paxos groups, and [Raft](/blog/designing-raft) would do the same job. It's still two-phase commit, but the coordinator never disappears.
+2. **Snapshot reads.** The audit here locks all 30 accounts. With multiple versions of every row, as Postgres has, it could read a consistent moment without locking anything.
+3. **One-phase commit** for transfers that stay on one shard. Most of them should, if accounts are split by customer.
+4. **Shorter journals.** They grow forever here. Real ones take snapshots and drop what's behind them.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Two-phase commit | exact, and simple for whoever uses it | locks for the whole protocol, and a coordinator that must come back |
+| Saga | nothing is ever locked | everybody can see half of it; every step needs a way back |
+| Presumed abort | aborts don't need to reach the disk first | a shard must ask, and must believe "I don't know it" |
+| Wait-die | no deadlocks, without looking for them | younger transactions are refused though nothing was wrong |
+| Steps with names | anything can be repeated safely | the names must be kept as long as somebody may ask |
+
+---
+
+## Questions you might get
+
+**Why not just do both updates and hope?** Between two updates on two machines, there's always a moment when one is done. With enough transfers, something dies in that moment every day.
+
+**2PC or saga for an online shop: order, payment, stock?** Saga. The payment provider won't take part in your two-phase commit: it won't lock your customer's money while your coordinator makes up its mind. Reserve the stock, charge, and release the stock if the charge fails. The [payment system](/blog/designing-a-payment-system) in this series faces the same choice, with a provider that doesn't offer two-phase commit at all.
+
+**And inside one bank?** Two-phase commit, if both sides are your own databases. Better still, keep the transfer on one shard.
+
+**What if a refund fails?** It has to be built so that it can't: no limits, no checks, retried until it works. If a step really can't be undone, put it last.
+
+**What exactly does 2PC block?** A shard that said yes can't decide alone. The coordinator may or may not have written "commit", and the shard can't tell which.
+
+**What's an outbox?** The smallest useful saga: write your change and "tell the others" in one local transaction, and send the message afterwards, as often as needed.
+
+---
+
+## Looking back
+
+Both protocols answer the same impossible request, "change two machines at once", by turning it into something possible. Two-phase commit turns it into one write on one disk, and pays with waiting. A saga turns it into a sequence of small, final steps, and pays with visibility.
+
+What surprised me was how often the choice is made for you. If anything in the transaction belongs to somebody else, a payment provider, a partner's API, an email, two-phase commit is off the table, because they won't hold locks for you. If everything is yours, the first question isn't which protocol, but whether the two accounts needed to be on different machines at all.
