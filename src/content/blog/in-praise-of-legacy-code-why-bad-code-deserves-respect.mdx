@@ -1,111 +1,69 @@
 ---
-title: "In Praise of Legacy Code: Why Bad Code Deserves Respect"
-excerpt: "Legacy code is often seen as a burden, but without it, most companies wouldn’t even exist. Let’s explore why we should respect it, not just hate it."
+title: "The Code That Got Us Here: Speed, Legacy, and Paying It Back"
+excerpt: "Legacy code is what a product looks like after it survived. Why the messy code deserves respect, when speed should win over polish, and what paying it back looks like."
 publishedAt: 2025-03-03
-readingTime: 4
+readingTime: 5
 tags: ["engineering", "mindset"]
 ---
 
-## Introduction
+You open a repository and find a function of 800 lines. No tests. Global state everywhere. The first instinct is to rewrite it.
 
-You open a repo and find a function with **800 lines of code** or a class with 20k lines of code.  
-No tests.  
-Global variables everywhere.  
-Your first instinct? *“Burn it with fire.”*  
+Before you do, ask a different question: how many requests has this function served? How many customers paid because it worked on the day they tried the product? Legacy code is rarely the work of people who didn't know better. More often it is what a product looks like after it survived.
 
-But pause for a moment.  
-What if that very piece of code has processed **millions of transactions**, closed million-dollar deals, and literally kept your company alive?
+This post is about both sides of that: why the code that got us here deserves respect, and why it still has to be paid back.
 
-This article is not about ignoring tech debt, but about appreciating the role of legacy code in shaping the companies we work for.
+## Two pulls on every engineer
 
----
+Every engineer wants code that is clean, well structured and fully tested. Every company wants features shipped before a competitor ships them. Both are right, and neither wins every time.
 
-## The Myth of Clean Code at All Times
+Carried too far, each one does damage:
 
-We often hear mantras about *clean code*, *refactoring*, and *best practices*.  
-But in the real world, startups don’t win by writing the prettiest code. They win by **shipping fast** and **proving value**.  
+- **Too much polish:** endless refactors, late releases, a product that is beautiful and unused.
+- **Too much speed:** tangled code, debt that compounds, a team that spends its weeks fighting fires.
 
-That messy PHP script written in 2012?  
-It probably helped validate product-market fit faster than a perfect, test-covered system that shipped six months too late.
+The skill is not choosing a side. It is knowing which one the situation calls for, and saying out loud which one you chose.
 
----
+## What building from scratch taught me
 
-## Legacy Code as a War Veteran
+At Mekari I was one of the first engineers on Mekari Sign, a digital signature product, and co-built its core backend APIs from scratch. Within its first twelve months it onboarded more than 50,000 users.
 
-Think of legacy code as a **war veteran**.  
-It’s scarred, patched up, and maybe limping… but it survived battles that newer systems never faced.  
+A product that new has one job before any other: proving that people want it. Code that is perfect but late proves nothing. So an early codebase carries decisions made for that moment, and some of them look odd a year later to someone who wasn't there.
 
-Would you mock a veteran because their armor looks dented?  
-Or would you respect the sacrifices that kept the kingdom safe?  
+The other half of the job came later. Part of my work there was moving 25+ legacy background jobs to Sidekiq workers with proper retries, and fixing slow endpoints by removing N+1 queries and adding the PostgreSQL indexes that were missing. None of that was glamorous. It was the bill for earlier speed, paid while the product kept running for its users.
 
-Legacy code is the same: ugly, yes — but it has a story of survival.
+Both halves are normal. A product that never needs this work either never grew or never shipped.
 
----
+## Why legacy code deserves respect
 
-## Concrete Contributions of “Ugly” Code
+Before rewriting, acknowledge what the old code has done:
 
-Before we rant, let’s acknowledge what legacy code has given us:
+- **It earned the revenue** that pays for the time you now spend refactoring it.
+- **It proved the product.** Customers stayed because it worked, not because it was elegant.
+- **It holds knowledge.** That strange `if` for one customer is often a real case nobody wrote down anywhere else.
+- **It shows the constraints** of its time: a deadline, a small team, requirements that changed weekly.
 
-- **Revenue**: That spaghetti code kept money flowing, paying salaries, rent, bonuses, and even your free office coffee.  
-- **Market validation**: It proved customers wanted the product.  
-- **Foundation**: It’s the imperfect floor you’re now standing on while building something better.  
-- **Lessons**: Even mistakes in legacy systems are valuable — showing us what *not* to repeat.
+Imagine yourself in the shoes of whoever wrote it: a demo in two days, a team of three, a product nobody had paid for yet. Would you have written the tests first?
 
-💡 *Humor break*: Sure, variable names like `temp1`, `data_final`, and `xyz123` look ridiculous. But maybe `xyz123` closed a $2M client deal back in the day.
+## When to choose which
 
----
+A few questions I find more useful than any rule:
 
-## The Emotional Side of Tech Debt
+1. **What is this code for?** A prototype or an experiment can be rough. Money, permissions and data that can't be recreated cannot.
+2. **Will this decision still matter in six months?** If yes, spend the time now. If no, keep it simple and move on.
+3. **Can it be undone safely?** Feature flags, tests on the paths that matter, and monitoring let you ship faster because mistakes are cheap to reverse.
+4. **Is the trade-off written down?** A shortcut everyone knows about is debt. A shortcut nobody remembers is a trap.
 
-New engineers often feel **frustration** when working with legacy code.  
-But imagine yourself five years ago:  
-- Underfunded.  
-- Investors demanding a demo.  
-- Deadline in 48 hours.  
+## Paying it back without stopping the world
 
-Would you write perfect tests… or just make sure the app doesn’t crash on demo day?  
+Respecting legacy code doesn't mean keeping it forever. It means changing it the way you would renovate a house people still live in:
 
-Legacy code is the artifact of those survival choices.  
-It reflects *urgency*, *constraints*, and *pragmatism*.  
+- **Learn what it does before changing it.** Tests written against current behaviour, odd parts included, are the safety net.
+- **Move in small steps.** One background job at a time, one endpoint at a time, each one shippable on its own.
+- **Measure, don't guess.** A slow endpoint usually has one or two causes that a query log shows in minutes.
+- **Leave notes.** The next person to read your code will be in your position today.
 
----
+## In short
 
-## Respect First, Refactor Later
+Perfection protects the future. Pragmatism delivers the present. Legacy code is where the two meet: the shortcuts that kept a product alive, waiting for someone to pay them back with care.
 
-Appreciating legacy code doesn’t mean we keep it forever.  
-But we start by **respecting what it achieved**.  
-
-Refactoring then becomes an act of *honoring history*, not of *erasing mistakes*.  
-It’s like renovating an old house: you preserve its role in the family’s story while making it livable for the future.
-
-🔑 Mindset shift: *“This code got us here. Now it’s our turn to carry it forward.”*
-
----
-
-## Practical Takeaways
-
-Next time you encounter legacy code, try asking yourself:
-
-1. What critical business value did this code enable?  
-2. What constraints shaped the decisions made here?  
-3. How can I make it better without dismissing its role in company history?  
-
-By shifting perspective, frustration turns into **gratitude** — and gratitude drives better engineering culture.
-
----
-
-## Conclusion
-
-Legacy code is not just a burden — it’s a **testament to survival and success**.  
-It paid salaries. It kept customers happy (or at least *somewhat* happy). It helped the company reach a stage where you even *can* refactor today.  
-
-So the next time you curse at that old, messy system, pause.  
-Take a deep breath.  
-Say: *“Thank you, legacy code, for getting us here.”*  
-
-Then… refactor it with love.  
-
----
-
-**Reflection Question:**  
-👉 What’s the ugliest piece of code in *your* company that secretly deserves a thank-you card?
+So the next time you open that 800-line function, start with "what does this do, and why was it built this way?" rather than "who wrote this?". Then refactor it, one safe step at a time.
