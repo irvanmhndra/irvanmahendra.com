@@ -1,0 +1,584 @@
+---
+title: "How MongoDB Works: What Changes When a Row Becomes a Document"
+excerpt: "MongoDB has B-trees, a journal, snapshots and followers, like everybody else. What's different is the unit: a whole document instead of a row. I took one apart byte by byte, then measured what embedding saves, what a growing array costs, how a counter loses 86% of its updates, and what a bad shard key does."
+publishedAt: 2026-12-26T23:00:00Z
+readingTime: 13
+tags: ["databases", "mongodb", "documents", "sharding"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Sixteen clients count to 3,200 together in MongoDB. Each one reads the document, adds one to a field, and writes the document back. No errors, and every write is confirmed by a majority of the servers.
+
+The counter ends at **453**.
+
+The same thing with one different line of code ends at exactly 3,200, and is just as fast.
+
+MongoDB has a reputation problem from both sides. Some remember it as the database that loses data, others as the one where you don't have to think about a schema. Neither helps much. Under the hood, it has the same parts as the other databases in this series. What's different is the unit it works with, and nearly everything that's good or painful about it comes from there.
+
+**The short version:** MongoDB stores documents, which are nested structures in a binary format called BSON. A document is read as a whole, written as a whole, and is the natural limit of what's atomic. So the most important decision is what goes into one document: things that are read together should be, and things that grow without limit shouldn't. Around that, there's a familiar engine with B-trees, a journal and snapshots, a replica set that copies a log, and sharding built in, where the choice of one key decides whether adding servers helps.
+
+I wrote a small BSON reader and a query router in Go to see how these work. The code samples are simplified from them, with a tab per language, and all four versions give the same results on the same document. The measurements are from MongoDB 9.0 on my laptop, with a replica set of three nodes, and later a cluster of three shards.
+
+This is part 7 of a series on databases. It refers back to [storage engines](/blog/b-trees-and-lsm-trees), [MVCC](/blog/mvcc-and-isolation-levels) and [replication](/blog/replication-and-failover) for the parts that work the same way here.
+
+---
+
+## What's in a document
+
+`{ _id: 7, name: "Ana", n: 100 }` is 35 bytes on disk before compression:
+
+```text
+23 00 00 00                        35 bytes in total
+10  _id\0   07 00 00 00            type 16 (integer), name, value
+02  name\0  04 00 00 00  Ana\0     type 2 (string), name, length, text
+10  n\0     64 00 00 00            type 16 (integer), name, value
+00                                 end
+```
+
+Two things stand out. Every value has a **type** in front of it. And every document carries the **names** of its fields, because there's no table definition that would have them.
+
+There's also no list of where the fields are. To find one, you start at the front and step over the ones you don't want:
+
+<CodeTabs>
+
+```go
+// size says how many bytes a value takes. It depends on the type only, or
+// is written at the front. (The rarer types are left out.)
+func size(typ byte, b []byte) int {
+	switch typ {
+	case 0x0a: // null
+		return 0
+	case 0x08: // true or false
+		return 1
+	case 0x10: // 32-bit integer
+		return 4
+	case 0x01, 0x09, 0x12: // float, date, 64-bit integer
+		return 8
+	case 0x07: // object id
+		return 12
+	}
+	n := int(binary.LittleEndian.Uint32(b))
+	switch typ {
+	case 0x02: // a string: length, then text
+		return 4 + n
+	case 0x03, 0x04: // a document or an array: the length includes itself
+		return n
+	}
+	panic("unknown type")
+}
+
+// Find returns the type and the bytes of the field at a path such as
+// "items.1.sku", or type 0 if there's none.
+func Find(doc []byte, path string) (byte, []byte) {
+	name, more, deeper := strings.Cut(path, ".")
+
+	for at := 4; doc[at] != 0; { // a zero ends the document
+		typ := doc[at]
+		end := at + 1 + bytes.IndexByte(doc[at+1:], 0)
+		value := doc[end+1:]
+		value = value[:size(typ, value)]
+
+		if string(doc[at+1:end]) == name {
+			if !deeper {
+				return typ, value
+			}
+			if typ == 0x03 || typ == 0x04 {
+				return Find(value, more)
+			}
+			return 0, nil
+		}
+		at = end + 1 + len(value) // not this one: step over it
+	}
+	return 0, nil
+}
+```
+
+```ts
+/**
+ * How many bytes a value takes. It depends on the type only, or is written
+ * at the front. (The rarer types are left out.)
+ */
+function size(type: number, doc: DataView, at: number): number {
+  switch (type) {
+    case 0x0a: // null
+      return 0;
+    case 0x08: // true or false
+      return 1;
+    case 0x10: // 32-bit integer
+      return 4;
+    case 0x01: // float
+    case 0x09: // date
+    case 0x12: // 64-bit integer
+      return 8;
+    case 0x07: // object id
+      return 12;
+    case 0x02: // a string: length, then text
+      return 4 + doc.getInt32(at, true);
+    case 0x03: // a document
+    case 0x04: // or an array: the length includes itself
+      return doc.getInt32(at, true);
+    default:
+      throw new Error('unknown type');
+  }
+}
+
+/**
+ * Returns the type and the position of the field at a path such as
+ * "items.1.sku", or null if there's none.
+ */
+function find(
+  doc: DataView,
+  path: string,
+  start = 0,
+): { type: number; at: number; length: number } | null {
+  const [name, ...more] = path.split('.');
+  let at = start + 4; // after the length
+
+  while (doc.getUint8(at) !== 0) { // a zero ends the document
+    const type = doc.getUint8(at++);
+    let field = '';
+    for (let c; (c = doc.getUint8(at++)) !== 0; ) {
+      field += String.fromCharCode(c); // enough for ASCII names
+    }
+    const length = size(type, doc, at);
+
+    if (field === name) {
+      if (more.length === 0) return { type, at, length };
+      if (type !== 0x03 && type !== 0x04) return null;
+      return find(doc, more.join('.'), at);
+    }
+    at += length; // not this one: step over it
+  }
+  return null;
+}
+```
+
+```rust
+/// How many bytes a value takes. It depends on the type only, or is written
+/// at the front. (The rarer types are left out.)
+fn size(kind: u8, b: &[u8]) -> usize {
+    let length = || i32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+    match kind {
+        0x0a => 0,               // null
+        0x08 => 1,               // true or false
+        0x10 => 4,               // 32-bit integer
+        0x01 | 0x09 | 0x12 => 8, // float, date, 64-bit integer
+        0x07 => 12,              // object id
+        0x02 => 4 + length(),    // a string: length, then text
+        // a document or an array: the length includes itself
+        0x03 | 0x04 => length(),
+        _ => panic!("unknown type"),
+    }
+}
+
+/// Returns the type and the bytes of the field at a path such as
+/// "items.1.sku".
+fn find<'a>(doc: &'a [u8], path: &str) -> Option<(u8, &'a [u8])> {
+    let (name, more) = match path.split_once('.') {
+        Some((name, more)) => (name, Some(more)),
+        None => (path, None),
+    };
+    let mut rest = &doc[4..]; // after the length
+
+    while rest[0] != 0 {
+        // a zero ends the document
+        let kind = rest[0];
+        let end = 1 + rest[1..].iter().position(|&b| b == 0)?;
+        let (field, after) = (&rest[1..end], &rest[end + 1..]);
+        let (value, next) = after.split_at(size(kind, after));
+
+        if field == name.as_bytes() {
+            return match (more, kind) {
+                (None, _) => Some((kind, value)),
+                (Some(more), 0x03 | 0x04) => find(value, more),
+                _ => None,
+            };
+        }
+        rest = next; // not this one: step over it
+    }
+    None
+}
+```
+
+```ruby
+# How many bytes a value takes, by type. (The rarer types are left out.)
+#   null, true or false, 32-bit integer, float, date, 64-bit integer, id
+SIZES = { 0x0a => 0, 0x08 => 1, 0x10 => 4,
+          0x01 => 8, 0x09 => 8, 0x12 => 8, 0x07 => 12 }.freeze
+
+def size(type, doc, at)
+  SIZES.fetch(type) do
+    length = doc.unpack1("l<", offset: at)
+    case type
+    when 0x02 then 4 + length    # a string: length, then text
+    when 0x03, 0x04 then length  # a document or array: includes itself
+    else raise ArgumentError, "unknown type"
+    end
+  end
+end
+
+# Returns the type and the bytes of the field at a path such as
+# "items.1.sku", or nil if there's none.
+def find(doc, path)
+  name, more = path.split(".", 2)
+  at = 4 # after the length
+
+  until doc.getbyte(at).zero? # a zero ends the document
+    type = doc.getbyte(at)
+    field = doc.unpack1("Z*", offset: at + 1)
+    at += field.bytesize + 2
+    length = size(type, doc, at)
+
+    if field == name
+      value = doc.byteslice(at, length)
+      return [ type, value ] unless more
+      return unless [ 0x03, 0x04 ].include?(type)
+      return find(value, more)
+    end
+    at += length # not this one: step over it
+  end
+end
+```
+
+</CodeTabs>
+
+Stepping over is cheap, because a value's length is known from its type or written at the front. A nested document is skipped in one jump, however large. But it's still one step per field. With 100 fields in between, a scan over 200,000 documents took 47 ms when it looked for the first field, and 81 ms for the last.
+
+That's the whole trick of the format: any structure you like, without telling anybody first, and the bill is paid on reading. The names repeated in every document sound wasteful, but blocks are compressed on disk. My 92 MB of orders took 20 MB.
+
+---
+
+## The engine underneath
+
+```mermaid
+flowchart LR
+  C[Client] --> D["mongod"]
+  D --> W["Cache:<br/>documents in memory,<br/>several versions"]
+  D --> J["Journal"]
+  D --> O["Oplog:<br/>a collection"]
+  W -->|"checkpoint,<br/>every 60 s"| F["B-tree files,<br/>compressed"]
+  O --> S["Secondaries"]
+```
+
+The storage engine is called WiredTiger, and it's a sound, modern one. Collections and indexes are B-trees. A journal makes writes survive a crash. Old versions are kept so that readers see a snapshot, and unlike in [Postgres](/blog/how-postgres-works), they're not in the middle of the table. A checkpoint never overwrites the previous one, it writes changed pages to new places.
+
+An index can point *into* a document. If you index `items.sku`, an order with ten items gets ten entries. It's called a **multikey** index, and it's what makes embedded lists searchable: finding the 50 or so orders with a given product among 100,000 took 0.9 ms.
+
+The **oplog** is the log that the followers read. It's an ordinary collection with a maximum size, which means you can read it too. MongoDB's *change streams* are a comfortable way to do that.
+
+---
+
+## Embed or refer?
+
+This is the question you'll spend the most time on. An order has items. Do they go into the order?
+
+```mermaid
+flowchart TB
+  subgraph E["Embedded"]
+    direction LR
+    E1["order 7<br/>customer: Ana<br/>items: [ 10 items ]"]
+  end
+  subgraph R["Referenced"]
+    direction LR
+    R1["order 7<br/>customer: Ana"] --- R2["item, order: 7"] --- R3["item, order: 7"] --- R4["…"]
+  end
+  E ~~~ R
+```
+
+I stored 100,000 orders with ten items each both ways:
+
+| | Embedded | Referenced |
+|---|---|---|
+| read one order | **74 µs** | 163 µs with two queries, 134 µs with `$lookup` |
+| read 1,000 orders | **15 ms** | 32 ms with `$lookup` |
+| rename a product everywhere | 45 documents to change | 1, if the name is only in the product |
+
+Embedding reads twice as fast here, and everything was in memory. When it has to come from disk, the gap gets bigger: the embedded order is in one place, the referenced items are in up to ten.
+
+The price is the last row. Embedding means copying, and copies have to be kept up to date. Sometimes that's not even a disadvantage: an order *should* remember the name and the price from the day it was placed.
+
+A rule that works well: **embed what belongs to the document, is read with it, and has a limit. Refer to what has a life of its own, or can grow forever.**
+
+---
+
+## The list that keeps growing
+
+The last part of that rule deserves numbers. Here's one document with a list, for example a chat with its messages, or a device with its readings. I added an element to lists of different lengths:
+
+| Elements already in the list | Add one | Change a *different* field | Read one small field |
+|---|---|---|---|
+| 10 | 0.2 ms | 0.1 ms | 0.05 ms |
+| 1,000 | 0.4 ms | 0.2 ms | 0.07 ms |
+| 10,000 | 1.5 ms | 0.6 ms | 0.3 ms |
+| 100,000 | **15 ms** | **5.1 ms** | **3.1 ms** |
+
+The first column is what you'd expect. The other two hurt more. Setting a tiny counter in the same document takes 5 ms, because a new version of the *whole* document is made in memory. Reading one number means loading all of it.
+
+The journal and the oplog stay small, by the way, at around 500 bytes per change. MongoDB writes down only the difference there. The work is in memory, and in the checkpoint, which has to write all of the document again.
+
+And there's a wall at the end. A document can have 16 MB at most:
+
+```text
+Resulting document after update is larger than 16777216
+```
+
+It works for years, and then one very active customer can't save anything any more. The fix is to give the elements their own collection, or the *bucket* pattern in between: one document per 100 messages, or per hour of readings. That's a list with a limit.
+
+---
+
+## One document at a time
+
+Back to the counter. A change to one document is atomic. But "read, add one, write back" isn't one change. It's a read, and later a write, and in between somebody else did the same.
+
+```mermaid
+sequenceDiagram
+  participant A as Client A
+  participant M as Document
+  participant B as Client B
+  A->>M: read: n = 7
+  B->>M: read: n = 7
+  A->>M: write the document, n = 8
+  B->>M: write the document, n = 8
+  Note over M: two increments, n = 8
+```
+
+Many object mappers do exactly this when you load an object, change it, and save it. And it doesn't only lose counts: B's copy overwrites *every* field that A changed.
+
+The fix is to send the change instead of the result:
+
+```js
+// loses updates
+const doc = await posts.findOne({ _id: 1 });
+doc.likes += 1;
+await posts.replaceOne({ _id: 1 }, doc);
+
+// doesn't: the server does it, in one step
+await posts.updateOne({ _id: 1 }, { $inc: { likes: 1 } });
+
+// for changes that need a decision: only if nobody was faster
+const result = await posts.updateOne(
+  { _id: 1, version: doc.version },
+  { $set: { status: 'published' }, $inc: { version: 1 } },
+);
+if (result.modifiedCount === 0) {
+  // somebody changed it: read again, decide again
+}
+```
+
+| 16 clients, 3,200 increments | Result | Time |
+|---|---|---|
+| read, then write the document | **453** | 2.1 s |
+| `$inc` | 3,200 | 2.0 s |
+| with a version check | 3,200, after 23,088 tries | 15 s |
+| read and write in a transaction | 3,200, after 18,171 tries | 12 s |
+
+The operators `$inc`, `$push`, `$min`, `$addToSet` and so on aren't a convenience. They're how you use the one thing that MongoDB guarantees for free.
+
+**There are transactions, too**, over several documents. They work on a snapshot, and when two of them change the same document, one gets an error and has to start again. That's what the 18,171 tries are. What they don't have is a *serializable* level. In the classic example, two doctors are on call, each checks that the other one is there, and both sign off. Each changes a *different* document, so there's no conflict. I ran it 200 times in transactions with both overlapping, and 200 times nobody was left on call.
+
+If you need such a rule, make both transactions write to the same document. Or put what belongs together into one document, and you don't need the transaction. If you find yourself using transactions everywhere, the data probably wants to be in tables.
+
+---
+
+## No schema means it's in your code
+
+MongoDB accepts any document in any collection. I inserted four payments: 100, the *text* `"250"`, one with the field misspelled as `amuont`, and 30.5. Then I asked for the total.
+
+It said **130.5**. No error. `$sum` skips what isn't a number, and a search for amounts over 20 doesn't find the text either.
+
+There's always a schema. The question is only whether something checks it. MongoDB can do it, with a validator on the collection:
+
+```js
+db.createCollection('payments', {
+  validator: {
+    $jsonSchema: {
+      required: ['amount'],
+      properties: { amount: { bsonType: ['int', 'long', 'decimal'] } },
+    },
+  },
+});
+```
+
+After that, the text was refused. It's worth having for every collection whose shape has settled, which is most of them. Note `decimal` in the list, and that `double` is missing: money doesn't belong in floating point here either.
+
+---
+
+## Replica sets, and the old reputation
+
+A replica set is what the [article on replication](/blog/replication-and-failover) describes: one primary, followers that copy its log, and an election by majority, with rules close to [Raft](/blog/designing-raft). It's built in. You don't need a separate tool that decides who leads.
+
+When the client hears "ok" is up to you, per write:
+
+| Write concern | "ok" means | One insert |
+|---|---|---|
+| `w: 1` | the primary has it in memory | 0.09 ms |
+| `w: 1, j: true` | it's in the primary's journal on disk | 5.8 ms |
+| `majority` | most of the servers have it | 5.9 ms |
+
+(On my laptop the time is nearly all disk. In a data centre, there's a network round trip as well, and a faster disk.)
+
+The reputation for losing data comes from the first row, or rather from the early years, when the default was even weaker. I tried it. I held up both followers, wrote 100 documents with `w: 1`, and killed the primary. All 100 had been confirmed, and after the election, **none of them was there**. A write with `majority` in the same situation didn't get an "ok" in the first place, but a timeout.
+
+One nice touch: when the old primary came back and had to throw its writes away, it saved them to files in a `rollback` folder. You have to know that it's there, though.
+
+Since version 5, `majority` is the default. If you see `w=1` in a connection string, somebody has turned it off, maybe for good reasons, maybe by copying an old answer from the internet.
+
+---
+
+## Sharding: one key decides
+
+When one server isn't enough, MongoDB can split a collection over several. That's built in as well, and it's one of the better reasons to choose it. You pick a **shard key**. Its values are divided into ranges, called chunks, and each chunk lives on one shard. A router, `mongos`, knows which:
+
+<CodeTabs>
+
+```go
+// Chunk is a range of shard key values, up to where the next one starts.
+type Chunk struct {
+	From  int64
+	Shard string
+}
+
+// ShardsFor returns who has to be asked for the keys from lo to hi. A
+// query that doesn't mention the shard key could match anything, so it
+// gets the full range. chunks is sorted, and the first starts at the
+// smallest possible key.
+func ShardsFor(chunks []Chunk, lo, hi int64) []string {
+	var shards []string
+	for i, c := range chunks {
+		endsBefore := i+1 < len(chunks) && chunks[i+1].From <= lo
+		if endsBefore || c.From > hi {
+			continue
+		}
+		if !slices.Contains(shards, c.Shard) {
+			shards = append(shards, c.Shard)
+		}
+	}
+	return shards
+}
+```
+
+```ts
+/** A range of shard key values, up to where the next one starts. */
+interface Chunk {
+  from: number;
+  shard: string;
+}
+
+/**
+ * Who has to be asked for the keys from lo to hi. A query that doesn't
+ * mention the shard key could match anything, so it gets the full range.
+ * `chunks` is sorted, and the first starts at the smallest possible key.
+ */
+function shardsFor(chunks: Chunk[], lo: number, hi: number): string[] {
+  const asked = chunks.filter((c, i) => {
+    const next = chunks[i + 1]?.from ?? Infinity;
+    return c.from <= hi && next > lo;
+  });
+  return [...new Set(asked.map((c) => c.shard))];
+}
+```
+
+```rust
+/// A range of shard key values, up to where the next one starts.
+struct Chunk {
+    from: i64,
+    shard: &'static str,
+}
+
+/// Who has to be asked for the keys from lo to hi. A query that doesn't
+/// mention the shard key could match anything, so it gets the full range.
+/// `chunks` is sorted, and the first starts at the smallest possible key.
+fn shards_for(chunks: &[Chunk], lo: i64, hi: i64) -> Vec<&'static str> {
+    let mut shards = Vec::new();
+    for (i, c) in chunks.iter().enumerate() {
+        let ends_before = chunks.get(i + 1).is_some_and(|n| n.from <= lo);
+        if ends_before || c.from > hi || shards.contains(&c.shard) {
+            continue;
+        }
+        shards.push(c.shard);
+    }
+    shards
+}
+```
+
+```ruby
+# A range of shard key values, up to where the next one starts.
+Chunk = Data.define(:from, :shard)
+
+# Who has to be asked for the keys from lo to hi. A query that doesn't
+# mention the shard key could match anything, so it gets the full range.
+# `chunks` is sorted, and the first starts at the smallest possible key.
+def shards_for(chunks, lo, hi)
+  asked = chunks.each_with_index.select do |chunk, i|
+    following = chunks[i + 1]
+    chunk.from <= hi && (following.nil? || following.from > lo)
+  end
+  asked.map { |chunk, _| chunk.shard }.uniq
+end
+```
+
+</CodeTabs>
+
+```mermaid
+flowchart TB
+  Q1["customer = 42"] --> M["mongos"]
+  Q2["newest 20 of all"] --> M
+  M -->|"both queries"| S1["Shard 1<br/>has customer 42"]
+  M -->|"only the second"| S2["Shard 2"]
+  M -->|"only the second"| S3["Shard 3"]
+```
+
+A query that contains the shard key goes to one shard. Any other query goes to **all** of them, and waits for the slowest. I loaded the same 300,000 events into three shards, with three different keys. For the first one, I had given each shard a range of time beforehand, two for the past and one for everything from now on:
+
+| Shard key | Where the inserts went | One customer | 100 events in a row |
+|---|---|---|---|
+| time | **0 / 0 / 300,000** | asks 3 shards | asks 1 |
+| time, hashed | 99,791 / 100,004 / 100,205 | asks 3 | asks 3 |
+| customer, hashed | 100,620 / 97,125 / 102,255 | **asks 1** | asks 3 |
+
+The first row is the classic mistake. Time always goes up, so every new document belongs to the last range, and every insert goes to the same shard. You've bought three servers, and one of them is doing all the writes. The balancer moves data away later, which is extra work for the busy one. An `_id` that MongoDB generates starts with a timestamp, so it has the same problem.
+
+Hashing spreads the writes perfectly, and costs you the ranges: neighbours in time are now everywhere.
+
+The third one fits most applications: the thing nearly every query asks for. In a product with many tenants, that's usually the tenant. Its weak spot is one customer who's bigger than all the others, so a second field helps: `{ customer: 1, _id: 1 }` lets a big one be split.
+
+In my small test, asking three shards took hardly longer than asking one, 0.4 against 0.3 ms. The problem isn't the single query. It's that every shard has to answer *every* query, so more shards don't give you more capacity. That's the difference between having ten servers and having one server ten times.
+
+---
+
+## When is it a good choice?
+
+| It fits | It doesn't |
+|---|---|
+| data that is naturally one nested thing: a product, a form, an article, a game state | data that's connected in many directions |
+| shapes that really differ from one to the next | reports that nobody has thought of yet |
+| you know the main queries, and they ask by one key | rules across many records, such as accounting |
+| more writes than one server can take | everything fits on one server, and always will |
+
+It's also fair to say that Postgres has a `jsonb` type, which stores documents in a column, with indexes. If most of your data is relational and some of it isn't, that's usually the simpler answer. MongoDB is stronger when the document is the center of everything, with partial updates on nested fields, and when sharding is something you expect to need.
+
+---
+
+## Common questions
+
+**Is it faster than a relational database?** For fetching one whole thing with its parts, yes, often, because it's stored in one place. For the rest, both use B-trees and memory, and end up close. The model decides more than the engine.
+
+**Should I use the generated `_id`?** It's fine. It has 12 bytes, starts with the time, and new ones go to the end of the index. Just don't make it a range shard key by itself. And it isn't a secret: anyone who sees one knows when it was created.
+
+**Do I need `$lookup`?** Now and then, for example in a report. If your most important page needs three of them, look at the model again.
+
+**Can I change the shard key later?** Yes, since version 5 there's a way to reshard a collection. It copies all of the data, so it's better to get it right early.
+
+---
+
+## Looking back
+
+It's easy to describe MongoDB by what it doesn't have: no fixed schema, fewer joins, no serializable transactions. Seen from inside, there's a simpler way to put it. It moves one decision to the front. In a relational database, you store facts and decide later how to combine them. Here, you decide while you're storing.
+
+If you know how the data will be used, that decision pays off on every single read. If you don't, you'll be paying for it instead, one `$lookup` at a time.
+
+And the counter at 453 isn't really about MongoDB. The same three lines lose updates [in Postgres as well](/blog/mvcc-and-isolation-levels). Whatever the database, let it do the changing.
+
+Next in the series: Redis, which leaves out most of what these articles were about, and is fast because of it.
