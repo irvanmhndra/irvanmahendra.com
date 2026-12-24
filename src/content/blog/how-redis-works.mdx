@@ -1,0 +1,638 @@
+---
+title: "How Redis Works: Fast Because It Leaves Things Out"
+excerpt: "Redis answers a GET in half a microsecond, on one thread. That one thread explains most of what's good about it, and most of the accidents. I measured what blocks everybody, why a million tiny values can take 62 MB or 16, how it picks what to throw away, and how many confirmed writes a failover can lose."
+publishedAt: 2026-12-27T01:00:00Z
+readingTime: 14
+tags: ["databases", "redis", "caching", "performance"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+I filled a Redis server with three million keys and had one client read a single key, over and over. Each read took about 0.02 ms.
+
+Then a second client sent one command: `KEYS nothing*`. It found nothing. But while it was looking, the first client's read took **160 ms**, thousands of times longer than before.
+
+Nothing was broken. Redis executes commands on one thread, one after the other. While it's working on yours, nobody else gets an answer.
+
+That sounds like a weakness. It's also the reason why Redis is so simple, and part of why it's so fast.
+
+**The short version:** Redis is a server full of data structures, kept in memory. Commands run one at a time, so each one is atomic without any locks, and one slow command makes everybody wait. Small collections are stored in a compact form, which can save three quarters of the memory. When memory is full, Redis refuses writes, or throws away keys it picks from a small random sample. What it writes to disk and to replicas is, by default, a bit behind. So it's wonderful for data you can lose or rebuild, and needs some care for anything else.
+
+To see how it does two of its tricks, I wrote small versions in Go: a hash table that grows without a pause, and eviction by sampling. The code samples are simplified from those, with a tab per language, and all four versions passed the same checks. The measurements are from Redis 8.12 on my laptop.
+
+This is part 8 of a series on databases. The earlier parts were mostly about [disks](/blog/b-trees-and-lsm-trees), [logs](/blog/write-ahead-log) and [locks](/blog/mvcc-and-isolation-levels). This one is about what you get when you leave those out.
+
+---
+
+## Where the time goes
+
+```mermaid
+flowchart LR
+  A[Client A] --> Q
+  B[Client B] --> Q
+  C[Client C] --> Q
+  Q["Requests that<br/>have arrived"] --> T["One thread:<br/>takes the next one,<br/>runs it, answers"]
+  T --> M[("Data<br/>in memory")]
+```
+
+A `GET` took my client 22 µs. The server's own statistics say that it spent **0.43 µs** on it. The other 98% is the way there and back, and this was on the same machine. In a data centre, the trip is more like several hundred microseconds.
+
+So the server is rarely the problem. The trips are. You can send many commands without waiting for each answer, which is called a **pipeline**:
+
+| Commands sent together | GETs per second, one connection |
+|---|---|
+| 1 | 46,000 |
+| 10 | 312,000 |
+| 100 | 970,000 |
+
+Same server, same thread, twenty times as much. If a page makes 40 calls to Redis in a loop, this is the first thing to fix, long before a bigger server.
+
+---
+
+## One at a time
+
+Now the other side. I had a client reading one key in a loop, while another one ran these on three million items:
+
+| Command | Took | Longest wait for the other client |
+|---|---|---|
+| `KEYS nothing*` | 160 ms | **160 ms** |
+| `SCAN`, in steps of 1,000 | 560 ms | 1.2 ms |
+| read a whole sorted set | 360 ms | 80 ms |
+| read its top 10 | under 0.1 ms | 0.1 ms |
+| `DEL` a hash of 3 million fields | 308 ms | (it blocks for as long) |
+| `UNLINK` the same hash | 0.1 ms | (it doesn't) |
+
+`SCAN` is slower in total and much better for everybody, because it does a little and then lets others go first. `UNLINK` removes the key right away, and leaves the freeing of memory to a background thread.
+
+So the documentation's note on each command, `O(1)` or `O(N)`, isn't theory. It's how long you'll stop the whole server. The usual suspects are `KEYS`, `HGETALL` or `SMEMBERS` on something that has grown, and long scripts. `SLOWLOG GET` shows the ones that happened.
+
+---
+
+## Atomic for free
+
+If only one command runs at a time, no command can see another one half done. `INCR` can't lose a count, however many clients there are.
+
+But only a *single* command has that. I put 100 items in stock and let 50 clients buy, 20 tries each:
+
+| How | Sold | Stock says |
+|---|---|---|
+| `GET`, check, `SET` the new number | **1,000** | 60 |
+| `GET`, check, `DECR` | 122 | −22 |
+| all of it in one script | 100 | 0 |
+
+The first one is the [same mistake as in MongoDB](/blog/how-mongodb-works), with the same result. The second looks correct, and nearly is. Between the check and the `DECR`, somebody else bought the last one.
+
+A Lua script runs as if it were one command:
+
+```lua
+-- KEYS[1]: the stock
+if tonumber(redis.call('GET', KEYS[1])) > 0 then
+  redis.call('DECR', KEYS[1])
+  return 1
+end
+return 0
+```
+
+It's the idea behind [selling tickets](/blog/designing-a-ticket-sale) and [rate limiters](/blog/designing-a-rate-limiter) on Redis. Just remember that a script is also one command in the other sense: while it runs, everybody waits.
+
+---
+
+## A hash table that can't stop
+
+All keys are in one big hash table. When a hash table is full, it has to grow: make one twice as large, and move everything over. With millions of keys, that's a long pause, and here a pause is everybody's pause.
+
+Redis doesn't do it in one go. It keeps **both** tables for a while, and with every command, it moves a little:
+
+```mermaid
+flowchart LR
+  subgraph O["Old table"]
+    direction TB
+    O1["bucket 0: moved"]
+    O2["bucket 1: moved"]
+    O3["bucket 2: 3 keys"]
+    O4["bucket 3: 1 key"]
+  end
+  subgraph N["New table, twice the size"]
+    direction TB
+    N1["buckets 0 to 7"]
+  end
+  O3 -->|"the next command<br/>moves this one"| N1
+  W["New keys"] --> N1
+```
+
+<CodeTabs>
+
+```go
+type pair struct{ key, value string }
+
+// Dict is a hash table that grows a little with every operation.
+type Dict struct {
+	now   [][]pair // a list of pairs per bucket
+	next  [][]pair // the bigger table, while moving
+	moved int      // buckets of now that are done
+	size  int
+}
+
+func NewDict() *Dict { return &Dict{now: make([][]pair, 4)} }
+
+func bucket(table [][]pair, key string) *[]pair {
+	return &table[hash(key)%uint64(len(table))]
+}
+
+// step moves one bucket. Get and Set call it first, every time.
+func (d *Dict) step() {
+	if d.next == nil {
+		return
+	}
+	for _, p := range d.now[d.moved] {
+		b := bucket(d.next, p.key)
+		*b = append(*b, p)
+	}
+	d.now[d.moved] = nil
+	d.moved++
+	if d.moved == len(d.now) {
+		d.now, d.next, d.moved = d.next, nil, 0
+	}
+}
+
+func (d *Dict) find(key string) *pair {
+	for _, table := range [][][]pair{d.now, d.next} {
+		if table == nil {
+			continue
+		}
+		b := *bucket(table, key)
+		for i := range b {
+			if b[i].key == key {
+				return &b[i]
+			}
+		}
+	}
+	return nil
+}
+
+func (d *Dict) Get(key string) (string, bool) {
+	d.step()
+	if p := d.find(key); p != nil {
+		return p.value, true
+	}
+	return "", false
+}
+
+func (d *Dict) Set(key, value string) {
+	d.step()
+	if p := d.find(key); p != nil {
+		p.value = value
+		return
+	}
+	if d.next == nil && d.size >= len(d.now) {
+		d.next = make([][]pair, 2*len(d.now)) // full: start to move
+	}
+	table := d.now
+	if d.next != nil {
+		table = d.next // new keys go to the new table
+	}
+	b := bucket(table, key)
+	*b = append(*b, pair{key, value})
+	d.size++
+}
+```
+
+```ts
+type Pair = { key: string; value: string };
+
+const buckets = (n: number): Pair[][] => Array.from({ length: n }, () => []);
+
+/** A hash table that grows a little with every operation. */
+class Dict {
+  private now = buckets(4); // a list of pairs per bucket
+  private next: Pair[][] | null = null; // the bigger table, while moving
+  private moved = 0; // buckets of `now` that are done
+  private size = 0;
+
+  private bucket(table: Pair[][], key: string): Pair[] {
+    return table[hash(key) % table.length]!;
+  }
+
+  /** Moves one bucket. get and set call it first, every time. */
+  private step(): void {
+    if (!this.next) return;
+    for (const pair of this.now[this.moved]!) {
+      this.bucket(this.next, pair.key).push(pair);
+    }
+    this.now[this.moved] = [];
+    this.moved++;
+    if (this.moved === this.now.length) {
+      this.now = this.next;
+      this.next = null;
+      this.moved = 0;
+    }
+  }
+
+  private find(key: string): Pair | undefined {
+    for (const table of [this.now, this.next]) {
+      if (!table) continue;
+      const pair = this.bucket(table, key).find((p) => p.key === key);
+      if (pair) return pair;
+    }
+    return undefined;
+  }
+
+  get(key: string): string | undefined {
+    this.step();
+    return this.find(key)?.value;
+  }
+
+  set(key: string, value: string): void {
+    this.step();
+    const pair = this.find(key);
+    if (pair) {
+      pair.value = value;
+      return;
+    }
+    if (!this.next && this.size >= this.now.length) {
+      this.next = buckets(2 * this.now.length); // full: start to move
+    }
+    // new keys go to the new table
+    this.bucket(this.next ?? this.now, key).push({ key, value });
+    this.size++;
+  }
+}
+```
+
+```rust
+type Table = Vec<Vec<(String, String)>>; // a list of pairs per bucket
+
+/// A hash table that grows a little with every operation.
+struct Dict {
+    now: Table,
+    next: Option<Table>, // the bigger table, while moving
+    moved: usize,        // buckets of `now` that are done
+    size: usize,
+}
+
+fn bucket(table: &Table, key: &str) -> usize {
+    (hash(key) % table.len() as u64) as usize
+}
+
+impl Dict {
+    fn new() -> Self {
+        let now = vec![Vec::new(); 4];
+        Dict {
+            now,
+            next: None,
+            moved: 0,
+            size: 0,
+        }
+    }
+
+    /// Moves one bucket. get and set call it first, every time.
+    fn step(&mut self) {
+        let Some(next) = &mut self.next else { return };
+        for pair in std::mem::take(&mut self.now[self.moved]) {
+            let i = bucket(next, &pair.0);
+            next[i].push(pair);
+        }
+        self.moved += 1;
+        if self.moved == self.now.len() {
+            self.now = self.next.take().unwrap();
+            self.moved = 0;
+        }
+    }
+
+    fn find(&mut self, key: &str) -> Option<&mut String> {
+        for table in [Some(&mut self.now), self.next.as_mut()] {
+            let Some(table) = table else { continue };
+            let i = bucket(table, key);
+            let pair = table[i].iter_mut().find(|p| p.0 == key);
+            if let Some(pair) = pair {
+                return Some(&mut pair.1);
+            }
+        }
+        None
+    }
+
+    fn get(&mut self, key: &str) -> Option<&str> {
+        self.step();
+        self.find(key).map(|value| value.as_str())
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        self.step();
+        if let Some(old) = self.find(key) {
+            *old = value.to_string();
+            return;
+        }
+        if self.next.is_none() && self.size >= self.now.len() {
+            // full: start to move
+            self.next = Some(vec![Vec::new(); 2 * self.now.len()]);
+        }
+        // new keys go to the new table
+        let table = self.next.as_mut().unwrap_or(&mut self.now);
+        let i = bucket(table, key);
+        table[i].push((key.to_string(), value.to_string()));
+        self.size += 1;
+    }
+}
+```
+
+```ruby
+# A hash table that grows a little with every operation.
+class Dict
+  Pair = Struct.new(:key, :value)
+
+  def initialize
+    @now = Array.new(4) { [] } # a list of pairs per bucket
+    @next = nil                # the bigger table, while moving
+    @moved = 0                 # buckets of @now that are done
+    @size = 0
+  end
+
+  def get(key)
+    step
+    find(key)&.value
+  end
+
+  def set(key, value)
+    step
+    if (pair = find(key))
+      pair.value = value
+      return
+    end
+    if @next.nil? && @size >= @now.size
+      @next = Array.new(2 * @now.size) { [] } # full: start to move
+    end
+    # new keys go to the new table
+    bucket(@next || @now, key) << Pair.new(key, value)
+    @size += 1
+  end
+
+  private
+
+  def bucket(table, key) = table[key.hash % table.size]
+
+  # Moves one bucket. get and set call it first, every time.
+  def step
+    return unless @next
+    @now[@moved].each { |pair| bucket(@next, pair.key) << pair }
+    @now[@moved] = []
+    @moved += 1
+    @now, @next, @moved = @next, nil, 0 if @moved == @now.size
+  end
+
+  def find(key)
+    [ @now, @next ].compact.each do |table|
+      pair = bucket(table, key).find { |p| p.key == key }
+      return pair if pair
+    end
+    nil
+  end
+end
+```
+
+</CodeTabs>
+
+(`hash` stands for any good hash function.) A lookup has to try both tables while the move is going on. In return, no single command ever does the big work. I grew mine to 4.2 million keys, both ways:
+
+| | Longest single `Set` |
+|---|---|
+| move everything when full | **324 ms** |
+| move a little each time | 0.5 ms |
+
+The total time was about the same. That's the point: the work isn't less, it's cut into pieces that nobody notices. The same idea is behind `SCAN`, behind `UNLINK`, and behind how expired keys are cleaned up. With one thread, never taking long is the whole art.
+
+---
+
+## What a million values cost
+
+Memory is what you pay for with Redis, so it's worth knowing where it goes. I stored a million values of 10 bytes each:
+
+| Stored as | Memory | Per value |
+|---|---|---|
+| a million string keys, `user:1000042` | 62 MB | 62 bytes |
+| the same, each with an expiry | 92 MB | 92 bytes |
+| 10,000 hashes with 100 fields each | **16 MB** | 16 bytes |
+| the same hashes, forced into real hash tables | 53 MB | 53 bytes |
+
+A key has a price of its own: its name, some information about it, a place in the table. For small values, that's most of the memory.
+
+The third row is a trick inside Redis. A small hash isn't a hash table at all. It's a **listpack**: all fields and values one after another in a single block of memory. To find a field, Redis reads through it from the start. For 100 fields, that's quick enough.
+
+When it gets too big, Redis converts it. The default limit for a hash is 512 fields. My hash with 512 fields took 11 kB. With 513, it took **29 kB**. Lists, sets and sorted sets have small forms as well, each with its own limit.
+
+You can use that on purpose, as in the third row, by putting many small things into a moderately sized hash. `OBJECT ENCODING key` tells you which form a key has.
+
+---
+
+## More than strings
+
+What separates Redis from a plain cache is that the server understands the structures:
+
+| Type | Good for |
+|---|---|
+| String | cached pages, counters, flags |
+| Hash | an object whose fields change separately |
+| List | a simple queue, the latest 100 of something |
+| Set | who is in it, what do two sets have in common |
+| Sorted set | leaderboards, [timelines](/blog/designing-twitters-home-timeline), anything with "top" or "between" |
+| Stream | a queue with groups of readers and confirmations |
+| HyperLogLog | how many *different* ones, roughly |
+
+The last one looks like magic. To count a million different visitors, a set needed 30 MB. A HyperLogLog needed **12 kB**, and said 992,924. That's 0.7% off, and it would stay at 12 kB for a billion.
+
+Sorted sets have changed inside, by the way. Older texts will tell you about skip lists. In the version I used, a large one reports `btree`, and deleting three million members took 4 ms instead of the 308 ms for the hash. If you read about Redis internals, look at which version it's about.
+
+---
+
+## When the memory is full
+
+There are two ways for a key to go: its time is up, or there's no more room.
+
+**Expiry** happens in two places. A key whose time is up is removed when somebody asks for it. The others are found by a job that runs several times a second, looks at some keys that have an expiry, and goes on longer if many of them are due. I let a million keys expire at the same moment. They were gone within a second, but a read in between took up to 27 ms. If you fill a cache in one go, add a random bit to each expiry, so they don't all end together.
+
+**Eviction** starts at `maxmemory`. What happens then is a setting, and the default surprises people: `noeviction`. Redis removes nothing and **refuses writes** with an error. That's right for a queue and wrong for a cache. For a cache, you'd set `allkeys-lru` or `allkeys-lfu`.
+
+LRU means removing what wasn't used for the longest time. The textbook way is a list of all keys, where each one moves to the front when it's used. That costs memory for every key and work on every read. Redis does something lazier:
+
+<CodeTabs>
+
+```go
+type Entry struct {
+	Key      string
+	LastUsed uint64
+}
+
+// ToEvict looks at a few random entries and picks the one that wasn't used
+// for the longest time.
+func ToEvict(entries []Entry, samples int) Entry {
+	oldest := entries[rand.IntN(len(entries))]
+	for range samples - 1 {
+		e := entries[rand.IntN(len(entries))]
+		if e.LastUsed < oldest.LastUsed {
+			oldest = e
+		}
+	}
+	return oldest
+}
+```
+
+```ts
+type Entry = { key: string; lastUsed: number };
+
+const pick = (list: Entry[]): Entry =>
+  list[Math.floor(Math.random() * list.length)]!;
+
+/**
+ * Looks at a few random entries and picks the one that wasn't used for the
+ * longest time.
+ */
+function toEvict(entries: Entry[], samples: number): Entry {
+  let oldest = pick(entries);
+  for (let i = 1; i < samples; i++) {
+    const e = pick(entries);
+    if (e.lastUsed < oldest.lastUsed) oldest = e;
+  }
+  return oldest;
+}
+```
+
+```rust
+struct Entry {
+    key: String,
+    last_used: u64,
+}
+
+/// Looks at a few random entries and picks the one that wasn't used for
+/// the longest time. `random(n)` returns a number below n.
+fn to_evict<'a>(
+    entries: &'a [Entry],
+    samples: usize,
+    random: impl Fn(usize) -> usize,
+) -> Option<&'a Entry> {
+    (0..samples)
+        .map(|_| &entries[random(entries.len())])
+        .min_by_key(|e| e.last_used)
+}
+```
+
+```ruby
+Entry = Data.define(:key, :last_used)
+
+# Looks at a few random entries and picks the one that wasn't used for the
+# longest time.
+def to_evict(entries, samples)
+  Array.new(samples) { entries.sample }.min_by(&:last_used)
+end
+```
+
+</CodeTabs>
+
+Five random keys, and the oldest of them goes. No list. It sounds too crude to work well, so I compared it with a perfect order, on 100,000 keys with room for 20,000, where some are much more popular than others:
+
+| | Found in the cache |
+|---|---|
+| 1 sample (that's just random) | 66.6% |
+| 3 samples | 69.6% |
+| **5 samples** (the default) | 70.3% |
+| 10 samples | 70.6% |
+| perfect order | 70.8% |
+
+Half a percentage point from perfect, for nearly no cost.
+
+LFU counts how *often* a key is used instead of when. Which one is better depends on whether your favourites change. In the real server, with room for a quarter of the keys:
+
+| | Popularity stays the same | Right after it changed |
+|---|---|---|
+| `allkeys-lfu` | **76.2%** | 65.9% |
+| `allkeys-lru` | 73.5% | **69.6%** |
+| `allkeys-random` | 69.8% | 66.1% |
+
+---
+
+## Does it survive a restart?
+
+There are two ways to get the data on disk, and you can use both.
+
+```mermaid
+flowchart TB
+  C["Commands"] --> P["Redis"]
+  P -->|"now and then:<br/>fork a copy"| K["Child process"] --> R["Snapshot (RDB):<br/>all data, compact"]
+  P -->|"every write"| A["Log (AOF):<br/>every command"]
+  A -->|"when it's too long"| W["rewritten, shorter"]
+```
+
+A **snapshot** is a file with everything in it. Redis forks, and the child process writes the data as it was at that moment, while the parent goes on. For 848 MB, the fork stopped the server for 27 ms, writing took 3 seconds in the background, and loading it again 2.6 seconds. Whatever came after the last snapshot is lost in a crash.
+
+The **log** is the idea from the article on [write-ahead logs](/blog/write-ahead-log), with one difference: how long Redis waits for the disk is up to you.
+
+| `appendfsync` | One `SET` | Lost in a power cut |
+|---|---|---|
+| no log at all | 22 µs | everything since the last snapshot |
+| `everysec` | 30 µs | about a second |
+| `always` | 3 ms | nothing that was confirmed |
+
+With `always`, most of the speed is gone, because now it's the disk that you're waiting for. With 50 clients it did 8,200 writes per second, since many writes share one trip to the disk. Without a log, it was 220,000. Most people choose `everysec`, and that's a good choice, as long as you know that you've made it. The log is **off** by default.
+
+---
+
+## Does it survive a failover?
+
+Replicas get the changes after the client has got its "OK". So a primary that dies can take confirmed writes with it.
+
+When I simply killed it, nothing was lost, in six tries. On one machine, the replica is never behind. So I froze the replica for a second first, like a network that hangs, and then killed the primary:
+
+| | Confirmed | Missing after the failover |
+|---|---|---|
+| normal | 220,530 | **170,043** |
+| with `WAIT 1` after each write | 24,114 | 0 |
+
+(The other five runs looked the same.) `WAIT 1` means "wait until one replica has it". It isn't a full guarantee, because which replica takes over is decided elsewhere, but it makes a loss much less likely. It also makes writing as slow as the replica. `min-replicas-to-write` is a cheaper safety net: the primary stops accepting writes when its replicas have been away for too long. The article on [replication](/blog/replication-and-failover) has the longer story.
+
+This matters for **locks**. The popular recipe is `SET lock my-id NX PX 30000`: set it if nobody has it, for 30 seconds. If the primary dies just then, the new one may not know the lock, and gives it to somebody else. And even without a failover, a client can sleep for longer than 30 seconds and wake up believing it still has it. That's fine if the lock only avoids double work. If two holders would do damage, the database that holds the data has to check as well, for example with a version number.
+
+---
+
+## More than one server
+
+**Redis Cluster** splits the keys. Each key belongs to one of 16,384 **slots**, which is a checksum of its name, and each server has some of the slots. There's no router in between. A client that asks the wrong server gets told where to go, and remembers it.
+
+The consequence that you'll meet first: a command or a script with several keys only works if they're all in the same slot. You can arrange that with braces. Only the part inside counts, so `{user:42}:cart` and `{user:42}:name` are always together.
+
+A single huge or very popular key can't be split that way. It lives on one server, and that one thread has to serve it. My article on a [key-value store](/blog/designing-a-key-value-store) shows a different design, without one leader per key.
+
+---
+
+## When is it a good choice?
+
+| It fits | Think twice |
+|---|---|
+| a cache in front of something slower | the only copy of something valuable |
+| counters, rate limits, sessions | data larger than you want to pay memory for |
+| leaderboards, "who's online", recent items | searching by many different fields |
+| short queues, passing messages around | long histories |
+
+A test that helps: *what happens if this server is empty tomorrow morning?* If the answer is "it's slow for ten minutes", you're using it for what it's best at. If it's "we have a problem", turn on the log, add replicas, make backups, and ask whether a table wouldn't do.
+
+---
+
+## Common questions
+
+**Is Redis really single-threaded?** Running the commands is. Reading from and writing to the network can use more threads if you turn it on, and freeing memory or syncing the disk happens in the background. For how you should think about it, one thread is right.
+
+**Do I need it at all?** Not always. With a good index, Postgres answers a simple query in well under a millisecond, and most of what your application waits for is the network in both cases. Redis pays off when the *result* is expensive to compute, or when the number of small writes is very high.
+
+**How do I keep the cache in line with the database?** Give every key an expiry, and delete the key after you change the data. It isn't perfect: a slow reader can put an old value back just after you've deleted it. The expiry is what limits how long that lasts.
+
+**What if a very popular key expires?** Then everybody computes it at the same moment. Let one of them do it, with a short lock, while the rest wait or get the old value.
+
+---
+
+## Looking back
+
+The other databases in this series spend most of their effort on hard cases: many writers at once, more data than memory, a power cut in the middle of a write. Redis starts by not having most of them. One thread, everything in memory, the disk later. What's left is a hash table and a few good data structures, and it's hard to be slow with that.
+
+The hard cases are still there, of course. They've just moved to you. Which commands can take long, what gets thrown away, what may be lost: with Redis, these are your decisions, and the defaults have already made some of them.
+
+And there's a nice lesson in how it's built. With one thread, you can't hide slow work behind other threads. You have to cut it into pieces. A growing table, a million expired keys, a perfect order that isn't worth keeping: again and again, the answer is to do a little now, and be good enough.
+
+Next in the series: Elasticsearch, and what a database looks like when it's built for finding words.
