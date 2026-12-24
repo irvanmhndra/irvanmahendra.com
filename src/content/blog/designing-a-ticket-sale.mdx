@@ -13,7 +13,7 @@ A concert goes on sale at 10:00:00. 500,000 people want 20,000 seats. Three thin
 
 I built a small version of that system to learn how it works: an API server, Postgres for seats and orders, Redis for a waiting room, and two background jobs. This article walks through all of it: what it has to do, the numbers that shape it, the data model, how seats are held, how money is taken, how the line works, every race I could find, and the day the whole thing stopped selling while seats were still free.
 
-None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
+None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile. Where the code talks to the database, an SQL tab shows the tables and the statements it sends, run against Postgres.
 
 ---
 
@@ -380,6 +380,53 @@ def hold(event, user, seat_ids)
 end
 ```
 
+```sql
+CREATE TABLE seats (
+  id          bigserial PRIMARY KEY,
+  event_id    bigint NOT NULL,
+  status      text NOT NULL DEFAULT 'available'
+              CHECK (status IN ('available', 'held', 'sold')),
+  order_id    uuid,
+  held_until  timestamptz,
+  -- a free seat belongs to no order, a taken one always does
+  CHECK ((status = 'available') = (order_id IS NULL))
+);
+
+CREATE TABLE orders (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id    bigint NOT NULL,
+  user_id     bigint NOT NULL,
+  status      text NOT NULL DEFAULT 'pending',
+  expires_at  timestamptz NOT NULL
+);
+
+-- One open order per person and event.
+CREATE UNIQUE INDEX orders_one_open ON orders (event_id, user_id)
+  WHERE status IN ('pending', 'paying');
+
+BEGIN;
+INSERT INTO orders (event_id, user_id, status, expires_at)
+VALUES (1, 42, 'pending', now() + interval '8 minutes')
+RETURNING id;
+
+-- Lock the wanted seats that are free, skip the ones somebody else
+-- is locking. Fewer than asked for: ROLLBACK, all or nothing.
+SELECT count(*) FROM (
+  SELECT id FROM seats
+  WHERE event_id = 1 AND id = ANY('{11,12}')
+    AND (status = 'available'
+         OR (status = 'held' AND held_until <= now()))
+  FOR UPDATE SKIP LOCKED
+) AS free;
+
+UPDATE seats
+SET status = 'held',
+    order_id = (SELECT id FROM orders WHERE user_id = 42),
+    held_until = now() + interval '8 minutes'
+WHERE id = ANY('{11,12}');
+COMMIT;
+```
+
 </CodeTabs>
 
 The key is `FOR UPDATE SKIP LOCKED`. A plain `FOR UPDATE` would make everybody who wants seat 41 wait in a row until the first person finishes, just to hear "no". `SKIP LOCKED` says: if someone is taking this seat right now, treat it as gone.
@@ -575,6 +622,16 @@ def pay(order, card:)
   # 3. Commit the result.
   finish(order, attempt, "succeeded")
 end
+```
+
+```sql
+-- Only an order that is still pending and not expired may be paid,
+-- and only once: the second request finds 'paying' and gets no row.
+UPDATE orders
+SET status = 'paying', payment_attempt = payment_attempt + 1
+WHERE id = '6f1c0d3e-0000-4000-8000-000000000001'
+  AND status = 'pending' AND expires_at > now()
+RETURNING payment_attempt;
 ```
 
 </CodeTabs>

@@ -19,7 +19,7 @@ Most of what makes a payment system hard follows from that one moment. If you sa
 
 I built one to learn how it works: an API that charges, refunds and pays out, a ledger, background workers, and a fake payment provider that takes money and then doesn't answer. For 25 seconds I let customers pay while a tenth of all calls went wrong and I kept killing the servers. Then I compared my books with the provider's.
 
-None of this depends on the language; what makes it hold up is Postgres and the order of a few steps. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
+None of this depends on the language; what makes it hold up is Postgres and the order of a few steps. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile. Where the code talks to the database, an SQL tab shows the tables and the statements it sends, run against Postgres.
 
 **The short version:** write down what you're about to do, and commit. Then ask the provider. Then write down what came of it. If no answer came, that's a state of its own, and a worker asks again with the same key until there is one. Every movement of money is an entry in a ledger whose lines add up to zero. And once a day, the provider's own report is compared with it, line by line.
 
@@ -415,6 +415,33 @@ def once(merchant, key, fingerprint)
 end
 ```
 
+```sql
+CREATE TABLE idempotency_keys (
+  merchant_id   bigint NOT NULL,
+  key           text   NOT NULL,
+  fingerprint   text   NOT NULL,  -- a hash of the request
+  operation_id  bigint,
+  PRIMARY KEY (merchant_id, key)
+);
+
+BEGIN;
+-- The same key at the same moment: this waits until the other
+-- request commits (no row comes back) or rolls back (it inserts).
+INSERT INTO idempotency_keys (merchant_id, key, fingerprint)
+VALUES (3, 'order-17', 'a1b2c3')
+ON CONFLICT (merchant_id, key) DO NOTHING;
+
+-- Nothing inserted? Then the key is known: same fingerprint, same
+-- operation; another fingerprint, a 422.
+SELECT fingerprint, operation_id FROM idempotency_keys
+WHERE merchant_id = 3 AND key = 'order-17';
+
+-- New key: the payment and its operation are created here, then
+UPDATE idempotency_keys SET operation_id = 1
+WHERE merchant_id = 3 AND key = 'order-17';
+COMMIT;
+```
+
 </CodeTabs>
 
 What happens to the second request while the first is still busy? Its insert **waits**. Postgres sees that somebody else is inserting the same key and holds the second one until the first commits or gives up. I sent 20 requests with one key at the same moment, to the Go version and to the Rust version. Each time, one payment was created, and all 20 got the same one back.
@@ -793,6 +820,47 @@ def post(kind, reference, lines)
     true
   end
 end
+```
+
+```sql
+CREATE TABLE accounts (
+  id           bigserial PRIMARY KEY,
+  merchant_id  bigint,   -- empty for our own accounts
+  kind         text NOT NULL,
+  balance      bigint    -- a running total, only for merchants
+);
+
+CREATE TABLE entries (
+  id         bigserial PRIMARY KEY,
+  kind       text NOT NULL,
+  reference  text NOT NULL,
+  UNIQUE (kind, reference)  -- the same thing is booked once
+);
+
+CREATE TABLE postings (
+  entry_id    bigint NOT NULL REFERENCES entries,
+  account_id  bigint NOT NULL REFERENCES accounts,
+  amount      bigint NOT NULL CHECK (amount <> 0)  -- debit +, credit -
+);
+
+INSERT INTO accounts (merchant_id, kind, balance) VALUES
+  (NULL, 'provider_receivable', NULL),
+  (3, 'pending', 0),
+  (NULL, 'fee_revenue', NULL);
+
+BEGIN;
+INSERT INTO entries (kind, reference) VALUES ('capture', 'op_x')
+ON CONFLICT (kind, reference) DO NOTHING
+RETURNING id;  -- no row: booked before, stop here
+
+INSERT INTO postings (entry_id, account_id, amount) VALUES
+  (1, 1, 1000),  -- the provider owes us 10.00
+  (1, 2, -941),  -- we owe the merchant 9.41
+  (1, 3, -59);   -- and earned 0.59
+
+UPDATE accounts SET balance = balance + -941
+WHERE id = 2 AND merchant_id IS NOT NULL;
+COMMIT;
 ```
 
 </CodeTabs>

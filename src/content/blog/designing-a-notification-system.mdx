@@ -18,7 +18,7 @@ Calling an email API is one line of code. Building a notification system is ever
 
 I built a small notification service to find out: an API server, Postgres, Redis, a pool of background workers, and fake email, SMS and push providers that can be told to fail in every way a real one does. This article walks through all of it, including three ways it managed to send a message twice, or not at all, before I fixed them.
 
-None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
+None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile. Where the code talks to the database, an SQL tab shows the tables and the statements it sends, run against Postgres.
 
 **The short version:** an accepted notification is a row in Postgres, one per channel, with a time at which it's due. A dispatcher moves what's due into Redis, and workers check the rules, call the provider and write down the result. A worker that dies is noticed because its lease runs out. A message isn't sent twice, because the provider gets the same key on every try, and after a timeout only that same provider is asked again.
 
@@ -385,6 +385,34 @@ def dispatch(priority, room)
 end
 ```
 
+```sql
+CREATE TABLE deliveries (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  priority      text NOT NULL,
+  status        text NOT NULL DEFAULT 'pending',
+  due_at        timestamptz NOT NULL,
+  leased_until  timestamptz,
+  claims        integer NOT NULL DEFAULT 0
+);
+
+-- What is due, per priority, without touching the rest.
+CREATE INDEX deliveries_due ON deliveries (priority, due_at)
+  WHERE status = 'pending';
+
+-- Take up to 500 due rows that nobody else is taking, and mark them
+-- queued in the same statement.
+UPDATE deliveries
+SET status = 'queued', leased_until = now() + interval '15 minutes'
+WHERE id IN (
+  SELECT id FROM deliveries
+  WHERE status = 'pending' AND priority = 'urgent' AND due_at <= now()
+  ORDER BY due_at
+  LIMIT 500
+  FOR UPDATE SKIP LOCKED
+)
+RETURNING id;
+```
+
 </CodeTabs>
 
 That one loop does the work of four features at once, because they're all just a `due_at`:
@@ -544,6 +572,23 @@ def finish(**changes)
                         claims: @delivery.claims)
   mine.update_all(leased_until: nil, **changes)
 end
+```
+
+```sql
+-- Claim: only a queued delivery, and the claim number goes up.
+UPDATE deliveries
+SET status = 'sending', claims = claims + 1,
+    leased_until = now() + interval '2 minutes'
+WHERE id = '6f1c0d3e-0000-4000-8000-000000000002'
+  AND status = 'queued'
+RETURNING claims;
+
+-- Finish: only if our claim is still the newest one. A worker whose
+-- lease ran out and was taken over changes nothing.
+UPDATE deliveries
+SET status = 'sent', leased_until = NULL
+WHERE id = '6f1c0d3e-0000-4000-8000-000000000002'
+  AND status = 'sending' AND claims = 1;
 ```
 
 </CodeTabs>

@@ -20,7 +20,7 @@ What makes a music service its own problem is what happens *around* the play but
 
 I built a working version to find out. It plays, searches, keeps playlists, downloads for offline listening, counts plays, pays rights holders and builds a Discover Weekly. Then I ran ten weeks of simulated listening through it and killed its batch jobs in the middle of their work.
 
-None of this depends on the language. What makes it hold up is a database, a few unique indexes and the order of a few statements. The code samples are trimmed to what matters, with a tab per language where it helps. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
+None of this depends on the language. What makes it hold up is a database, a few unique indexes and the order of a few statements. The code samples are trimmed to what matters, with a tab per language where it helps. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile. Where the code talks to the database, an SQL tab shows the tables and the statements it sends, run against Postgres.
 
 **The short version:** the app gives every play an id, so a batch sent twice is stored once. Once a month, one transaction decides for every unpaid play whether it counts, and ties it to that month's statement, so a play can be late but can't be paid twice. Once a week, a query finds out which songs the same people like, and a job turns that into 30 songs per listener, in batches, invisible until everybody has theirs. The music itself comes from a CDN, through links that expire.
 
@@ -328,6 +328,34 @@ def store(user_id, plays)
   Play.insert_all(rows, unique_by: %i[user_id event_id],
                         returning: [:id]).length
 end
+```
+
+```sql
+CREATE TABLE plays (
+  id          bigserial PRIMARY KEY,
+  user_id     bigint NOT NULL,
+  event_id    uuid NOT NULL,  -- made by the app, once per play
+  track_id    bigint NOT NULL,
+  started_at  timestamptz NOT NULL,
+  ms_played   integer NOT NULL CHECK (ms_played BETWEEN 0 AND 86400000),
+  reason      text NOT NULL
+              CHECK (reason IN ('finished', 'skipped', 'stopped'))
+);
+
+-- The same play sent twice is stored once.
+CREATE UNIQUE INDEX plays_once ON plays (user_id, event_id);
+
+-- A whole batch in one statement, one array per column.
+INSERT INTO plays
+  (user_id, event_id, track_id, started_at, ms_played, reason)
+SELECT 7, * FROM unnest(
+  '{0d6a7a50-0000-4000-8000-000000000001,
+    0d6a7a50-0000-4000-8000-000000000002}'::uuid[],
+  '{101,102}'::bigint[],
+  '{2026-12-24 08:00:00+07,2026-12-24 08:03:30+07}'::timestamptz[],
+  '{210000,12000}'::int[],
+  '{finished,skipped}'::text[])
+ON CONFLICT (user_id, event_id) DO NOTHING;
 ```
 
 </CodeTabs>
@@ -909,6 +937,32 @@ def download(user, device_id, track_ids)
     )
   end
 end
+```
+
+```sql
+CREATE TABLE offline_licenses (
+  user_id     bigint NOT NULL,
+  device_id   text   NOT NULL,
+  track_id    bigint NOT NULL,
+  expires_at  timestamptz NOT NULL,
+  PRIMARY KEY (user_id, device_id, track_id)
+);
+
+BEGIN;
+-- One lock per user: two phones asking at once take turns here.
+SELECT 1 FROM users WHERE id = 7 FOR UPDATE;
+
+-- How many other devices hold a licence that is still valid?
+-- 5 or more: ROLLBACK and refuse.
+SELECT count(DISTINCT device_id) FROM offline_licenses
+WHERE user_id = 7 AND device_id <> 'phone-a' AND expires_at > now();
+
+INSERT INTO offline_licenses (user_id, device_id, track_id, expires_at)
+SELECT 7, 'phone-a', id, now() + interval '30 days'
+FROM unnest('{101,102}'::bigint[]) AS id
+ON CONFLICT (user_id, device_id, track_id)
+DO UPDATE SET expires_at = excluded.expires_at;
+COMMIT;
 ```
 
 </CodeTabs>
