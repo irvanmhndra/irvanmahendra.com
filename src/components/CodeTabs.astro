@@ -1,0 +1,51 @@
+---
+// The same snippet in several languages, one tab each. Put the code blocks
+// inside, one after the other; each becomes a tab named after its language.
+// Without JavaScript all of them stay visible, one below the other.
+---
+
+<div class="code-tabs">
+  <slot />
+</div>
+
+<script>
+  const NAMES: Record<string, string> = {
+    go: 'Go',
+    js: 'JavaScript',
+    python: 'Python',
+    ruby: 'Ruby',
+    rust: 'Rust',
+    sql: 'SQL',
+    ts: 'TypeScript',
+    typescript: 'TypeScript',
+  }
+
+  for (const box of document.querySelectorAll<HTMLElement>('.code-tabs')) {
+    const panels = [...box.querySelectorAll<HTMLElement>(':scope > pre')]
+    if (panels.length < 2) continue
+
+    const bar = document.createElement('div')
+    bar.className = 'code-tabs-bar'
+    bar.setAttribute('role', 'tablist')
+
+    const tabs = panels.map((panel, i) => {
+      const lang = panel.dataset.language ?? ''
+      const tab = document.createElement('button')
+      tab.type = 'button'
+      tab.textContent = NAMES[lang] ?? lang
+      tab.setAttribute('role', 'tab')
+      panel.setAttribute('role', 'tabpanel')
+      tab.addEventListener('click', () => show(i))
+      bar.append(tab)
+      return tab
+    })
+
+    function show(chosen: number) {
+      tabs.forEach((tab, i) => tab.setAttribute('aria-selected', String(i === chosen)))
+      panels.forEach((panel, i) => (panel.hidden = i !== chosen))
+    }
+
+    box.prepend(bar)
+    show(0)
+  }
+</script>
