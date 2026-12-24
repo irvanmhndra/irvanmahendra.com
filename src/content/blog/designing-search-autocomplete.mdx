@@ -1,0 +1,987 @@
+---
+title: "Designing Search Autocomplete: Answer Before the Next Key"
+excerpt: "Every key press is a request, and an answer that comes after the next key is worthless. So nothing may be computed while somebody waits. A tree that already knows its answers, versions that switch without a mixed result, one slow machine that ruins 3% of all searches and how to hide it, and why a phrase needs three people before anybody else sees it."
+publishedAt: 2026-12-25T21:00:00Z
+readingTime: 14
+tags: ["system-design", "search", "latency", "data-structures"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+You type "co", and before you've found the next key, there's a list: coffee, concert, cooking class. It looks like the simplest feature on the page.
+
+Behind it is a system with an unusual rule: an answer that takes longer than your next key press is worthless. You've already typed on. And since every key press can be a request, there are several times more of them than there are searches.
+
+I built one with Rails, Postgres, Redis and a small cluster of nodes that hold everything in memory. This article explains the design and measures the parts that matter.
+
+**The short version:** once a minute, everything people searched for is turned into a finished tree in which *each node already knows its best phrases*. The tree is cut into shards, written to files, and loaded by nodes that answer from memory. A new version is loaded next to the old one, and only when all nodes have it do requests switch, with one update of one row. So a lookup never computes anything, never waits for a build, and never mixes old and new.
+
+The code samples are trimmed to what matters, with a tab per language, and I ran all of them, with one exception: the TypeScript version that talks to Postgres was only type-checked. The Ruby tab follows the app's own code, but simplified in two places. The app packs its tree into one string of bytes, and it waits for its shards without threads.
+
+---
+
+## What it has to do
+
+- Suggest up to 10 phrases that start with what was typed, the most searched first.
+- Show your own recent searches, only to you.
+- Learn from what people search for, within a minute or two.
+- Never suggest certain words, and go back to an earlier version when a build was bad.
+
+And how well:
+
+- **Well under 100 ms** on the user's screen.
+- **Half an answer is better than none,** and no answer is better than an error page.
+- **What only one or two people typed is never shown to others.**
+- **Changing the data slows nobody down.**
+
+Left out: typing mistakes, words in the middle of a phrase, and ranking per person.
+
+---
+
+## The numbers
+
+100 million people a day, 5 searches each, 4 requests per search:
+
+| | Calculation | Result |
+|---|---|---:|
+| Searches | 500M a day | ~6,000/s |
+| Suggestion requests | 2 billion a day | ~23,000/s, ~60,000/s at peak |
+| Answered by browsers and CDN | short prefixes are the same for all | perhaps 70% |
+| Left for us | | ~20,000/s at peak |
+| Phrases worth keeping | 100M × 60 bytes | 6 GB |
+
+What follows:
+
+- **Everything fits in memory.** Answering never needs to touch a database.
+- **One machine could hold it.** Shards are there for loading time and traffic, and replicas for the moments when one is slow.
+- **The data may be a minute old.** This is the gift in this problem. It allows data that never changes once it's written, and that makes everything else simple.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    B["browser"] -- "what starts with 'ne'?" --> G["API"]
+    G --> N["nodes: 3 shards,<br/>2 replicas each"]
+    B -- "somebody searched" --> G
+    G -- "counts" --> R[("Redis")]
+    R -- "every second" --> P["pipeline"]
+    P --> D[("Postgres:<br/>counts by hour")]
+    P -- "every minute:<br/>a new version" --> N
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Browser | waits for a pause, drops late answers | — |
+| API | finds the shards, merges, filters, caches | no suggestions; searching itself still works |
+| Nodes | one shard each, in memory | the replica answers |
+| Pipeline | moves counts, builds versions, switches | suggestions get old |
+| Redis | the counts of the last second | suggestions go on, searches aren't counted |
+| Postgres | counts by hour, and which version is active | suggestions go on, new versions wait |
+
+The path of a question and the path of a search only meet in a file that's written once a minute. That's why so much can break without anybody noticing.
+
+---
+
+## The API
+
+| Request | What it does |
+|---|---|
+| `GET /v1/suggestions?q=ne&limit=8` | the same answer for everybody, may be cached |
+| `GET /v1/history?q=ne` | only mine |
+| `POST /v1/searches` | somebody pressed enter |
+| `POST /v1/admin/snapshots/:version/activate` | go back to a version |
+| `POST /v1/admin/blocked_terms` | never suggest this |
+
+```text
+GET /v1/suggestions?q=how%20to&limit=3
+
+200  Cache-Control: public, max-age=30, stale-while-revalidate=60
+{"query": "how to ", "version": 12, "complete": true,
+ "suggestions": ["…", "…", "…"]}
+```
+
+Your own history is a separate request on purpose. One personal line in the shared answer, and no cache between you and the server could keep it any more.
+
+`complete: false` means that a shard didn't answer in time. Such an answer goes out with `no-store`, so that nobody keeps half of one.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    PHRASES ||--o{ PHRASE_COUNTS : "per hour"
+    SNAPSHOTS |o--o| SERVING : "active, previous, target"
+    PHRASE_COUNTS {
+        bigint phrase_id PK
+        timestamp hour PK
+        bigint count "searches"
+        bigint people "new to this phrase"
+    }
+    COUNT_BATCHES {
+        uuid batch_id PK "already added"
+    }
+    SNAPSHOTS {
+        text state "ready, rejected, failed"
+        jsonb shards "first phrase, checksum"
+    }
+    SERVING {
+        bigint active_id
+        bigint previous_id
+        boolean pinned "after going back"
+    }
+```
+
+Why count by the hour, and not keep one total per phrase? Because old searches should weigh less, and a total has forgotten when they happened. `serving` has exactly one row, so switching the version for the whole system is one `UPDATE`.
+
+---
+
+## A tree that already knows the answer
+
+The obvious way is an index and a query: find everything that starts with "co", sort by popularity, take ten. The index finds the phrases quickly. But then they all have to be sorted, and the *shorter* the prefix, the more there are. The first letters, which everybody types, are the slowest.
+
+So the sorting is done beforehand. In this tree, each node carries the best phrases below it:
+
+```mermaid
+flowchart TB
+    R["(root)<br/>new york, news, netflix"] --> NE["ne<br/>new york, news, netflix"]
+    NE --> T["tflix<br/>netflix"]
+    NE --> W["w<br/>new york, news"]
+    W --> Y["(space)york<br/>new york"]
+    W --> S["s<br/>news"]
+```
+
+A lookup of "new y" walks three steps: `ne`, `w`, and then into the edge ` york`, where it ends. Everything below fits, and the node's list is the answer. It's three steps with a thousand phrases, and it's three steps with a hundred million.
+
+<CodeTabs>
+
+```go
+type Entry struct {
+	Text  string
+	Score float64
+}
+
+type Node struct {
+	best     []int // ids of the best phrases below, best first
+	children map[byte]Edge
+}
+
+type Edge struct {
+	text string
+	node *Node
+}
+
+// Build needs the entries sorted by text. base is the id of the first one,
+// and all of them share their first depth bytes.
+func Build(entries []Entry, top, base, depth int, all []Entry) *Node {
+	n := &Node{children: map[byte]Edge{}}
+	if len(entries) > 0 && len(entries[0].Text) == depth {
+		n.best = append(n.best, base) // a phrase ends here
+		entries, base = entries[1:], base+1
+	}
+	for len(entries) > 0 {
+		first := entries[0].Text
+		b := first[depth]
+		stop := sort.Search(len(entries), func(i int) bool {
+			return entries[i].Text[depth] > b
+		})
+		// In sorted order, what the first and the last share, all share.
+		last, shared := entries[stop-1].Text, depth
+		for shared < len(first) && first[shared] == last[shared] {
+			shared++
+		}
+		child := Build(entries[:stop], top, base, shared, all)
+		n.children[b] = Edge{first[depth:shared], child}
+		n.best = append(n.best, child.best...)
+		entries, base = entries[stop:], base+stop
+	}
+	// The best of all children are the best here. Only a few are kept.
+	slices.SortFunc(n.best, func(a, b int) int {
+		return cmp.Or(cmp.Compare(all[b].Score, all[a].Score), a-b)
+	})
+	n.best = slices.Clone(n.best[:min(top, len(n.best))])
+	return n
+}
+
+// Find returns the ids of the best phrases that start with prefix.
+func (n *Node) Find(prefix string) []int {
+	for prefix != "" {
+		edge, ok := n.children[prefix[0]]
+		if !ok {
+			return nil
+		}
+		// It may end in the middle of an edge: then all below fits.
+		size := min(len(prefix), len(edge.text))
+		if prefix[:size] != edge.text[:size] {
+			return nil
+		}
+		prefix, n = prefix[size:], edge.node
+	}
+	return n.best
+}
+```
+
+```ts
+type Entry = [text: string, score: number]
+interface Node {
+  best: number[] // ids of the best phrases below, best first
+  children: Map<string, { edge: string; node: Node }>
+}
+
+// entries: sorted by text. Those from low up to high share their first
+// `depth` characters.
+export function build(
+  entries: Entry[], top: number,
+  low = 0, high = entries.length, depth = 0,
+): Node {
+  const best: number[] = []
+  const children: Node['children'] = new Map()
+  if (low < high && entries[low][0].length === depth) {
+    best.push(low++) // a phrase ends here
+  }
+  while (low < high) {
+    const first = entries[low][0]
+    let stop = low + 1
+    while (stop < high && entries[stop][0][depth] === first[depth]) stop++
+    // In sorted order, what the first and the last share, all share.
+    const last = entries[stop - 1][0]
+    let shared = depth
+    while (shared < first.length && first[shared] === last[shared]) shared++
+
+    const node = build(entries, top, low, stop, shared)
+    children.set(first[depth], { edge: first.slice(depth, shared), node })
+    best.push(...node.best)
+    low = stop
+  }
+  // The best of all children are the best here. Only a few are kept.
+  best.sort((a, b) => entries[b][1] - entries[a][1] || a - b)
+  return { best: best.slice(0, top), children }
+}
+
+// The ids of the best phrases that start with prefix.
+export function find(node: Node, prefix: string): number[] {
+  while (prefix !== '') {
+    const child = node.children.get(prefix[0])
+    if (!child) return []
+    // It may end in the middle of an edge: then everything below fits.
+    const { edge } = child
+    if (!edge.startsWith(prefix.slice(0, edge.length))) return []
+    prefix = prefix.slice(edge.length)
+    node = child.node
+  }
+  return node.best
+}
+```
+
+```rust
+pub type Entry = (String, f64);
+
+pub struct Node {
+    best: Vec<usize>, // ids of the best phrases below, best first
+    children: BTreeMap<u8, (Vec<u8>, Node)>, // first byte: edge, node
+}
+
+/// `entries`: sorted by text. Those from `low` up to `high` share their
+/// first `depth` bytes.
+pub fn build(entries: &[Entry], top: usize, mut low: usize, high: usize,
+             depth: usize) -> Node {
+    let text = |id: usize| entries[id].0.as_bytes();
+    let mut best = Vec::new();
+    let mut children = BTreeMap::new();
+    if low < high && text(low).len() == depth {
+        best.push(low); // a phrase ends here
+        low += 1;
+    }
+    while low < high {
+        let first = text(low);
+        let byte = first[depth];
+        let stop = low + entries[low..high]
+            .partition_point(|(t, _)| t.as_bytes()[depth] == byte);
+        // In sorted order, what the first and the last share, all share.
+        let same = first.iter().zip(text(stop - 1))
+            .take_while(|(a, b)| a == b);
+        let shared = same.count();
+        let child = build(entries, top, low, stop, shared);
+        best.extend(&child.best);
+        children.insert(byte, (first[depth..shared].to_vec(), child));
+        low = stop;
+    }
+    // The best of all children are the best here. Only a few are kept.
+    best.sort_by(|a, b| {
+        entries[*b].1.total_cmp(&entries[*a].1).then(a.cmp(b))
+    });
+    best.truncate(top);
+    Node { best, children }
+}
+
+/// The ids of the best phrases that start with `prefix`.
+pub fn find<'a>(mut node: &'a Node, prefix: &str) -> &'a [usize] {
+    let mut rest = prefix.as_bytes();
+    while let Some(byte) = rest.first() {
+        let Some((edge, child)) = node.children.get(byte) else {
+            return &[];
+        };
+        // It may end in the middle of an edge: then all below fits.
+        let size = rest.len().min(edge.len());
+        if rest[..size] != edge[..size] {
+            return &[];
+        }
+        rest = &rest[size..];
+        node = child;
+    }
+    &node.best
+}
+```
+
+```ruby
+Node = Struct.new(:best, :children) # children: first byte => [edge, node]
+
+# entries: [[text, score], ...], sorted by text. Those from low up to high
+# share their first `depth` bytes.
+def build(entries, top, low = 0, high = entries.size, depth = 0)
+  best = []
+  children = {}
+  if low < high && entries[low][0].bytesize == depth
+    best << low # a phrase ends here
+    low += 1
+  end
+  while low < high
+    first = entries[low][0]
+    byte = first.getbyte(depth)
+    stop = (low...high).bsearch { |i| entries[i][0].getbyte(depth) > byte }
+    stop ||= high
+    # In sorted order, what the first and the last share, all share.
+    last = entries[stop - 1][0]
+    shared = depth
+    shared += 1 while shared < first.bytesize &&
+                      first.getbyte(shared) == last.getbyte(shared)
+    child = build(entries, top, low, stop, shared)
+    children[byte] = [first.byteslice(depth, shared - depth), child]
+    best.concat(child.best)
+    low = stop
+  end
+  # The best of all children are the best here. Only a few are kept.
+  Node.new(best.sort_by { |id| [-entries[id][1], id] }.first(top), children)
+end
+
+# The ids of the best phrases that start with prefix.
+def find(node, prefix)
+  at = 0
+  while at < prefix.bytesize
+    edge, node = node.children[prefix.getbyte(at)]
+    return [] unless node
+
+    rest = prefix.byteslice(at, edge.bytesize)
+    return [] unless edge.start_with?(rest)
+
+    at += edge.bytesize # may end in the middle of an edge: all below fits
+  end
+  node.best
+end
+```
+
+</CodeTabs>
+
+Building works from the bottom up. The best phrases of a node must be among the best of its children, so each level only looks at short lists. Chains without a branch are a single edge, which keeps it at two nodes per phrase at most.
+
+### Measured: the tree against an index
+
+One million made-up phrases on my laptop, the app's tree in Ruby, and the same phrases in Postgres with an index that supports prefixes:
+
+| Prefix | Phrases that match | Index and sort | Tree |
+|---|---:|---:|---:|
+| `c` | 136,239 | 18.7 ms | 0.009 ms |
+| `co` | 28,653 | 11.3 ms | 0.004 ms |
+| `coffee` | 9,551 | 8.1 ms | 0.005 ms |
+| `how to choose a coffee` | 25 | 0.06 ms | 0.006 ms |
+
+The database number is the time for the query alone, the median of nine runs. For long prefixes, it's perfectly fine. For a small shop with ten thousand products, I'd use the database and be done.
+
+The price of the tree: it can't be changed. One new phrase means building all of it again, which took 5.5 seconds for this million. Since suggestions may be a minute old, that's not a price at all. And in return there are no locks for readers, caches that never have to be cleared, a checksum for each file, and an easy way back.
+
+---
+
+## Shards, and a switch without a seam
+
+Shards are ranges of the alphabet. But not one per letter: "s" would drown and "x" would sleep. The borders are chosen from the phrases themselves, by how many there are and how often they're searched for. In my demo run, with 100,000 phrases, the three shards started at "avocado", "famous chair for kids" and "new weather in yogyakarta", with about 33,000 phrases each.
+
+A prefix can reach over a border. Then every shard it touches is asked, and the answers are merged. That's exact: a phrase that belongs to the best ten overall is also among the best ten of its own shard.
+
+The borders move with every version, and that's where it gets delicate. If one node already answers from version 8 and another still from 7, a phrase near the border can appear twice, or not at all. So the switch has two phases:
+
+```mermaid
+sequenceDiagram
+    participant P as pipeline
+    participant D as database: one row
+    participant N as every node
+    participant A as API
+    P->>P: build the files for version 8
+    P->>D: target = 8
+    N->>D: which versions?
+    N->>N: load 8 next to 7
+    N->>D: I have 7 and 8
+    A->>N: questions for version 7
+    P->>D: all have it: active = 8
+    A->>N: questions for version 8
+    Note over N: 7 stays, for an API process<br/>that hasn't noticed yet
+```
+
+Every question names its version. So an answer is all old or all new, never both. And going back after a bad build is the same step in the other direction.
+
+A build can also go wrong upstream: the counts go missing, and the new version is nearly empty. So a version with less than half the phrases of the active one is rejected. Old suggestions are better than none.
+
+---
+
+## One slow machine
+
+Each search waits for the slowest of its shards. If a machine is slow once in a hundred times, and a search needs three of them, then about *three* in a hundred searches are slow. More shards make it worse.
+
+The way out is a little rude: if there's no answer after 15 ms, ask another replica the same question, and take whichever answers first. This is called a **hedged request**.
+
+<CodeTabs>
+
+```go
+// Hedged asks one replica, and after a while a second one too. The first
+// answer wins, and the context stops the other.
+func Hedged[T any](ctx context.Context, replicas []string,
+	after time.Duration, budget *Budget,
+	ask func(ctx context.Context, replica string) (T, error)) (T, error) {
+	ctx, cancel := context.WithCancel(ctx) // with the caller's timeout
+	defer cancel()
+
+	type result struct {
+		answer T
+		err    error
+	}
+	results := make(chan result, 2) // room for both: nobody gets stuck
+	start := func(replica string) {
+		answer, err := ask(ctx, replica)
+		if err == nil || ctx.Err() != nil {
+			results <- result{answer, err}
+		}
+	}
+
+	go start(replicas[0])
+	select {
+	case r := <-results:
+		return r.answer, r.err
+	case <-time.After(after):
+		// Slow, or broken. Ask another one too, if the budget allows it.
+		if budget.Take() {
+			go start(replicas[1])
+		}
+	}
+	select {
+	case r := <-results:
+		return r.answer, r.err
+	case <-ctx.Done():
+		var nothing T
+		return nothing, ctx.Err() // go on without this shard
+	}
+}
+
+// Budget allows one extra question for every ten. When everything is slow,
+// asking twice would only make it worse.
+type Budget struct {
+	mu     sync.Mutex
+	tokens float64
+}
+
+func (b *Budget) Earn() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = min(b.tokens+0.1, 20)
+}
+
+func (b *Budget) Take() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+```
+
+```ts
+// Asks one replica, and after a while a second one too. The first answer
+// wins, and the signal stops the other.
+export async function hedged<T>(
+  replicas: string[], budget: Budget,
+  ask: (replica: string, signal: AbortSignal) => Promise<T>,
+  after = 15, timeout = 150,
+): Promise<T> {
+  const stop = new AbortController()
+  const signal = AbortSignal.any([
+    stop.signal, AbortSignal.timeout(timeout),
+  ])
+  const second = async (): Promise<T> => {
+    await sleep(after, signal)
+    // Slow, or broken. Ask another one too, if the budget allows it.
+    if (!budget.take()) throw new Error('no budget')
+    return ask(replicas[1], signal)
+  }
+  try {
+    // The first that succeeds. If both fail, go on without this shard.
+    return await Promise.any([ask(replicas[0], signal), second()])
+  } finally {
+    stop.abort()
+  }
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    })
+  })
+}
+
+// One extra question for every ten. When everything is slow, asking twice
+// would only make it worse.
+export class Budget {
+  private tokens = 20
+  earn(): void { this.tokens = Math.min(this.tokens + 0.1, 20) }
+  take(): boolean {
+    if (this.tokens < 1) return false
+    this.tokens--
+    return true
+  }
+}
+```
+
+```rust
+/// Asks one replica, and after a while a second one too. The first answer
+/// wins; the other future is dropped, and that cancels it. None: nobody
+/// answered in time, go on without this shard.
+pub async fn hedged<T, F>(replicas: [&'static str; 2], budget: &Budget,
+                          ask: impl Fn(&'static str) -> F) -> Option<T>
+where F: Future<Output = Option<T>> {
+    let second = async {
+        sleep(Duration::from_millis(15)).await;
+        // Slow, or broken. Ask another one too, if the budget allows it.
+        if budget.take() { ask(replicas[1]).await } else { None }
+    };
+    let race = async {
+        // A branch that ends in None is out; the other one may still win.
+        tokio::select! {
+            Some(answer) = ask(replicas[0]) => Some(answer),
+            Some(answer) = second => Some(answer),
+            else => None,
+        }
+    };
+    timeout(Duration::from_millis(150), race).await.ok().flatten()
+}
+
+/// One extra question for every ten. When everything is slow, asking
+/// twice would only make it worse.
+pub struct Budget(Mutex<f64>);
+
+impl Budget {
+    pub fn earn(&self) {
+        let mut tokens = self.0.lock().unwrap();
+        *tokens = (*tokens + 0.1).min(20.0);
+    }
+
+    fn take(&self) -> bool {
+        let mut tokens = self.0.lock().unwrap();
+        let enough = *tokens >= 1.0;
+        if enough {
+            *tokens -= 1.0;
+        }
+        enough
+    }
+}
+```
+
+```ruby
+# ask: a function that asks one replica. Two replicas, first answer wins.
+def hedged(replicas, after: 0.015, timeout: 0.15, &ask)
+  answers = Queue.new
+  start = lambda do |replica|
+    Thread.new { answers << ask.call(replica) }.report_on_exception = false
+  end
+
+  start.call(replicas[0])
+  first = answers.pop(timeout: after)
+  return first if first
+  # Slow, or broken. Ask another one too, if the budget allows it.
+  start.call(replicas[1]) if @budget.take
+
+  answers.pop(timeout: timeout - after) # nil: go on without this shard
+end
+
+# One extra question for every ten. When everything is slow, asking twice
+# would only make it worse.
+class Budget
+  def initialize = (@tokens, @lock = 20.0, Mutex.new)
+  def earn = @lock.synchronize { @tokens = [@tokens + 0.1, 20.0].min }
+  def take = @lock.synchronize { @tokens >= 1 && @tokens -= 1 }
+end
+```
+
+</CodeTabs>
+
+The budget is the important part. When *everything* is slow, asking everything twice is how a bad moment becomes an outage. So there's one extra question for every ten searches at most, plus a small reserve.
+
+### Measured: three shards, 1% slow answers
+
+A simulation with the Go version: answers normally take 1 to 3 ms, and one in a hundred takes 100 ms. 10,000 searches with three shards each:
+
+| | Median | p99 | Questions asked |
+|---|---:|---:|---:|
+| wait for the first replica | 2.6 ms | 100 ms | 30,000 |
+| ask a second one after 15 ms | 2.6 ms | **17 ms** | 30,313 |
+
+One percent more work, and the slowest searches are nearly six times as fast. And when I made *every* answer take 30 ms:
+
+| | Questions asked | Extra load |
+|---|---:|---:|
+| without a budget | 60,000 | +100% |
+| with the budget | 31,018 | +3% |
+
+After 150 ms, the answer goes out with what there is. Seven good suggestions now beat ten good ones after you've stopped looking.
+
+---
+
+## Counting, exactly once
+
+A popular phrase would be one database row that everybody waits for. So counts go to Redis first, and every second the pipeline moves them over in batches. It can be killed at any point in between:
+
+```mermaid
+sequenceDiagram
+    participant R as Redis
+    participant P as pipeline
+    participant D as Postgres
+    P->>R: rename the counts to batch 9f
+    Note over R: new searches start a new set
+    P->>D: insert batch id 9f, add 41 to coffee, COMMIT
+    P--xR: killed before deleting the batch
+    P->>R: after the restart: batch 9f is still here
+    P->>D: insert batch id 9f: exists already
+    Note over D: so nothing is added
+    P->>R: delete it
+```
+
+The id of the batch and the counts are saved in *one* transaction. Either both are there, or neither is.
+
+<CodeTabs>
+
+```go
+type Count struct {
+	Phrase           string
+	Searches, People int64
+}
+
+// Add saves a batch of counts. Adding the same batch again does nothing.
+func Add(ctx context.Context, db *sql.DB, batchID string,
+	hour time.Time, counts []Count) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// The id and the counts are saved together, or not at all. If it's
+	// there already, this batch was added before a crash.
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO count_batches (batch_id) VALUES ($1)
+		ON CONFLICT DO NOTHING`, batchID)
+	if err != nil {
+		return err
+	}
+	if added, err := res.RowsAffected(); err != nil || added == 0 {
+		return err
+	}
+
+	// Sorted, so that two batches lock the phrases in the same order.
+	slices.SortFunc(counts, func(a, b Count) int {
+		return cmp.Compare(a.Phrase, b.Phrase)
+	})
+	var texts []string
+	var searches, people []int64
+	for _, c := range counts {
+		texts = append(texts, c.Phrase)
+		searches = append(searches, c.Searches)
+		people = append(people, c.People)
+	}
+	_, err = tx.ExecContext(ctx, addCounts, pq.Array(texts),
+		pq.Array(searches), pq.Array(people), hour)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+```
+
+```ts
+interface Count { phrase: string; searches: number; people: number }
+
+// Runs in a transaction. Adding the same batch again does nothing.
+export async function add(
+  tx: Client, batchId: string, hour: Date, counts: Count[],
+): Promise<void> {
+  // The id and the counts are saved together, or not at all. If it's
+  // there already, this batch was added before a crash.
+  const { rows } = await tx.query(
+    `INSERT INTO count_batches (batch_id) VALUES ($1)
+     ON CONFLICT DO NOTHING RETURNING batch_id`, [batchId])
+  if (rows.length === 0) return
+
+  // Sorted, so that two batches lock the phrases in the same order.
+  const sorted = counts.toSorted((a, b) => a.phrase < b.phrase ? -1 : 1)
+  await tx.query(ADD_COUNTS, [
+    sorted.map((c) => c.phrase),
+    sorted.map((c) => c.searches),
+    sorted.map((c) => c.people),
+    hour,
+  ])
+}
+```
+
+```rust
+pub struct Count {
+    pub phrase: String,
+    pub searches: i64,
+    pub people: i64,
+}
+
+/// Saves a batch of counts. Adding the same batch again does nothing.
+/// `hour`: in seconds since 1970.
+pub async fn add(db: &mut PgConnection, batch_id: &str, hour: i64,
+                 mut counts: Vec<Count>) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    // The id and the counts are saved together, or not at all. If it's
+    // there already, this batch was added before a crash.
+    let added = sqlx::query(
+            "INSERT INTO count_batches (batch_id) VALUES ($1::uuid)
+             ON CONFLICT DO NOTHING")
+        .bind(batch_id).execute(&mut *tx).await?;
+    if added.rows_affected() == 0 {
+        return Ok(());
+    }
+
+    // Sorted, so that two batches lock the phrases in the same order.
+    counts.sort_by(|a, b| a.phrase.cmp(&b.phrase));
+    let searches: Vec<i64> = counts.iter().map(|c| c.searches).collect();
+    let people: Vec<i64> = counts.iter().map(|c| c.people).collect();
+    let texts: Vec<String> =
+        counts.into_iter().map(|c| c.phrase).collect();
+    sqlx::query(ADD_COUNTS)
+        .bind(texts).bind(searches).bind(people).bind(hour)
+        .execute(&mut *tx).await?;
+    tx.commit().await
+}
+```
+
+```ruby
+# counts: [[phrase, searches, people new to it], ...]
+def add(batch_id, hour, counts)
+  Phrase.transaction do
+    # The id and the counts are saved together, or not at all. If it's
+    # there already, this batch was added before a crash.
+    next if insert_batch(batch_id).zero?
+
+    # Sorted, so that two batches lock the phrases in the same order.
+    texts, searches, people = counts.sort.transpose
+    Phrase.connection.exec_update(ADD_COUNTS, "count",
+      [array(texts), array(searches), array(people), hour])
+  end
+end
+
+def insert_batch(batch_id)
+  Phrase.connection.exec_update(<<~SQL, "batch", [batch_id])
+    INSERT INTO count_batches (batch_id) VALUES ($1)
+    ON CONFLICT DO NOTHING
+  SQL
+end
+
+def array(values) = PG::TextEncoder::Array.new.encode(values)
+```
+
+```sql
+CREATE TABLE phrase_counts (
+  phrase_id bigint NOT NULL REFERENCES phrases ON DELETE CASCADE,
+  hour      timestamp NOT NULL,
+  count     bigint NOT NULL, -- searches
+  people    bigint NOT NULL, -- of them, by somebody new to this phrase
+  PRIMARY KEY (phrase_id, hour)
+);
+CREATE TABLE count_batches (batch_id uuid PRIMARY KEY);
+
+BEGIN;
+-- No row inserted? Then this batch was added before a crash: stop here.
+INSERT INTO count_batches (batch_id) VALUES ($1) ON CONFLICT DO NOTHING;
+
+WITH batch AS (
+  SELECT * FROM unnest($2::text[], $3::bigint[], $4::bigint[])
+             AS b(text, count, people)
+), known AS (
+  INSERT INTO phrases (text) SELECT text FROM batch ORDER BY text
+  ON CONFLICT (text) DO UPDATE SET text = excluded.text
+  RETURNING id, text
+)
+INSERT INTO phrase_counts (phrase_id, hour, count, people)
+SELECT known.id, $5, batch.count, batch.people
+  FROM batch JOIN known USING (text)
+ON CONFLICT (phrase_id, hour) DO UPDATE
+   SET count  = phrase_counts.count  + excluded.count,
+       people = phrase_counts.people + excluded.people;
+COMMIT;
+
+-- The score, when a new version is built: half after every 72 hours,
+-- and only what at least 3 different people searched for.
+SELECT p.text,
+       sum(c.count * power(0.5::float8,
+         extract(epoch FROM now() - c.hour)::float8 / 3600 / 72)) AS score
+  FROM phrase_counts c JOIN phrases p ON p.id = c.phrase_id
+ GROUP BY p.id
+HAVING sum(c.people) >= 3
+ ORDER BY score DESC, p.text;
+```
+
+</CodeTabs>
+
+I called the Go version three times at once for each of 100 batches. The sum was right to the last search: 24,968.
+
+### What counts as popular
+
+The score halves every 72 hours:
+
+| Phrase | Searches | Age | Score |
+|---|---:|---|---:|
+| election results | 8,000 | 9 days, three half-lives | 1,000 |
+| world cup | 1,500 | now | 1,500 |
+
+Nobody has to clean up yesterday's news. It sinks by itself, with every build.
+
+### Three people, not three searches
+
+This one is about privacy, and it's easy to get wrong. People type everything into a search box: names, addresses, sometimes a password that was meant for another field. If popular means "searched often", then somebody who looks up their own address every morning turns it into a suggestion for everyone.
+
+So the system counts **people** next to searches, and a phrase is only suggested once three different ones have searched for it. One person also counts at most once an hour per phrase, so a bored one with a script can't push a word up.
+
+It stops one person, not a botnet. For that you'd look at accounts, addresses and sudden jumps.
+
+---
+
+## The browser's half
+
+Two things have to happen before a request even leaves. This is the core of the app's own search box:
+
+```js
+type(text) {
+  clearTimeout(this.timer);
+  this.abort?.abort();
+  const number = ++this.newest;
+  // Wait for a pause: "coffee" typed fast is one request, not six.
+  this.timer = setTimeout(() => this.ask(text, number), 80);
+}
+
+async ask(text, number) {
+  const abort = (this.abort = new AbortController());
+  const answer = await this.fetchSuggestions(text, abort.signal)
+    .catch(() => null);
+  // The answer for "c" can arrive after the one for "co".
+  if (number !== this.newest) return;
+  this.show(text, answer?.suggestions ?? []);
+}
+```
+
+**Wait for a pause.** Without it, a word of six letters is six requests, and five answers that nobody sees.
+
+**Never let a late answer win.** Answers can overtake each other on the way. Without the number, the list for "c" can replace the one for "co", and the page shows suggestions that don't fit what's in the box. It happens rarely, on slow networks, and never on the developer's machine.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Shards with different versions | every question names a version; one row switches all |
+| A damaged file | a checksum; the node refuses it, and the old version stays |
+| A build with half the data | rejected if it has less than half the phrases |
+| A batch counted twice | its id is saved in the same transaction |
+| Two builders at once | an advisory lock in Postgres |
+| One slow node | a second replica after 15 ms, within a budget |
+| A connection with an unread answer | closed, never reused: the next question would get it |
+| Half an answer in a cache | `complete: false` comes with `no-store` |
+| Private searches as suggestions | at least three different people |
+| A blocked word in an old version | filtered from every answer, after the cache |
+
+---
+
+## When things break
+
+The app's demo starts the API, six nodes and the pipeline with 100,000 phrases. Six clients type without a pause while things are killed. My run:
+
+| Phase | Requests | Median | p99 |
+|---|---:|---:|---:|
+| a new version every 4 seconds | 36,991 | 1.2 ms | 2.5 ms |
+| one node killed, one frozen, pipeline killed | 27,406 | 1.2 ms | 2.2 ms |
+| 12,000 searches, a blocked word, a rollback | 49,405 | 1.3 ms | 4.4 ms |
+
+None of the 113,802 requests failed, and none was incomplete. The new phrase was the top suggestion for "co" 0.7 seconds after the last search for it, the blocked word was gone after 0.5 seconds, and going back a version took 0.4.
+
+Be careful with those times, though. Most answers came from the API's own cache, as they would in real life, and everything ran on one laptop. They say a lot about failures, and nothing about a network.
+
+| Broken | What happens |
+|---|---|
+| A node dies or freezes | its replica answers |
+| One replica can't load a version | after 30 s the others go on, if every shard has somebody |
+| A bad version got through | one call goes back, and new versions wait |
+| Postgres is down | suggestions go on |
+| Redis is down | suggestions go on, searches aren't counted |
+
+What I'd watch: p99 rather than the average, how many questions are asked twice, how old the active version is, and how many answers are incomplete.
+
+---
+
+## Scaling further
+
+1. **Trends within minutes.** A second, tiny tree from the last ten minutes, merged in the API. The big one stays as it is.
+2. **Typing mistakes.** "cofee" finds nothing here. Real systems walk the tree with an edit distance, or use n-grams.
+3. **Languages and regions** get their own trees: "football" means different things.
+4. **Counting through a log** like [Kafka](/blog/designing-kafka), and only a sample of the searches.
+5. **Counting people with a sketch.** Remembering every pair of person and phrase is too much at scale. A HyperLogLog per phrase is close enough.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| The best phrases in every node | a lookup is a few steps | more memory, and only the top few can be asked for |
+| Files that never change | no locks, simple caches, an easy way back | one new phrase means building everything |
+| Shards by range | a prefix rarely touches more than one | the borders are found again for each version |
+| A switch in two phases | no mixed answers | twice the memory while changing |
+| Asking a second replica | the slowest 1% become fast | a little more work |
+| One answer for everybody | the CDN can keep it | history is a second request |
+
+---
+
+## Questions you might get
+
+**Why not one Redis sorted set per prefix?** It works, and it's a fine first version. But each phrase is stored once per letter, so 100 million phrases become billions of entries, and changing one count means writing twenty.
+
+**What if one prefix is asked for a million times a second?** Those are the short ones, and their answers sit in browsers and the CDN. Here, "hot" and "cacheable" are the same thing.
+
+**How do you block a word quickly?** Filter every answer after the cache. The API stops within a second, without a new version. Browsers and a CDN may show an old answer for up to 90 seconds.
+
+**Why wait 15 ms before asking again?** It should be longer than nearly every normal answer. Then few questions are asked twice. If normal answers take 40 ms, 15 is far too early.
+
+**Does it need its own servers?** Not at first. With thousands of phrases, a database index is enough, as the table above shows.
+
+---
+
+## Looking back
+
+The whole design comes from one sentence in the requirements: the data may be a minute old. Take that away, and there are locks, cache invalidation and half-finished updates everywhere. With it, every hard problem moves to a place where nobody is waiting.
+
+It's worth looking for that sentence in other systems, too. [Twitter's home timeline](/blog/designing-twitters-home-timeline) uses the same idea: do the work when something is written, so that reading is only a lookup. The question to ask is always the same. How old may the answer be? It's rarely zero, and people rarely ask.
