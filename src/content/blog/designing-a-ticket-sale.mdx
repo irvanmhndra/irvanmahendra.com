@@ -1,0 +1,1020 @@
+---
+title: "One Seat, a Thousand Buyers: Designing a Ticket Sale"
+excerpt: "500,000 people want 20,000 seats at 10:00:00. A full walk through a ticket sale I built: the numbers, the data model, holding seats with SKIP LOCKED, paying when the answer gets lost, a waiting room in one Redis script, and the day it all stopped selling with seats still free."
+publishedAt: 2026-12-24
+readingTime: 26
+tags: ["system-design", "concurrency", "redis", "postgres", "engineering"]
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A concert goes on sale at 10:00:00. 500,000 people want 20,000 seats. Three things have to go right: nobody gets a seat twice, nobody pays for a seat they don't get, and the site is still up at 10:01.
+
+I built a small version of that system to learn how it works: a Rails API, Postgres for seats and orders, Redis for a waiting room, Sidekiq for two background jobs. This article walks through all of it: what it has to do, the numbers that shape it, the data model, how seats are held, how money is taken, how the line works, every race I could find, and the day the whole thing stopped selling while seats were still free.
+
+The code samples come from the real app, which is Ruby, trimmed to what matters. Most of them have Go, Rust and TypeScript tabs too. Those are translations, checked to compile, not code that has run in production.
+
+---
+
+## What it has to do
+
+The features are short:
+
+- See which seats are free. Pick exact seats, or ask for "2 together in section A".
+- Seats are held for 8 minutes while you pay. If you don't pay, they go back.
+- At most 4 tickets per person, even with several tabs open.
+- A fair line when more people come than there are seats.
+
+The interesting part is how well it has to do them:
+
+- **A seat is never sold twice, and nobody is charged without getting the seats.** These two hold even while things break.
+- A "no" comes at once, so people can choose something else.
+- The site answers at 10:00:01, also for the people who get nothing.
+- What is *shown* may be a second old. What is *sold* may not.
+
+The last two pull in different directions, and that tension decides the whole design. **Looking and buying are two different systems with different rules.**
+
+| | Looking | Buying |
+|---|---|---|
+| Who | everybody | only those whose turn it is |
+| Answers from | Redis, a second old | Postgres, right now |
+| If it is wrong | a click on a seat that is already gone | two people with one seat |
+| Grows by | more copies, a CDN | it doesn't have to grow: the waiting room keeps it small |
+
+Left out on purpose: login, resale, refunds, and stopping bots. The line takes away the advantage of being fast, but one person with 50 accounts is still 50 people here.
+
+---
+
+## The numbers
+
+A few rough sums before drawing any boxes:
+
+| | |
+|---|---|
+| Arriving in the first minute | 500,000, about 8,000 a second |
+| Looking at the seat map every 2 seconds | 250,000 requests a second, if everyone may look |
+| Sales | 20,000 seats, 2 per order: **10,000 orders** in total |
+
+The writes are nothing. Postgres does 10,000 orders in well under a minute. **The problem is the crowd.** So the design has two jobs: keep the crowd outside, and make looking cheap.
+
+**How big is the seat map?** About 14 bytes per seat (`[4711,12,1],`), so 280 KB for 20,000 seats. 250,000 requests a second times 280 KB is **70 GB a second**. No cache inside our own servers survives that. The map has to be compressed and served from a CDN, and even then it is worth splitting: the hall itself (rows, numbers, prices) never changes, and what's left is one bit per seat, 2.5 KB.
+
+**How many people may be inside, picking seats?** This is the number that decides how long the sale takes. People inside equals people per minute times the minutes each one stays:
+
+| Inside at once | Each stays 3 minutes | 10,000 orders take |
+|---|---|---|
+| 100 | 33 orders a minute | **5 hours** |
+| 1,000 | 333 a minute | 30 minutes |
+| 3,000 | 1,000 a minute | 10 minutes |
+
+1,000 people inside click perhaps once every 5 seconds: 200 requests a second. That's easy. So the number is a setting of each event, not a constant: 100 is fine for a demo and far too small for a stadium.
+
+**How often may the people outside ask "is it my turn?"** 500,000 people asking once a second is a second stampede. So every answer says when to come back, at most 60 seconds later. 500,000 divided by 60 is about 8,000 a second, each a single Redis script.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    fans["500,000 people"]
+    subgraph api["Rails API"]
+        room["Waiting room<br/>a limited number inside"]
+        map["Seat map<br/>1 second old"]
+        hold["Hold seats"]
+        pay["Pay"]
+    end
+    redis[("Redis<br/>line, cached map")]
+    pg[("PostgreSQL<br/>seats, orders")]
+    gw["Payment company"]
+    jobs["Jobs, every minute<br/>expire, settle"]
+
+    fans --> room & map
+    room -- "your turn" --> hold --> pay
+    room & map --- redis
+    map -- "one rebuild per second" --> pg
+    hold & pay --> pg
+    pay -- "charge, with a key" --> gw
+    jobs --> pg
+    jobs -- "what happened to this charge?" --> gw
+```
+
+Postgres is the only truth about seats and orders. Redis holds the line and a picture of the map that may be a second old. Losing Redis is annoying, never dangerous, because no seat is ever sold from Redis.
+
+Here is one person, Ana, from arriving to a ticket:
+
+```mermaid
+sequenceDiagram
+    participant C as Ana's browser
+    participant A as Rails API
+    participant R as Redis
+    participant P as Postgres
+    C->>A: 9:52, join the line
+    A->>R: random place (lottery)
+    A-->>C: waiting, place 4,120, ask again in 15 s
+    Note over C,R: 10:00:00, the sale opens
+    C->>A: is it my turn?
+    A->>R: let in whoever fits, where is Ana?
+    A-->>C: waiting, place 3,120, ask again in 3 s
+    C->>A: is it my turn?
+    A-->>C: inside, until 10:14
+    C->>A: 2 seats in section A
+    A->>R: is Ana inside?
+    A->>P: hold them, all or nothing
+    A-->>C: order 7, pay before 10:13
+    C->>A: pay
+    A-->>C: paid
+    A->>R: Ana is done, the next one may come in
+```
+
+The rest of this article goes through that picture piece by piece.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    events ||--o{ seats : has
+    events ||--o{ orders : ""
+    users ||--o{ orders : places
+    orders |o--o{ seats : "holds or bought"
+    events {
+        timestamp on_sale_at
+        int max_per_user "4"
+        int shoppers "how many inside at once"
+    }
+    seats {
+        text section
+        int row
+        int number
+        text status "available, held, sold"
+        uuid order_id "one, or none"
+        timestamp held_until "NULL while paying"
+    }
+    orders {
+        text status
+        int quantity
+        timestamp expires_at
+        int payment_attempt "part of the charge key"
+    }
+```
+
+**Every seat row exists before the sale.** Selling is an *update* of a row that has room for exactly one order, so a second sale simply has nowhere to go. A `tickets` table that you insert into would need a unique index to get the same guarantee.
+
+The most useful way I found to understand the model is to follow one seat through a busy evening:
+
+| Time | What happens | `status` | `order_id` | `held_until` |
+|---|---|---|---|---|
+| 9:59 | | available | | |
+| 10:01 | Ana holds it | held | Ana's | 10:09 |
+| 10:09:01 | Ana is gone. Nothing changed in the row, but it counts as free | held | Ana's | 10:09 |
+| 10:09:02 | Budi holds it | held | Budi's | 10:17 |
+| 10:10 | the cleanup job marks Ana's order as expired. The seat isn't hers any more, so it isn't touched | held | Budi's | 10:17 |
+| 10:12 | Budi presses "pay" | held | Budi's | *empty* |
+| 10:12:03 | the money is there | sold | Budi's | *empty* |
+
+The third line is the important one. **Time passing changes nothing in a database.** Either something has to run at exactly that moment, or every question has to take the time into account. Here every question does: "is this seat free?" means `status = 'available'`, *or* `status = 'held'` and `held_until` has passed. The cleanup job can be late, or dead, and no seat stays blocked because of it.
+
+The indexes and rules each have one job:
+
+| Index or rule | What it is for |
+|---|---|
+| `seats (event_id, section, row, number)` unique | no seat exists twice, and "front rows first" is read in order |
+| `orders (event_id, user_id)` unique, only open orders | one open order per person, however many tabs |
+| `orders (expires_at)` only pending, `(updated_at)` only paying | the two jobs find their work without reading old orders |
+| `CHECK (status = 'available') = (order_id IS NULL)` | a seat that is free *and* belongs to someone can't be saved |
+
+---
+
+## Holding seats
+
+Inside, choosing seats is one Postgres transaction:
+
+1. If you have an old order whose time is over, close it.
+2. Insert the new order. The unique index stops you here if another one is still open.
+3. Count your tickets, this order included. More than 4? Roll back.
+4. Lock the seats, and take only those that are free right now.
+5. Got all of them? They're yours: write the order's id into them. Got fewer? Roll back. All or nothing, and the order from step 2 disappears too.
+
+Steps 2, 4 and 5 are the heart of it:
+
+<CodeTabs>
+
+```ruby
+# Takes all the seats or none. Returns nil if any of them is gone.
+def hold(event, user, seat_ids)
+  Order.transaction do
+    order = Order.create!(event:, user:, expires_at: 8.minutes.from_now)
+
+    # A seat someone is taking this very moment counts as gone.
+    # Nobody waits, so nobody can deadlock either.
+    free = Seat.free.where(event_id: event.id, id: seat_ids)
+               .lock("FOR UPDATE SKIP LOCKED").to_a
+    # Fewer than asked for: roll back, the order goes too.
+    raise ActiveRecord::Rollback if free.size < seat_ids.size
+
+    Seat.where(id: seat_ids)
+        .update_all(status: "held", order_id: order.id,
+                    held_until: order.expires_at)
+    order
+  end
+end
+```
+
+```go
+// Hold takes all the seats or none. ok is false if any of them is gone.
+func Hold(ctx context.Context, db *sql.DB, eventID, userID int64,
+	seatIDs []int64) (orderID int64, ok bool, err error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback() // does nothing after Commit
+
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO orders (event_id, user_id, status, expires_at)
+		VALUES ($1, $2, 'pending', now() + interval '8 minutes')
+		RETURNING id`, eventID, userID).Scan(&orderID)
+	if err != nil {
+		return 0, false, err
+	}
+
+	// A seat someone is taking this very moment counts as gone.
+	// Nobody waits, so nobody can deadlock either.
+	var free int
+	err = tx.QueryRowContext(ctx, `
+		SELECT count(*) FROM (
+		  SELECT id FROM seats
+		  WHERE event_id = $1 AND id = ANY($2)
+		    AND (status = 'available'
+		         OR (status = 'held' AND held_until <= now()))
+		  FOR UPDATE SKIP LOCKED
+		) AS free`, eventID, pq.Array(seatIDs)).Scan(&free)
+	if err != nil {
+		return 0, false, err
+	}
+	if free < len(seatIDs) {
+		return 0, false, nil // the deferred Rollback drops the order too
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE seats
+		SET status = 'held', order_id = $1,
+		    held_until = now() + interval '8 minutes'
+		WHERE id = ANY($2)`, orderID, pq.Array(seatIDs))
+	if err != nil {
+		return 0, false, err
+	}
+	return orderID, true, tx.Commit()
+}
+```
+
+```rust
+/// Takes all the seats or none. Returns None if any of them is gone.
+pub async fn hold(
+    db: &PgPool,
+    event_id: i64,
+    user_id: i64,
+    seat_ids: &[i64],
+) -> sqlx::Result<Option<i64>> {
+    // Dropped without commit() means rolled back.
+    let mut tx = db.begin().await?;
+
+    let order_id: i64 = sqlx::query_scalar(
+        "INSERT INTO orders (event_id, user_id, status, expires_at)
+         VALUES ($1, $2, 'pending', now() + interval '8 minutes')
+         RETURNING id",
+    )
+    .bind(event_id)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    // A seat someone is taking this very moment counts as gone.
+    // Nobody waits, so nobody can deadlock either.
+    let free: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (
+           SELECT id FROM seats
+           WHERE event_id = $1 AND id = ANY($2)
+             AND (status = 'available'
+                  OR (status = 'held' AND held_until <= now()))
+           FOR UPDATE SKIP LOCKED
+         ) AS free",
+    )
+    .bind(event_id)
+    .bind(seat_ids)
+    .fetch_one(&mut *tx)
+    .await?;
+    if free < seat_ids.len() as i64 {
+        return Ok(None); // tx is dropped here: the order goes too
+    }
+
+    sqlx::query(
+        "UPDATE seats
+         SET status = 'held', order_id = $1,
+             held_until = now() + interval '8 minutes'
+         WHERE id = ANY($2)",
+    )
+    .bind(order_id)
+    .bind(seat_ids)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Some(order_id))
+}
+```
+
+```ts
+// Takes all the seats or none. Returns null if any of them is gone.
+export async function hold(
+  eventId: number,
+  userId: number,
+  seatIds: number[],
+): Promise<number | null> {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const order = await client.query<{ id: number }>(
+      `INSERT INTO orders (event_id, user_id, status, expires_at)
+       VALUES ($1, $2, 'pending', now() + interval '8 minutes')
+       RETURNING id`,
+      [eventId, userId],
+    )
+    const orderId = order.rows[0].id
+
+    // A seat someone is taking this very moment counts as gone.
+    // Nobody waits, so nobody can deadlock either.
+    const free = await client.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM (
+         SELECT id FROM seats
+         WHERE event_id = $1 AND id = ANY($2)
+           AND (status = 'available'
+                OR (status = 'held' AND held_until <= now()))
+         FOR UPDATE SKIP LOCKED
+       ) AS free`,
+      [eventId, seatIds],
+    )
+    if (free.rows[0].n < seatIds.length) {
+      await client.query('ROLLBACK') // the order goes too
+      return null
+    }
+
+    await client.query(
+      `UPDATE seats
+       SET status = 'held', order_id = $1,
+           held_until = now() + interval '8 minutes'
+       WHERE id = ANY($2)`,
+      [orderId, seatIds],
+    )
+    await client.query('COMMIT')
+    return orderId
+  } catch (err) {
+    await client.query('ROLLBACK')
+    throw err
+  } finally {
+    client.release()
+  }
+}
+```
+
+</CodeTabs>
+
+The key is `FOR UPDATE SKIP LOCKED`. A plain `FOR UPDATE` would make everybody who wants seat 41 wait in a row until the first person finishes, just to hear "no". `SKIP LOCKED` says: if someone is taking this seat right now, treat it as gone.
+
+```mermaid
+sequenceDiagram
+  participant A as Ana
+  participant P as Postgres
+  participant B as Budi, and 998 others
+  A->>P: FOR UPDATE SKIP LOCKED, seat 41
+  P-->>A: seat 41, locked
+  B->>P: FOR UPDATE SKIP LOCKED, seat 41
+  P-->>B: 0 rows, at once
+  Note over B: "taken", choose another
+  A->>P: status = held, COMMIT
+```
+
+I wanted to know how much that matters, so I measured it: 80 connections that all want the same seat, five rounds, on my laptop.
+
+| The winner is busy for | Plain `FOR UPDATE`: "no" after | `SKIP LOCKED`: "no" after |
+|---|---|---|
+| 5 ms | 20 ms (median) | 10 ms |
+| 50 ms | 76 ms | **8 ms** |
+
+With the plain lock, everybody waits for the winner. If the winner gets slow, everyone gets slow, and each of them holds a database connection while waiting. With `SKIP LOCKED`, the winner's speed doesn't matter to anybody else. That is worth more than the few milliseconds.
+
+It also can't deadlock. "I lock A then B, you lock B then A" is only a problem if someone waits, and here nobody ever waits.
+
+I also ran the Go version above against a real Postgres: 200 goroutines asking for the same two seats at once. One got them, 199 got "no", and exactly one order was left in the table, because the losers' orders were rolled back with them.
+
+**"Two together in section A."** Asking for the best seats is harder, because everyone asking wants the *same* ones. The app reads the free seats in order and slides a window over them:
+
+```
+row 1:  1 2 x 4 5 6        (x = taken)
+places: 1-2, 4-5, 5-6      not 2-4: a hole. Not 6 with row 2: another row
+```
+
+Then it picks one of the first 20 places **at random** and holds it like exact seats. If somebody was faster, it looks again, up to 5 times. If everyone got *the* best place, all but one would fail. With 10 people asking at the same moment and 20 places, the chance that one of the 9 others picked yours is about 37%. Five times in a row, it's under 1%. And whenever two collide, one of them always wins.
+
+What it doesn't do is avoid leaving single seats behind. After many pairs, a row looks like `x x 3 x x 6`, and nobody wants to sit alone. Real systems refuse choices that leave one seat over, until the last hour.
+
+**Other ways to do it**, and why I didn't:
+
+| Way | Good | Bad |
+|---|---|---|
+| Plain `FOR UPDATE` | the simplest | everybody waits for everybody. Two seats in a different order: deadlock |
+| `UPDATE … WHERE status = 'available'`, count the rows | short and correct | also waits for a row that is being changed |
+| A version number per seat, checked when saving | no locks while you think | in a crowd, nearly everybody works for nothing |
+| One queue per event, one worker | no races at all | people wait for an answer, and a dead worker stops the sale |
+| **`FOR UPDATE SKIP LOCKED`** | "no" at once | sometimes "no" too early: the winner may still roll back |
+
+### Why not hold the seat in Redis?
+
+The usual interview answer is `SET seat:41 ana NX EX 480`. It's fast, but now there are two truths about a seat. The key can expire one millisecond before the payment succeeds, or vanish in a Redis failover, and you still need a check in Postgres anyway. With the crowd kept outside by the waiting room, Postgres is fast enough to be the only truth.
+
+---
+
+## Paying
+
+A charge can't be rolled back, so it can't sit inside a database transaction. It is three steps instead:
+
+1. Commit the order as `paying`. From now on its seats can't expire.
+2. Call the payment company, with an idempotency key for this attempt.
+3. Commit the result: `paid`, or back to `pending` if the card was declined.
+
+Trimmed down, it looks like this:
+
+<CodeTabs>
+
+```ruby
+def pay(order, card:)
+  # 1. Commit "paying". Only a pending order in time can start.
+  started = Order.where(id: order.id, status: "pending")
+                 .where("expires_at > now()")
+                 .update_all("status = 'paying', " \
+                             "payment_attempt = payment_attempt + 1")
+  raise OrderExpired if started.zero?
+  attempt = order.reload.payment_attempt
+
+  # 2. Call the payment company, with a key for this attempt.
+  begin
+    key = "order-#{order.id}-#{attempt}"
+    Gateway.charge(key:, amount_cents: order.total_cents, card:)
+  rescue Gateway::Declined
+    return finish(order, attempt, "declined") # back to "pending"
+  rescue Gateway::Unknown
+    # No answer is not a "no". Stay "paying"; a job asks in a minute.
+    return
+  end
+
+  # 3. Commit the result.
+  finish(order, attempt, "succeeded")
+end
+```
+
+```go
+func Pay(ctx context.Context, db *sql.DB, order Order, card string) error {
+	// 1. Commit "paying". Only a pending order in time can start.
+	var attempt int
+	err := db.QueryRowContext(ctx, `
+		UPDATE orders
+		SET status = 'paying', payment_attempt = payment_attempt + 1
+		WHERE id = $1 AND status = 'pending' AND expires_at > now()
+		RETURNING payment_attempt`, order.ID).Scan(&attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrOrderExpired
+	}
+	if err != nil {
+		return err
+	}
+
+	// 2. Call the payment company, with a key for this attempt.
+	key := fmt.Sprintf("order-%d-%d", order.ID, attempt)
+	err = gateway.Charge(ctx, key, order.TotalCents, card)
+	switch {
+	case errors.Is(err, ErrDeclined):
+		// Back to "pending".
+		return finish(ctx, db, order, attempt, "declined")
+	case errors.Is(err, ErrUnknown):
+		// No answer is not a "no". Stay "paying"; a job asks in a minute.
+		return nil
+	case err != nil:
+		return err
+	}
+
+	// 3. Commit the result.
+	return finish(ctx, db, order, attempt, "succeeded")
+}
+```
+
+```rust
+pub async fn pay(
+    db: &PgPool,
+    gateway: &Gateway,
+    order: &Order,
+    card: &str,
+) -> Result<(), PayError> {
+    // 1. Commit "paying". Only a pending order in time can start.
+    let attempt: i32 = sqlx::query_scalar(
+        "UPDATE orders
+         SET status = 'paying', payment_attempt = payment_attempt + 1
+         WHERE id = $1 AND status = 'pending' AND expires_at > now()
+         RETURNING payment_attempt",
+    )
+    .bind(order.id)
+    .fetch_optional(db)
+    .await?
+    .ok_or(PayError::OrderExpired)?;
+
+    // 2. Call the payment company, with a key for this attempt.
+    let key = format!("order-{}-{}", order.id, attempt);
+    let charged = gateway.charge(&key, order.total_cents, card).await;
+    let outcome = match charged {
+        Ok(()) => Outcome::Succeeded,
+        // Back to "pending".
+        Err(GatewayError::Declined) => Outcome::Declined,
+        // No answer is not a "no". Stay "paying"; a job asks in a minute.
+        Err(GatewayError::Unknown) => return Ok(()),
+    };
+
+    // 3. Commit the result.
+    finish(db, order, attempt, outcome).await
+}
+```
+
+```ts
+export async function pay(order: Order, card: string): Promise<void> {
+  // 1. Commit "paying". Only a pending order in time can start.
+  const { rows } = await db.query<{ payment_attempt: number }>(
+    `UPDATE orders
+     SET status = 'paying', payment_attempt = payment_attempt + 1
+     WHERE id = $1 AND status = 'pending' AND expires_at > now()
+     RETURNING payment_attempt`,
+    [order.id],
+  )
+  if (rows.length === 0) throw new OrderExpiredError()
+  const attempt = rows[0].payment_attempt
+
+  // 2. Call the payment company, with a key for this attempt.
+  try {
+    const key = `order-${order.id}-${attempt}`
+    await gateway.charge(key, order.totalCents, card)
+  } catch (err) {
+    // Declined: back to "pending".
+    if (err instanceof GatewayDeclinedError) {
+      return finish(order, attempt, 'declined')
+    }
+    // No answer is not a "no". Stay "paying"; a job asks in a minute.
+    if (err instanceof GatewayUnknownError) return
+    throw err
+  }
+
+  // 3. Commit the result.
+  await finish(order, attempt, 'succeeded')
+}
+```
+
+</CodeTabs>
+
+The interesting case is step 2 when **no answer comes back**. A timeout is not a "no". The charge may have gone through, and the answer got lost on the way back. If we guess "failed", we sell a seat that someone has already paid for. If we guess "paid", we give away a seat for free. So we don't guess: the order stays `paying`, the customer sees "we are checking your payment", and a job asks the payment company a minute later what happened to that key.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Rails API
+    participant P as Postgres
+    participant G as Payment company
+    C->>A: POST /v1/orders/7/pay
+    A->>P: commit: order is "paying"
+    A->>G: charge, key order-7-1
+    G--xA: charged, but the answer is lost
+    A-->>C: 202, still "paying"
+    Note over A,G: a minute later, the settle job
+    A->>G: what happened to order-7-1?
+    G-->>A: succeeded
+    A->>P: commit: order "paid", seats "sold"
+```
+
+The whole life of an order:
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: seats held, 8 minutes
+    pending --> paying: pay. The seats can't expire now
+    paying --> paid: charged
+    paying --> pending: declined, or it never arrived
+    pending --> expired: time is over
+    pending --> cancelled
+```
+
+While an order is `paying`, its seats have `held_until = NULL`. `NULL <= now()` is never true in SQL, so the "is this seat free?" check can never pick them up. Nobody can take seats whose money may be on its way.
+
+If the payment company has never heard of the key, the job doesn't just mark the order as failed: it **voids the key** first. Otherwise a slow request could still arrive later and charge the card after the seats were given to someone else.
+
+**Where can it die?** Take the three steps and cut anywhere:
+
+| We die | In Postgres | At the payment company | A minute later |
+|---|---|---|---|
+| before the first commit | `pending` | nothing | nothing to do. Press "pay" again |
+| after it, before the call | `paying` | nothing | the key is voided, back to `pending`. The seats are still held if there's time left |
+| during the call | `paying` | maybe a charge | the job asks: succeeded means `paid`, unknown means voided |
+| after the charge, before the last commit | `paying` | charged | `paid` |
+| after the last commit | `paid` | charged | nothing to do |
+
+In every line, the seats and the money agree in the end. That is the whole reason the `paying` state exists: it is a note to ourselves that says "there may be money on its way".
+
+**Why `payment_attempt`?** The key is `order-7-1`, then `order-7-2`. If the key were only `order-7`, a second card after a decline would get the old answer, "declined", forever. If it were random for every click, five nervous clicks would be five charges. One key for each time the customer *means* it.
+
+**The seats have the last word.** Step 1 asks the order "are you still in time?", but it also asks the seats. If fewer seats than expected still belong to the order, it stops *before* the charge. Two clocks can disagree; a row can't.
+
+---
+
+## The waiting room
+
+The line lives in Redis as two sorted sets per event:
+
+- `line`: who is waiting, ordered by their place.
+- `inside`: who may shop, scored by the moment their turn ends.
+
+One Lua script does everything in a single atomic step: drop those whose time is over, let the next people in if there is room, and answer "where am I?". Trimmed, it looks like this. Lua runs inside Redis, so this one is the same whatever language calls it:
+
+```lua
+-- KEYS: line, inside
+-- ARGV: user, now, capacity, ticket ("" = just look), show_up_within
+local line, inside = KEYS[1], KEYS[2]
+local user, now = ARGV[1], tonumber(ARGV[2])
+
+-- 1. Drop everyone whose time inside is over.
+redis.call("ZREMRANGEBYSCORE", inside, "-inf", now)
+
+-- 2. Join the line, unless already inside.
+if ARGV[4] ~= "" and not redis.call("ZSCORE", inside, user) then
+  redis.call("ZADD", line, "NX", ARGV[4], user)
+end
+
+-- 3. Let the next people in while there is room.
+local room = tonumber(ARGV[3]) - redis.call("ZCARD", inside)
+if room > 0 then
+  local called = redis.call("ZPOPMIN", line, room)
+  for i = 1, #called, 2 do
+    redis.call("ZADD", inside, now + tonumber(ARGV[5]), called[i])
+  end
+end
+
+-- 4. Answer "where am I?".
+if redis.call("ZSCORE", inside, user) then return { "inside" } end
+local place = redis.call("ZRANK", line, user)
+if place then return { "waiting", place + 1 } end
+return { "outside" }
+```
+
+The real script has one more step: when you actually show up, your 30 seconds to show up become 10 minutes to shop. Giving a place back is a single `ZREM` on `inside`.
+
+I tested this trimmed version against a real Redis with room for two: `a` and `b` got in, `c` and `d` waited. After `a` left, the next one to ask moved the line, `c` went in, and `d` became number 1. When `b` and `c`'s time ran out, `d` got in.
+
+**There is no job that opens the door.** Everyone who asks "is it my turn?" also moves the line along. As long as anyone is waiting, someone is asking, so the line can never get stuck because a background process died.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Waiting : joined
+  Waiting --> Called : there is room inside
+  Called --> Inside : shows up within 30 s
+  Called --> [*] : doesn't, the next one is called
+  Inside --> [*] : paid, or 10 minutes are over
+```
+
+**Before 10:00, it's a lottery.** Everyone who joins early gets a random place between 0 and 1, so the fastest script doesn't win and being there at 9:00 is no better than 9:55. After 10:00 it's first come, first served, and the place is the time in seconds. A timestamp is always bigger than 1, so whoever comes late stands behind everyone who was early, without any extra rule.
+
+Here is what Redis holds, with room for 2:
+
+| Moment | `line` | `inside` |
+|---|---|---|
+| 9:58, a, b, c and d have joined | c 0.12, a 0.35, d 0.60, b 0.91 | |
+| 10:00:00, d asks first | d 0.60, b 0.91 | c until 10:00:30, a until 10:00:30 |
+| 10:00:05, a asks | d, b | c until 10:00:30, a until **10:10:05** |
+| 10:00:20, e joins | d, b, e 1798081220 | the same |
+| 10:00:31, b asks. c never came | b, e | a until 10:10:05, d until 10:01:01 |
+
+A few more rules:
+
+- **A place is given back by paying, by time, or by not showing up.** Cancelling an order keeps it, because you cancelled to choose other seats.
+- **Paying needs no turn.** A turn is for choosing. Whoever holds seats may finish paying for them.
+- **Orders are refused without a turn**, so calling the API directly doesn't skip the line.
+- **Every answer says when to ask again.** Number 90,000 doesn't need to ask every second. After the start it's your place divided by the room size, between 2 and 60 seconds.
+
+Keep the first rule in mind. It comes back later.
+
+---
+
+## The seat map
+
+Everyone looking at the map gets a picture that is at most one second old. The danger is the moment it goes stale: if 5,000 requests all notice at once and all rebuild it from Postgres, that's a **cache stampede**, every second.
+
+So when the map is stale, exactly *one* caller rebuilds it, and everyone else gets the old one in the meantime:
+
+```mermaid
+sequenceDiagram
+    participant A as 1st caller
+    participant B as 5,000 others
+    participant R as Redis
+    participant P as Postgres
+    Note over R: the "fresh" mark has just run out. The map itself is still there
+    A->>R: SET building NX
+    R-->>A: ok, you do it
+    B->>R: SET building NX
+    R-->>B: no, someone does it already
+    B->>R: then the old one, please
+    A->>P: read all seats, once
+    A->>R: new map, and "fresh" for 1 second
+```
+
+That only works with two keys: the map itself lives for 60 seconds, the "fresh" mark for one. With a single key that expires, there would be no old map to hand out while the new one is built. If the caller who rebuilds dies, its `building` mark ends after 5 seconds and the next caller takes over.
+
+The map tells the truth in the same way the hold does: a seat whose hold has expired is shown as free, even though nobody has cleaned it up.
+
+One gap: the very first moment, when there is no old map at all, everyone builds one. In production you'd build it once before the sale opens.
+
+---
+
+## Four tickets per person
+
+"Count my tickets, then insert the order" fails with two tabs: both count 0, both insert. The fix is two things together. A unique index allows one *open* order per person. And the count comes **after** our own insert, not before.
+
+Why after? If another order of yours is being paid at that very moment, the unique index makes our insert wait until that transaction finishes. So by the time we count, we see it:
+
+```mermaid
+sequenceDiagram
+    participant T1 as Tab 1, paying for 3 seats
+    participant P as Postgres
+    participant T2 as Tab 2, wants 3 more
+    T1->>P: order 1: paying → paid (not committed yet)
+    T2->>P: INSERT order 2 (pending)
+    Note over T2,P: the index says: maybe a second open order. Wait and see
+    T1->>P: COMMIT
+    P-->>T2: order 1 isn't open any more, go on
+    T2->>P: how many tickets do I have? 3 + 3
+    T2->>P: more than 4: ROLLBACK
+```
+
+Had tab 2 counted *before* its insert, it would have seen what tab 1 hadn't committed yet: nothing. The order of two lines decides whether the limit holds.
+
+---
+
+## Every race, and who decides it
+
+Once the pieces were in place, I listed every pair of things that can happen at the same time:
+
+| Two things at once | Decided by |
+|---|---|
+| two people, one seat | the row lock. The second one skips |
+| A then B, and B then A | nobody waits, so no deadlock |
+| paying, and the time running out | one `UPDATE … WHERE status = 'pending' AND expires_at > now()`. Whoever comes second changes nothing |
+| paying, and cancelling | the same: only one can move the order out of `pending` |
+| pressing "pay" five times | the same |
+| the late answer, and the job | `WHERE status = 'paying' AND payment_attempt = 1`. The first one counts |
+| the late *charge*, and the job | the key at the payment company: charged or voided, never both |
+| two tabs | the unique index on open orders |
+| two people, the last place inside | the Lua script runs as one step |
+
+Nearly every line is the same pattern: **a condition and a change in one statement, then check whether it changed anything.** Reading first and writing afterwards leaves a gap in which the world moves on.
+
+---
+
+## The day it stopped selling
+
+All of that had tests, and they all passed. Then I ran a demo with real processes: 300 simulated people on 100 seats, 20 allowed inside at a time. Each joins the line, asks for their turn every half second, holds two seats, and pays. To make it realistic, one in four payments times out: the charge goes through, but the answer never comes back.
+
+It didn't finish. After five minutes, this is what the system looked like:
+
+| | |
+|---|---|
+| People inside | **20 of 20** |
+| Seats still free | **16** |
+| People in the line | **241** |
+
+No errors anywhere. Every request got a correct answer. The 241 people in the line were told, correctly, that the room was full. The 16 free seats were, correctly, free. Nobody could buy them.
+
+Go back to the rule from the waiting room: a place is given back by paying, by time, or by not showing up. Now take someone whose payment gets no answer. They held their seats and pressed "pay". The order is `paying`, and the job will sort it out later. But to the waiting room, nothing has happened. They haven't paid, as far as it knows, and their ten minutes aren't over. So they keep their place.
+
+They can't do anything with it. They can't choose more seats while their order is open. They're only waiting for news about money. But to the waiting room they look exactly like someone who is still shopping. With 20 places, it only had to happen 20 times:
+
+```mermaid
+sequenceDiagram
+    participant L as The line (241 people)
+    participant R as Waiting room (20 places)
+    participant P as Payment company
+    Note over R: 20 people inside, the sale is going well
+    R->>P: someone pays
+    P--xR: no answer
+    Note over R: they stay inside, 19 places left for shoppers
+    R->>P: someone else pays
+    P--xR: no answer
+    Note over R: ... it happens 20 times
+    Note over R: 20 of 20 places held by people who only wait
+    L->>R: is it my turn?
+    R-->>L: no, the room is full
+    Note over L,R: 16 seats free, nobody can reach them
+```
+
+In the demo, the settle job only runs once at the end, which is the same as a payment company that stays silent for the whole sale. In a real deployment the job runs every minute, and a payment it settles as `paid` does give the place back. So with a payment company that is merely slow, each lost answer costs a place for a minute or two, and the sale gets slower.
+
+But when the payment company is *down*, the job gets no answer either. Then every place is held for the full ten minutes, and the next people let in pay, get no answer, and stay too. The room fills with people who only wait, at exactly the moment you can least afford it.
+
+**Every part was correct.** The waiting room counted correctly. The payment code correctly refused to guess. The seat locks were never wrong. The bug lived between them: the room's idea of "done shopping" was "paid", and the payment code had introduced a third outcome that was neither paid nor failed.
+
+The fix is five lines in the payment code, four of them a comment. The app is Ruby; the other tabs show the same idea:
+
+<CodeTabs>
+
+```ruby
+rescue Gateway::Unknown
+  # Say so, and let the job find out. Guessing "failed" would sell a paid
+  # seat again; guessing "paid" would give it away.
+  #
+  # They can't choose more seats while this is open, and paying again needs no
+  # turn. If they kept their place, a gateway that's down would fill the room
+  # with people who wait, and stop the sale for everybody.
+  WaitingRoom.leave(order.event_id, order.user_id)
+end
+```
+
+```go
+err := gw.Charge(ctx, order.PaymentKey, order.TotalCents, card)
+if errors.Is(err, ErrUnknown) {
+	// Say so, and let the job find out. Guessing "failed" would sell a
+	// paid seat again; guessing "paid" would give it away.
+	//
+	// They can't choose more seats while this is open, and paying
+	// again needs no turn. If they kept their place, a gateway that's
+	// down would fill the room with people who wait, and stop the sale
+	// for everybody.
+	waitingRoom.Leave(ctx, order.EventID, order.UserID)
+	return nil
+}
+```
+
+```rust
+match gateway.charge(&order.payment_key, card).await {
+    Ok(()) => Ok(()),
+    Err(GatewayError::Unknown) => {
+        // Say so, and let the job find out. Guessing "failed" would sell a
+        // paid seat again; guessing "paid" would give it away.
+        //
+        // They can't choose more seats while this is open, and paying
+        // again needs no turn. If they kept their place, a gateway that's
+        // down would fill the room with people who wait, and stop the sale
+        // for everybody.
+        waiting_room.leave(order.event_id, order.user_id).await;
+        Ok(())
+    }
+    Err(e) => Err(e),
+}
+```
+
+```ts
+try {
+  await gateway.charge(order.paymentKey, order.totalCents, card)
+} catch (err) {
+  if (!(err instanceof GatewayUnknownError)) throw err
+  // Say so, and let the job find out. Guessing "failed" would sell a paid
+  // seat again; guessing "paid" would give it away.
+  //
+  // They can't choose more seats while this is open, and paying again needs no
+  // turn. If they kept their place, a gateway that's down would fill the room
+  // with people who wait, and stop the sale for everybody.
+  await waitingRoom.leave(order.eventId, order.userId)
+}
+```
+
+</CodeTabs>
+
+When the payment has no answer, the person gives their place back at once. That is safe for two reasons, and both had to be true before I was willing to write that line:
+
+- **They don't need the place any more.** Their seats are already held, and an order in `paying` can't expire, so nobody can take them away.
+- **They can still finish.** Paying again, for example with another card after a decline, doesn't need a turn.
+
+Before the fix, I wrote a test that failed for exactly this reason: an event with room for one, Ana inside and Budi waiting. Ana's payment gets no answer, and the test asks whether Budi is let in. It said no. After the fix it says yes, and Ana can still pay later without a turn.
+
+Then the demo again:
+
+| | |
+|---|---|
+| Finished after | **6.7 seconds**, 2,353 requests |
+| Paid at once / no answer at first / sold out | 55 / 13 / 232 people |
+| After the job asked the payment company | 100 seats, 100 tickets, 68 orders, every charge right |
+| Errors of our own | 0 |
+
+2,040 of those 2,353 requests were only "is it my turn?", because the demo client asks every half second instead of waiting as long as `ask_again_in` says. It shows why that field exists.
+
+**A smaller bug of the same family.** Before the sale, the waiting room said "ask again in 30 seconds". And someone who is called has 30 seconds to show up. Two numbers, both 30, in two different files. Someone who asked at 9:59:59 was told to come back at 10:00:29. At 10:00:00 the sale opened, the next person to ask moved the line, and our early bird was called, with 30 seconds to show up. They came back a moment too late and lost their place at the very front. The "ask again" time is now 15 seconds, with a comment next to it that names the other number, so whoever changes one of them sees the other.
+
+---
+
+## The API
+
+| | |
+|---|---|
+| `GET /v1/events`, `/:id`, `/:id/seats` | look around, no login needed |
+| `POST` and `GET /v1/events/:id/queue` | join the line; is it my turn? |
+| `POST /v1/events/:id/orders` | hold seats |
+| `POST /v1/orders/:id/pay` | pay. Safe to repeat |
+| `GET /v1/orders`, `/:id`, `DELETE /v1/orders/:id` | mine; give the seats back |
+
+The line answers with a time, not only with a place:
+
+```
+GET /v1/events/1/queue
+
+200 {"status": "waiting", "place": 3120, "ask_again_in": 31}
+200 {"status": "inside", "ends_at": "2026-12-24T03:14:00Z"}
+```
+
+(The fields that don't apply come back as `null`; they're left out here.)
+
+Clients repeat themselves, because an answer got lost or a finger was nervous. Every repeat is safe:
+
+| Repeated | Result |
+|---|---|
+| joining the line | the same place. Joining again never moves you, forward or back |
+| holding seats | `409 order_open`, and `GET /v1/orders` shows the order you have |
+| paying | paid already: `200`. Still running: `409 payment_running`. Never a second charge |
+| cancelling | `409 not_open`: it's cancelled already |
+
+Most people in a ticket sale don't get what they want, so errors are part of the design. Each one says what to do next:
+
+| Answer | Meaning |
+|---|---|
+| `403 not_your_turn` | go to the line |
+| `409 seats_taken` | somebody was faster: choose others |
+| `409 sold_out` | no such places are left together |
+| `409 order_open` | you have an unpaid order: pay or cancel it |
+| `422 limit_reached` | 4 tickets per person |
+| `422 card_declined` | the seats are still yours, try another card |
+| `202` from `pay` | we don't know yet. Ask again, don't pay again |
+
+---
+
+## When things break
+
+| Broken | Effect |
+|---|---|
+| The payment company doesn't answer | the order stays "paying", the seats stay held, the place inside goes to the next person, and the job asks a minute later |
+| It is down for an hour | seats pile up in "paying" until none are left to hold. Stop the sale and say so, rather than letting people run into it |
+| Our server dies in the middle of a charge | same as no answer: the job finds the order |
+| The payment succeeds twice, or its answer comes late | only the first result for this attempt changes anything |
+| The expiry job doesn't run | nothing: an expired hold already counts as free |
+| The settle job doesn't run | paid orders stay "paying". Nobody loses a seat, but people wait. Watch the oldest one |
+| Redis is down | the line and the map stop, and nobody can order. Holding and paying are still correct, but without the line it's better to stay closed |
+| Redis loses the line | everybody joins again, and the lottery is gone. Say so on the page |
+| Postgres is down | the sale stops, and no seat is sold wrongly |
+| A server's clock is wrong | holds are written with the server's clock and checked with the database's, so they get longer or shorter but never overlap. A wrong clock in the line is unfair, not dangerous |
+
+What I'd watch during a real sale:
+
+| Number | Means |
+|---|---|
+| age of the oldest `paying` order | over 2 minutes: the settle job or the payment company has a problem |
+| people inside, next to seats sold per minute | a full room that sells nothing: something is holding the places |
+| share of `409 seats_taken` | very high: let fewer people in, or the map is too old |
+| seats held but not paid | high near the end is normal: they come back in waves, 8 minutes later |
+
+The second line is the one that would have caught the stall in the first minute.
+
+---
+
+## Scaling further
+
+1. **The seat map on a CDN**, cached for a second. Then the crowd doesn't reach the app at all: a CDN with 200 locations asks 200 times a second, not 250,000.
+2. **The waiting room as its own small service**, handing out a signed pass. It has to survive what the shop doesn't, and the shop then only checks a signature. The line can be split too: with random places, it doesn't matter which of 10 lines you stand in, as long as each lets in a tenth.
+3. **Big events get their own database.** Events share nothing, so `event_id` is a perfect shard key.
+4. **Push the place in line** with server-sent events instead of polling.
+5. **Let people in by what is left**, not by a fixed number. When 50 seats remain, 1,000 people inside are 950 disappointments.
+
+What doesn't have to scale is the sale itself. The best trick in this design is making the hard part small.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Postgres is the only truth | no two systems that disagree about a seat | it must be shielded by the waiting room |
+| `SKIP LOCKED` | an answer at once, no deadlocks | if the winner gives up a moment later, you've already been told "taken" |
+| Holding before paying | nobody pays for a seat that is gone | seats blocked for 8 minutes by people who leave |
+| A lottery before the start | bots gain nothing by being early | fans who came at 6:00 gain nothing either |
+| A map that is a second old | one query a second instead of 250,000 | some clicks on seats that are gone |
+| `202` when in doubt | never a double charge or a lost seat | the page needs a "we're checking" screen |
+
+---
+
+## Looking back
+
+What stays with me is how ordinary each piece was. A waiting room with a limit, a row lock that doesn't wait, a payment that can end in "we don't know yet", a job that cleans up later. I thought about every one of them carefully, and each was right on its own. The one serious bug came from never thinking about two of them together.
+
+The limit was the easy part. Deciding who gets in is the thing everybody designs. Deciding when someone is *done* is the part that quietly breaks, because every new in-between state needs its own answer.
+
+And the in-between state here was one I added myself, on purpose, and was proud of. `paying` was the right call for the seats and the money. I just didn't go around and ask every other part of the system what it should do with someone in that state. Next time I add a state like that, that's the first thing I want to do.
+
+The other thing is how I found it. My tests were fine, and they all passed. Two people grabbing one seat, a server dying halfway through a payment, five clicks on "pay": all covered. But each of them looked at one piece at a time. It took running the whole sale, with hundreds of fake people and a payment company that sometimes went quiet, to see the pieces get in each other's way.
