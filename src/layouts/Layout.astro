@@ -61,6 +61,17 @@ const ogImage = image.startsWith('http') ? image : `${siteUrl}${image}`
       })()
     </script>
     <slot name="head" />
+    {/* Visitor statistics (GoatCounter, self-hosted, no cookies). Production
+        builds only. To stop counting your own visits, open
+        /#toggle-goatcounter once in each browser. */}
+    {import.meta.env.PROD && (
+      <script
+        is:inline
+        data-goatcounter="https://stats.irvanmahendra.com/count"
+        async
+        src="https://stats.irvanmahendra.com/count.js"
+      ></script>
+    )}
   </head>
   <body>
     <a class="skip-link" href="#content">Skip to content</a>
