@@ -1,0 +1,972 @@
+---
+title: "Designing YouTube: Uploads That Resume, Encoding in Pieces, Workers That Freeze"
+excerpt: "Three hard problems hide behind \"upload a video and watch it\": a 2 GB file over a phone connection, hours of encoding that must survive dying workers, and billions of plays the servers should never touch. With real ffmpeg timings for cutting a video into pieces, and a frozen worker that overwrote a finished segment until the order of two lines changed."
+publishedAt: 2026-12-25T03:00:00Z
+readingTime: 21
+tags: ["system-design", "postgres", "video", "concurrency"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+"Design YouTube" sounds like file storage with a video player in front. Upload a file, save it, send it to whoever asks.
+
+Three things make it a real design problem. The files are huge and arrive over bad connections: a 2 GB upload from a phone will break halfway, maybe several times. Turning that file into something every device can play takes a lot of computing, and the machines doing it will die, freeze and fail. And watching is a thousand times more traffic than uploading, so the servers that run the site must never be the ones that carry the video.
+
+I built a version that does all three: resumable uploads, encoding as a graph of small tasks shared by many workers, and adaptive streaming with signed links a CDN could check. Then I measured the parts that are easy to get wrong, with real ffmpeg and real files.
+
+**The short version:** the browser sends the file in chunks, and after any break it asks the server how far it got. A finished upload becomes a graph of small tasks in a Postgres table: inspect the file, cut it into 4-second pieces, encode each piece in each quality, join them up. Workers take tasks on a lease, lowest quality first, so a video can be watched before the sharp versions exist. Players get small files that never change, through signed links, so a CDN can keep them forever. And a worker that froze and woke up late is stopped by a token before it can overwrite anyone's work.
+
+The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the tests. The Go, TypeScript and Rust tabs are translations. The Go and Rust ones ran against a real Postgres, the TypeScript one is type-checked, and the signed links come out identical in all four. The SQL tab shows the tables and the statements the code sends, also run against Postgres.
+
+---
+
+## What it has to do
+
+- Upload videos up to 2 GB, over connections that break.
+- Turn each into several qualities, and let people watch as soon as the first one is ready.
+- Public, unlisted and private videos.
+- A feed, channels, and view counts.
+- Delete a video.
+
+And how well:
+
+- **An upload never starts from zero again.** Whatever arrived, stays.
+- **A worker may die at any moment.** No video gets stuck, and none ends up with half a file.
+- **Watching works even when uploading doesn't.** The two share nothing they can't do without.
+- **View counts may be a few seconds late, but not wrong.**
+
+Left out: search, recommendations, comments, live streaming, and copyright matching. Each is a system of its own.
+
+---
+
+## The numbers
+
+Half a million uploads a day, averaging 5 minutes, and a billion views:
+
+| | Calculation | Result |
+|---|---|---:|
+| Uploads | 500,000 × ~100 MB | ~50 TB a day, ~4.6 Gbit/s |
+| Encoding | 2.5M minutes of video a day, ~1 core-minute per minute for all qualities | ~1,700 cores all day |
+| Encoded storage | 5 qualities ≈ 9.4 Mbit/s together → ~350 MB a video | ~175 TB a day |
+| Watching | 1B views × 4 min × 2 Mbit/s | ~60 PB a day, ~5.5 Tbit/s |
+| Views | 1B ÷ 86,400 s | ~12,000/s |
+| Pieces | 75 per video and quality | ~190M small files a day |
+
+(The core-minutes per minute of video is a guess; the real number depends on the encoder's preset. I measured mine below.)
+
+What follows:
+
+- **Watching is about a thousand times the traffic of uploading.** The application servers can't carry it. Video must come from a CDN, and the servers' only job is to say who may watch.
+- **Encoding is the biggest computing bill, and it can be cut up.** So it's a queue that many machines share.
+- **Storage grows every day and never shrinks.** Rarely watched videos don't need every quality forever.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    S[studio in the browser] -- "chunks, and HEAD:<br/>how far are you?" --> API[API]
+    API -- "the file, piece by piece" --> FS[("storage<br/>sources, segments")]
+    API -- "a probe task" --> Q[("Postgres<br/>tasks and their edges")]
+    Q -- "claim on a lease" --> W["workers × N<br/>ffmpeg"]
+    W -- "segments, thumbnail" --> FS
+    P[player] -- "may I watch?" --> API
+    P -- "signed links" --> CDN["/media: the CDN's job"]
+    CDN --> FS
+    P -- "a view, after 5 s" --> API
+    API --> R[(Redis: view counts)]
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| API | uploads, permissions, signing links | no uploads, no new plays; whoever is watching goes on |
+| Postgres | videos, uploads, and the task queue | the same as the API |
+| Workers | run ffmpeg, one small task at a time | encoding waits; nothing is lost |
+| Storage | the source files and the encoded pieces | nothing plays |
+| CDN (`/media` here) | serves pieces, checks signatures | players fall back to storage, or stop |
+| Redis | counts views for a few seconds | views aren't counted; watching goes on |
+
+The last column is the point of the design. Watching depends on the fewest parts: a signed link and the files. Once a player has its link, it doesn't touch the API or the database again for an hour.
+
+From file to picture:
+
+```mermaid
+sequenceDiagram
+    participant B as browser
+    participant A as API
+    participant P as Postgres
+    participant W as workers
+    participant F as storage
+    B->>A: a.mp4, 80 MB, its SHA-256
+    loop 8 MB at a time
+        B->>A: bytes from offset n
+        A->>F: write at n, fsync
+        A->>P: offset = n + 8 MB
+    end
+    A->>P: checksum right: video + probe task
+    W->>P: take the probe
+    W->>P: plan: 4 qualities × 20 pieces, audio, thumbnail
+    W->>F: 240p pieces, in parallel
+    W->>P: 240p joined: publish. Watchable now.
+    W->>F: 480p, 720p, 1080p follow
+```
+
+---
+
+## The API
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/v1/uploads` | name, size, SHA-256 |
+| HEAD | `/v1/uploads/:id` | how far did you get? (`Upload-Offset`) |
+| PATCH | `/v1/uploads/:id` | bytes, starting at `Upload-Offset`, at most 8 MB |
+| DELETE | `/v1/uploads/:id` | never mind |
+| GET | `/v1/videos`, `/v1/channels/:id/videos` | pages, with a cursor |
+| GET, PATCH, DELETE | `/v1/videos/:id` | |
+| GET | `/v1/videos/:id/play` | signed links, valid for an hour |
+| POST | `/v1/videos/:id/views` | after 5 seconds of playing |
+| GET | `/media/:id/master.m3u8`, `/media/:id/720p/seg_00003.ts` | the CDN's part: no login, only the signature |
+
+The error answers are what the client acts on:
+
+| Status | Means | The client |
+|---|---|---|
+| `409 offset_mismatch` | that's not where we are | continues from the `Upload-Offset` in the answer |
+| `409 not_ready` | still encoding | waits |
+| `413 too_large` | over 2 GB, or a chunk over 8 MB | |
+| `422 checksum_mismatch` | what arrived isn't your file | starts over |
+| `403` on `/media` | the link is too old | asks `/play` again |
+
+The upload protocol is the same idea as [tus](https://tus.io), and as S3's multipart uploads: the server keeps the truth about how much it has, and the client asks.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    uploads ||--o| videos : becomes
+    videos ||--o{ renditions : "240p, 720p, audio"
+    renditions ||--o{ segments : "4 s each"
+    videos ||--o{ tasks : has
+    tasks ||--o{ task_edges : "waits for"
+    uploads {
+        bigint size
+        text sha256
+        bigint offset "how far we are"
+        text state
+    }
+    videos {
+        text visibility "public, unlisted, private"
+        text state "processing, ready, failed"
+        bigint view_count
+    }
+    tasks {
+        text kind
+        text state
+        int pending_deps
+        int priority "240p first"
+        text lease_owner "new with every claim"
+        timestamptz lease_until
+    }
+```
+
+| Index | The question it answers |
+|---|---|
+| `tasks (priority, id) WHERE state = 'ready'` | "what's next?" |
+| `tasks (lease_until) WHERE state = 'running'` | "whose worker is gone?" |
+| `videos (created_at, id) WHERE ready AND public` | the feed |
+| `videos (user_id, created_at, id)` | a channel's videos |
+| unique `videos (upload_id)` | one upload makes one video |
+| `uploads (expires_at) WHERE state = 'uploading'` | "which uploads were forgotten?" |
+
+Partial indexes (`WHERE state = …`) do a lot of work here. The task table fills up with finished tasks, millions of them. The "what's next?" index only holds the ready ones, so it stays small and fast however big the table grows.
+
+A task moves through these states:
+
+```mermaid
+stateDiagram-v2
+    [*] --> waiting: depends on others
+    [*] --> ready
+    waiting --> ready: the last one it waited for is done
+    ready --> running: claimed, attempt + 1
+    running --> done
+    running --> ready: failed, try again later
+    running --> running: lease ran out, someone else took it
+    running --> failed: 3 attempts, or hopeless
+    waiting --> cancelled: the video failed or was deleted
+    ready --> cancelled
+```
+
+---
+
+## Uploads that survive a broken connection
+
+`POST` announces the file: name, size, and its SHA-256. `PATCH` sends bytes starting at an offset. `HEAD` asks where to continue. The rules that make it correct are about which copy of "how far" to believe.
+
+**The offset in Postgres is the truth,** not the size of the file on disk. A chunk is written to the file, flushed to disk with `fsync`, and only then is the new offset committed. If the server dies between the write and the commit, the file holds bytes the database never accepted. So every write starts by cutting the file back to the committed offset, and writes at that position, never "at the end".
+
+I measured why. A 20-byte upload: the first 8 bytes committed, then the server wrote 8 more and died before committing. The client asked `HEAD`, heard "8", and sent the rest in 4-byte chunks:
+
+| Writing | File afterwards | Checksum |
+|---|---:|---|
+| append to the end of the file | 28 bytes | wrong |
+| cut back to the offset, write at the offset | 20 bytes | right |
+
+Appending put the new chunks after the 8 uncommitted bytes, so the file grew past its size and the checksum failed. The upload was lost, through no fault of the client.
+
+**A chunk sent twice** (its answer got lost, so the client sends it again) arrives with an offset the server has already passed. It gets `409 offset_mismatch` with the current offset, and the client continues from there. Two chunks for the same upload at the same moment take turns on the row lock, and the second one gets the 409.
+
+**The body is read before the lock is taken.** A slow phone sending 8 MB could take a minute. Holding the row lock that long would block its own retry.
+
+**The checksum is checked after the last byte.** A file that isn't what the client announced never becomes a video. The finished part file is hard-linked to its final name, and the part itself is removed only after the commit, so a failed commit can simply be tried again.
+
+<CodeTabs>
+
+```go
+// Append writes one chunk of a resumable upload. The database says how
+// many bytes are there; the file may have more (written before a crash,
+// never committed), so every write starts by cutting the file back.
+func Append(ctx context.Context, db *sql.DB, id, offset int64,
+	data []byte) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var have, size int64
+	var path string
+	err = tx.QueryRowContext(ctx, `SELECT "offset", size, part_path
+		FROM uploads WHERE id = $1 FOR UPDATE`, id).Scan(&have, &size, &path)
+	if err != nil {
+		return 0, err
+	}
+	if offset != have {
+		return have, ErrOffsetMismatch // a 409 with Upload-Offset: have
+	}
+
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	if err := f.Truncate(offset); err != nil { // never committed
+		return 0, err
+	}
+	if _, err := f.WriteAt(data, offset); err != nil {
+		return 0, err
+	}
+	if err := f.Sync(); err != nil { // on disk before the offset says so
+		return 0, err
+	}
+
+	have += int64(len(data))
+	_, err = tx.ExecContext(ctx,
+		`UPDATE uploads SET "offset" = $2 WHERE id = $1`, id, have)
+	if err != nil {
+		return 0, err
+	}
+	return have, tx.Commit() // the last byte: check the SHA-256 here
+}
+```
+
+```ts
+// Writes one chunk of a resumable upload. The database says how many
+// bytes are there; the file may have more (written before a crash,
+// never committed), so every write starts by cutting the file back.
+export async function append(
+  id: number, offset: number, data: Buffer,
+): Promise<number> {
+  return transaction(async (tx) => {
+    const { rows: [upload] } = await tx.query<Upload>(
+      `SELECT "offset", size, part_path FROM uploads
+       WHERE id = $1 FOR UPDATE`, [id])
+    if (offset !== Number(upload.offset)) {
+      throw new OffsetMismatch(upload.offset) // a 409 with Upload-Offset
+    }
+
+    const file = await open(upload.part_path, 'a+') // created if missing
+    try {
+      await file.truncate(offset) // bytes past it were never committed
+      await file.write(data, 0, data.length, offset)
+      await file.sync() // on disk before the offset says so
+    } finally {
+      await file.close()
+    }
+
+    const have = offset + data.length
+    await tx.query('UPDATE uploads SET "offset" = $2 WHERE id = $1',
+                   [id, have])
+    return have // the last byte: check the SHA-256 here
+  })
+}
+```
+
+```rust
+/// Writes one chunk of a resumable upload. The database says how many
+/// bytes are there; the file may have more (written before a crash,
+/// never committed), so every write starts by cutting the file back.
+pub async fn append(
+    db: &PgPool,
+    id: i64,
+    offset: i64,
+    data: &[u8],
+) -> Result<i64, Error> {
+    let mut tx = db.begin().await?;
+    let (have, path): (i64, String) = sqlx::query_as(
+        r#"SELECT "offset", part_path FROM uploads
+           WHERE id = $1 FOR UPDATE"#,
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if offset != have {
+        return Err(Error::OffsetMismatch(have)); // a 409
+    }
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .await?;
+    file.set_len(offset as u64).await?; // never committed: cut it off
+    file.seek(SeekFrom::Start(offset as u64)).await?;
+    file.write_all(data).await?;
+    file.sync_all().await?; // on disk before the offset says so
+
+    let have = offset + data.len() as i64;
+    sqlx::query(r#"UPDATE uploads SET "offset" = $2 WHERE id = $1"#)
+        .bind(id)
+        .bind(have)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?; // the last byte: check the SHA-256 here
+    Ok(have)
+}
+```
+
+```ruby
+# The database says how many bytes are there; the file may have more
+# (written before a crash, never committed), so every write starts by
+# cutting the file back to that offset.
+def append(upload, offset, data)
+  Upload.transaction do
+    upload.lock! # two requests for the same upload take turns
+    # A resent chunk (its answer was lost) lands here: ask where to go on.
+    raise OffsetMismatch, upload.offset unless offset == upload.offset
+
+    write(upload, offset, data)
+    upload.offset += data.bytesize
+    finish(upload) if upload.offset == upload.size # checks the SHA-256
+    upload.save!
+  end
+end
+
+def write(upload, offset, data)
+  File.open(upload.part_path, File::RDWR | File::CREAT, binmode: true) do |f|
+    f.truncate(offset) # bytes past the offset were never committed
+    f.seek(offset)
+    f.write(data)
+    f.fsync # on the disk before the offset says so
+  end
+end
+```
+
+```sql
+CREATE TABLE uploads (
+  id          bigserial PRIMARY KEY,
+  size        bigint NOT NULL,          -- announced by the client
+  sha256      text   NOT NULL,          -- checked after the last byte
+  "offset"    bigint NOT NULL DEFAULT 0, -- the truth: bytes committed
+  state       text   NOT NULL DEFAULT 'uploading',
+  part_path   text   NOT NULL,
+  expires_at  timestamptz NOT NULL DEFAULT now() + interval '1 day'
+);
+-- Forgotten uploads, found without reading the finished ones.
+CREATE INDEX uploads_unfinished ON uploads (expires_at)
+  WHERE state = 'uploading';
+
+INSERT INTO uploads (size, sha256, part_path)
+VALUES (16777216, 'e3b0c442…', 'uploads/1.part');
+
+BEGIN;
+-- Two chunks for the same upload take turns here.
+SELECT "offset", size FROM uploads WHERE id = 1 FOR UPDATE;
+-- The chunk says it starts at 0, and the row agrees: write 8 MB to
+-- the file at byte 0 (after cutting it back to 0), fsync, then:
+UPDATE uploads SET "offset" = "offset" + 8388608 WHERE id = 1
+RETURNING "offset";
+COMMIT;
+```
+
+</CodeTabs>
+
+Uploads nobody finishes expire after a day, and their part files are deleted. In production, the API wouldn't carry the bytes at all: it would hand the browser presigned URLs for S3's multipart upload, which is the same protocol with numbered parts.
+
+---
+
+## Encoding: a graph of small tasks
+
+An hour of video takes one machine an hour or more to encode in all qualities. Cut into 900 pieces of 4 seconds, a hundred workers finish in minutes, and a worker that dies loses one piece instead of the hour.
+
+```mermaid
+flowchart LR
+    probe --> thumb[thumbnail]
+    probe --> audio["audio<br/>(whole track)"]
+    probe --> t240["transcode 240p<br/>#0 … #n"]
+    probe --> t480["transcode 480p<br/>#0 … #n"]
+    probe --> t720["transcode 720p<br/>#0 … #n"]
+    t240 --> p240[package 240p]
+    t480 --> p480[package 480p]
+    t720 --> p720[package 720p]
+    thumb --> pub["publish:<br/>watchable now"]
+    audio --> pub
+    p240 --> pub
+```
+
+`probe` reads the upload with ffprobe and plans everything else: which qualities make sense (never larger than the upload), and one transcode task per 4-second piece of each. A task with prerequisites starts as `waiting` with a count of what it waits for. When a task finishes, it lowers that count on everything waiting for it, in the same transaction, and the last one to finish makes the waiting task ready. Two tasks finishing at once update the same row; the row lock makes the second see the first's count, so exactly one of them sees it reach zero.
+
+`publish` waits only for the lowest quality, the thumbnail and the audio. The video is watchable as soon as 240p is done. The higher qualities appear in the player's list as they finish, because the master playlist is built from the database on each request.
+
+### How much cutting helps
+
+I measured it with real ffmpeg on my laptop (8 cores: 4 fast, 4 efficient): a 60-second 720p test video, encoded to 480p H.264, one core per ffmpeg process, the same settings every time. Two runs each:
+
+| | Time |
+|---|---:|
+| the whole video, one process | 8.6 s, 8.7 s |
+| 15 pieces of 4 s, one after another | 9.6 s, 9.7 s |
+| 15 pieces, 2 at once | 5.3 s, 5.4 s |
+| 15 pieces, 4 at once | 3.0 s, 3.0 s |
+| 15 pieces, 8 at once | 2.6 s, 2.7 s |
+
+Cutting has a cost: 15 pieces one after another took about 12% longer than the whole file, because each process starts, seeks and warms up on its own. But then the pieces spread across cores almost perfectly, up to the 4 fast ones. Across a fleet of machines, it keeps going: the limit becomes the number of pieces, not the speed of a machine.
+
+### Joining pieces without seams
+
+Encoding pieces separately is what makes it parallel, and the joins are where it goes wrong. The app's checks decode every quality with ffmpeg and allow no warnings, and they found three problems:
+
+- **Timestamps.** Each piece starts with a key frame and is shifted to its place in time. With B-frames, a piece's decoding starts a frame before its first picture, so two frames claimed the same moment at every join. The pieces are encoded without B-frames, which makes them about 10% larger.
+- **Packet counters.** Every 188-byte packet in an MPEG-TS file carries a 4-bit counter per stream. Each piece started counting at 0, and players that check (ffmpeg, some TVs) took every join for lost packets and dropped a frame. The packaging step renumbers the counters across all pieces, as if one encoder had written them.
+- **Audio clicks.** Audio encoded in pieces overlaps by a frame at each join, which you hear. So audio is one task for the whole track, cut into segments while it's encoded, and served as a separate track. That's also how YouTube serves audio and video.
+
+And two that no test pattern showed, but real phones do: a phone held upright writes a sideways picture with a note "turn by 90°", which squashed everybody until width and height were read after the turn; and a file whose sound runs on after the last picture made empty final pieces, until pieces were planned from the length of the picture instead of the file.
+
+---
+
+## Workers that die, and workers that only seem to
+
+Workers take tasks with `FOR UPDATE SKIP LOCKED`: each claim locks one ready row and skips any row another worker is locking at that moment. No two workers get the same task, and nobody waits. Eight workers claiming 2,000 tasks at once claimed all 2,000, none twice.
+
+A claimed task has a **lease** of 30 seconds, which the worker renews every 10 seconds while ffmpeg runs. A worker that dies stops renewing, the lease runs out, and the claim query offers the task to someone else.
+
+The hard case is a worker that isn't dead. A long garbage-collection pause, a laptop lid, a machine swapping to disk: the worker freezes past its lease, someone else takes the task and finishes it, and then the first worker wakes up, with no idea any time has passed, and finishes too.
+
+So every claim writes a new **token** into `lease_owner`, and every write a worker makes checks it: renewing the lease, completing, failing. A worker with an old token changes nothing. This is called a **fencing token**.
+
+```mermaid
+sequenceDiagram
+    participant A as worker A
+    participant P as Postgres
+    participant B as worker B
+    participant F as files
+    A->>P: claim task 43: token A/7f3a, lease 30 s
+    Note over A: frozen…
+    B->>P: lease ran out: claim, token B/91c0
+    B->>F: encode into a scratch file
+    B->>P: done WHERE token = B/91c0: 1 row
+    B->>F: rename scratch into place, commit
+    Note over A: …wakes up, its ffmpeg long finished
+    A->>P: done WHERE token = A/7f3a: 0 rows
+    A->>F: delete its own scratch file, nothing else
+```
+
+### The check protects only what comes after it
+
+The first version of this had the token check, and still lost data. The worker renamed its finished piece into place first, and then tried to mark the task done. The app's demo froze a worker past its lease, let another take over and finish, and woke the first one up. Its "done" was refused, correctly. But by then it had already renamed its own file over the finished segment.
+
+I reproduced both orders against Postgres:
+
+| Order | Worker A's late finish | The segment afterwards |
+|---|---|---|
+| rename the file, then check the token | refused | A's late copy |
+| check the token, then rename the file | refused | B's segment |
+
+Both versions *refused* the late worker. Only one of them protected the file. Now workers write only scratch files with random names while they work, and the rename into place happens after the token check, inside the same transaction, while the task's row is still locked.
+
+<CodeTabs>
+
+```go
+const claimSQL = `
+	UPDATE tasks SET state = 'running', lease_owner = $1,
+	       lease_until = now() + make_interval(secs => $2),
+	       attempts = attempts + 1
+	WHERE id = (
+	  SELECT id FROM tasks
+	  WHERE (state = 'ready' AND run_after <= now())
+	     OR (state = 'running' AND lease_until < now()) -- worker died
+	  ORDER BY priority, id -- the lowest quality first
+	  FOR UPDATE SKIP LOCKED
+	  LIMIT 1
+	)
+	RETURNING id, lease_owner`
+
+// Claim takes the next task. Every claim writes a new token, so a worker
+// that only seemed dead can't finish a task given to someone else.
+func Claim(ctx context.Context, db *sql.DB, worker string) (*Task, error) {
+	token := fmt.Sprintf("%s/%06x", worker, rand.IntN(1<<24))
+	var t Task
+	err := db.QueryRowContext(ctx, claimSQL, token, leaseSeconds).
+		Scan(&t.ID, &t.Token)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil // nothing to do
+	}
+	return &t, err
+}
+
+// Complete marks the task done if it is still ours, and only then
+// moves the worker's scratch file into place, with the row locked.
+func Complete(ctx context.Context, db *sql.DB, t *Task,
+	scratch, final string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET state = 'done', lease_until = NULL
+		WHERE id = $1 AND lease_owner = $2 AND state = 'running'`,
+		t.ID, t.Token)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		os.Remove(scratch) // our own file, nothing else
+		return ErrFenced
+	}
+	if err := os.Rename(scratch, final); err != nil {
+		return err
+	}
+	return tx.Commit() // and release the tasks that waited for it
+}
+```
+
+```ts
+const CLAIM = `
+  UPDATE tasks SET state = 'running', lease_owner = $1,
+         lease_until = now() + make_interval(secs => $2),
+         attempts = attempts + 1
+  WHERE id = (
+    SELECT id FROM tasks
+    WHERE (state = 'ready' AND run_after <= now())
+       OR (state = 'running' AND lease_until < now()) -- worker died
+    ORDER BY priority, id -- the lowest quality first
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+  )
+  RETURNING id, lease_owner`
+
+// Every claim writes a new token, so a worker that only seemed dead
+// can't finish a task that was given to someone else.
+export async function claim(worker: string): Promise<Task | undefined> {
+  const token = `${worker}/${randomBytes(3).toString('hex')}`
+  const { rows } = await db.query<Task>(CLAIM, [token, LEASE_SECONDS])
+  return rows[0]
+}
+
+// Marks the task done if it is still ours, and only then moves the
+// worker's scratch file into place, while the row is locked.
+export async function complete(
+  task: Task, scratch: string, final: string,
+): Promise<void> {
+  await transaction(async (tx) => {
+    const { rowCount } = await tx.query(
+      `UPDATE tasks SET state = 'done', lease_until = NULL
+       WHERE id = $1 AND lease_owner = $2 AND state = 'running'`,
+      [task.id, task.lease_owner])
+    if (rowCount !== 1) {
+      await rm(scratch, { force: true }) // our own file, nothing else
+      throw new Fenced(task.id)
+    }
+    await rename(scratch, final) // then release what waited for it
+  })
+}
+```
+
+```rust
+const CLAIM: &str = "
+    UPDATE tasks SET state = 'running', lease_owner = $1,
+           lease_until = now() + make_interval(secs => $2),
+           attempts = attempts + 1
+    WHERE id = (
+      SELECT id FROM tasks
+      WHERE (state = 'ready' AND run_after <= now())
+         OR (state = 'running' AND lease_until < now()) -- worker died
+      ORDER BY priority, id -- the lowest quality first
+      FOR UPDATE SKIP LOCKED
+      LIMIT 1
+    )
+    RETURNING id, lease_owner";
+
+/// Every claim writes a new token, so a worker that only seemed dead
+/// can't finish a task that was given to someone else.
+pub async fn claim(db: &PgPool, worker: &str) -> sqlx::Result<Option<Task>> {
+    let token = format!("{worker}/{:06x}", rand::random::<u32>() >> 8);
+    sqlx::query_as(CLAIM)
+        .bind(token)
+        .bind(LEASE_SECONDS)
+        .fetch_optional(db)
+        .await
+}
+
+/// Marks the task done if it is still ours, and only then moves the
+/// worker's scratch file into place, while the row is locked.
+pub async fn complete(
+    db: &PgPool,
+    task: &Task,
+    scratch: &Path,
+    target: &Path,
+) -> Result<(), Error> {
+    let mut tx = db.begin().await?;
+    let done = sqlx::query(
+        "UPDATE tasks SET state = 'done', lease_until = NULL
+         WHERE id = $1 AND lease_owner = $2 AND state = 'running'",
+    )
+    .bind(task.id)
+    .bind(&task.lease_owner)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if done != 1 {
+        let _ = tokio::fs::remove_file(scratch).await; // ours only
+        return Err(Error::Fenced);
+    }
+    tokio::fs::rename(scratch, target).await?;
+    tx.commit().await?; // and release the tasks that waited for it
+    Ok(())
+}
+```
+
+```ruby
+CLAIM = <<~SQL.freeze
+  UPDATE tasks SET state = 'running', lease_owner = $1,
+         lease_until = now() + make_interval(secs => $2),
+         attempts = attempts + 1
+  WHERE id = (
+    SELECT id FROM tasks
+    WHERE (state = 'ready' AND run_after <= now())
+       OR (state = 'running' AND lease_until < now()) -- its worker died
+    ORDER BY priority, id -- the lowest quality first
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+  )
+  RETURNING *
+SQL
+
+# Every claim writes a new token, so a worker that only seemed dead
+# (frozen, not gone) can't finish a task that was given to someone else.
+def claim(worker)
+  token = "#{worker}/#{SecureRandom.hex(3)}"
+  row = Task.connection.exec_query(CLAIM, "claim", [token, lease]).first
+  row && Task.instantiate(row)
+end
+
+# perform wrote only scratch files. They're moved into place in the
+# block, after the token was checked, while this row is still locked.
+def complete(task)
+  Task.transaction do
+    done = Task.where(id: task.id, lease_owner: task.lease_owner,
+                      state: "running")
+               .update_all(state: "done", lease_until: nil)
+    raise Fenced, "task #{task.id} isn't ours any more" unless done == 1
+
+    yield # rename the scratch files into place
+    release_waiting(task) # the last one it waited for makes it ready
+  end
+end
+```
+
+```sql
+CREATE TABLE tasks (
+  id            bigserial PRIMARY KEY,
+  video_id      bigint NOT NULL,
+  kind          text   NOT NULL,  -- probe, transcode, package, publish…
+  state         text   NOT NULL,  -- waiting, ready, running, done…
+  pending_deps  integer NOT NULL DEFAULT 0, -- still waiting for this many
+  priority      integer NOT NULL DEFAULT 0, -- 240p before 1080p
+  attempts      integer NOT NULL DEFAULT 0,
+  run_after     timestamptz NOT NULL DEFAULT now(), -- backoff
+  lease_owner   text,           -- a new token with every claim
+  lease_until   timestamptz
+);
+CREATE TABLE task_edges (task_id bigint, depends_on_id bigint);
+
+-- "What's next?" and "whose worker is gone?", each its own small index.
+CREATE INDEX tasks_ready ON tasks (priority, id) WHERE state = 'ready';
+CREATE INDEX tasks_running ON tasks (lease_until)
+  WHERE state = 'running';
+
+INSERT INTO tasks (video_id, kind, state) VALUES (3, 'transcode', 'ready');
+INSERT INTO tasks (video_id, kind, state, pending_deps)
+VALUES (3, 'package', 'waiting', 1);
+INSERT INTO task_edges VALUES (2, 1);  -- package waits for transcode
+
+-- Claim: skip rows another worker is claiming right now.
+UPDATE tasks SET state = 'running', lease_owner = 'w1/7f3a01',
+       lease_until = now() + interval '30 seconds',
+       attempts = attempts + 1
+WHERE id = (
+  SELECT id FROM tasks
+  WHERE (state = 'ready' AND run_after <= now())
+     OR (state = 'running' AND lease_until < now())
+  ORDER BY priority, id
+  FOR UPDATE SKIP LOCKED
+  LIMIT 1
+)
+RETURNING id, lease_owner;
+
+BEGIN;
+-- Complete: only with the token we were given. 0 rows: fenced.
+UPDATE tasks SET state = 'done', lease_until = NULL
+WHERE id = 1 AND lease_owner = 'w1/7f3a01' AND state = 'running';
+-- … rename the scratch file into place …
+-- The last task it waited for makes the waiting one ready.
+UPDATE tasks
+SET pending_deps = pending_deps - 1,
+    state = CASE WHEN pending_deps = 1 THEN 'ready' ELSE state END
+WHERE state = 'waiting'
+  AND id IN (SELECT task_id FROM task_edges WHERE depends_on_id = 1)
+RETURNING id, state;
+COMMIT;
+```
+
+</CodeTabs>
+
+Failures are retried with exponential backoff and jitter (2 s, 4 s, 8 s), then given up. A task whose worker died on *every* attempt, say a file that crashes ffmpeg, is given up at its next claim, so it can't kill workers forever. If a higher quality fails, the video plays without it; if anything essential fails, the video is marked failed and its other tasks are cancelled.
+
+One more race, found in the same code: deleting a video locked the video and then its tasks, while a finishing task locked itself and then the video. Together, that's a deadlock, and sometimes Postgres picked the user's delete to kill. Now everything that changes several rows of one video locks the video first. One fixed order, like the follow deadlock in [the Twitter article](/blog/designing-twitters-home-timeline).
+
+---
+
+## Playing: HLS and signed links
+
+The player asks `/play` and gets a link to a **master playlist**: a small text file listing each quality, its resolution and its bandwidth. The player picks the one that fits the connection, then fetches that quality's playlist, which lists its 4-second pieces. Every quality is cut at the same moments, so the player can switch at any piece boundary when the bandwidth changes.
+
+```text
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",DEFAULT=YES,URI="audio/index.m3u8?…"
+#EXT-X-STREAM-INF:BANDWIDTH=503037,RESOLUTION=426x240,AUDIO="audio"
+240p/index.m3u8?exp=1798128000&sig=a8e705427a108266…
+```
+
+```mermaid
+flowchart LR
+    M[master.m3u8] --> Q1["240p/index.m3u8"]
+    M --> Q2["720p/index.m3u8"]
+    M --> AU["audio/index.m3u8"]
+    Q1 --> S1["seg_00000.ts, seg_00001.ts …"]
+    Q2 --> S2["seg_00000.ts, seg_00001.ts …"]
+    AU --> S3["seg_00000.ts, seg_00001.ts …"]
+```
+
+**Pieces never change.** A re-encode would write new names. So pieces are served with `Cache-Control: immutable` for a year, and a CDN can keep them on every edge server without ever asking again. Only the playlists are short-lived (10 seconds), because the master list grows as qualities finish.
+
+**Signed links, not logins.** The CDN can't ask the database who's logged in, thousands of times a second, from every city. So the link itself carries the permission: an expiry time and an HMAC of the video id and that expiry, made with a secret the edge servers also have. Checking a link takes the secret and nothing else.
+
+<CodeTabs>
+
+```go
+// Sign is like a CDN's signed URLs: anyone with the link may fetch the
+// files of that one video until it expires. Checking needs the secret.
+func Sign(videoID, expires int64) string {
+	mac := hmac.New(sha256.New, secret)
+	fmt.Fprintf(mac, "%d:%d", videoID, expires)
+	return hex.EncodeToString(mac.Sum(nil))[:32]
+}
+
+func Valid(videoID int64, expires, signature string, now time.Time) bool {
+	exp, err := strconv.ParseInt(expires, 10, 64)
+	if err != nil || exp < now.Unix() { // too old: ask /play again
+		return false
+	}
+	// Compared in constant time: no hint how many characters were right.
+	return hmac.Equal([]byte(Sign(videoID, exp)), []byte(signature))
+}
+```
+
+```ts
+// Like a CDN's signed URLs: anyone with the link may fetch the files of
+// that one video until it expires. Checking needs only the secret.
+export function sign(videoId: number, expires: number): string {
+  return createHmac('sha256', SECRET)
+    .update(`${videoId}:${expires}`)
+    .digest('hex')
+    .slice(0, 32)
+}
+
+export function valid(
+  videoId: number, expires: string, signature: string, now: number,
+): boolean {
+  if (!/^\d{1,12}$/.test(expires)) return false
+  if (Number(expires) < now) return false // too old: ask /play again
+  const want = Buffer.from(sign(videoId, Number(expires)))
+  const got = Buffer.from(signature)
+  // Compared in constant time: no hint how many characters were right.
+  return want.length === got.length && timingSafeEqual(want, got)
+}
+```
+
+```rust
+/// Like a CDN's signed URLs: anyone with the link may fetch the files of
+/// that one video until it expires. Checking needs only the secret.
+pub fn sign(video_id: i64, expires: i64) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).unwrap();
+    mac.update(format!("{video_id}:{expires}").as_bytes());
+    hex::encode(mac.finalize().into_bytes())[..32].to_string()
+}
+
+pub fn valid(video_id: i64, expires: &str, signature: &str, now: i64)
+    -> bool {
+    let Ok(exp) = expires.parse::<i64>() else { return false };
+    if exp < now {
+        return false; // too old: ask /play again
+    }
+    let Ok(tag) = hex::decode(signature) else { return false };
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).unwrap();
+    mac.update(format!("{video_id}:{exp}").as_bytes());
+    // Compared in constant time: no hint how many characters were right.
+    !tag.is_empty() && mac.verify_truncated_left(&tag).is_ok()
+}
+```
+
+```ruby
+# Like a CDN's signed URLs: anyone with the link may fetch the files of
+# that one video until it expires. Checking needs only the secret.
+def sign(video_id, expires)
+  OpenSSL::HMAC.hexdigest("SHA256", SECRET, "#{video_id}:#{expires}")[0, 32]
+end
+
+def valid?(video_id, expires, signature)
+  return false unless expires.match?(/\A\d{1,12}\z/)
+  return false if expires.to_i < Time.now.to_i # too old: ask /play again
+
+  # Compared in constant time: no hint how many characters were right.
+  ActiveSupport::SecurityUtils.secure_compare(sign(video_id, expires.to_i),
+                                             signature)
+end
+```
+
+</CodeTabs>
+
+All four versions sign video 3 until `1798128000` as `a8e705427a108266f0ac9b18af689072`, accept it before that moment, refuse it after, and refuse it for video 4.
+
+One signature covers every file of a video, so the playlists can pass their own query string on to their pieces. The price of signed links: a video made private keeps playing for anyone who already has a link, until the link expires an hour later. A shorter expiry narrows that window and makes players ask `/play` more often.
+
+Private videos are for their owner, unlisted ones for whoever has the link, and somebody else's private video answers `404`, not `403`.
+
+---
+
+## Counting views
+
+A popular video gets thousands of views a second. An `UPDATE` of one row per view would make that row the bottleneck of the whole site. So views go through Redis first:
+
+1. After 5 seconds of playing, the player reports a view. A Lua script does `SET seen:<video>:<session> NX EX 3600`, and only if that was new, adds one to `pending:<video>` and marks the video dirty. One session counts once an hour.
+2. Every 2 seconds, a worker renames each dirty video's `pending` key to `flushing:<video>:<batch id>`. The rename is atomic, so views arriving meanwhile start a fresh count.
+3. In one transaction, it inserts the batch id into a `view_flushes` table and adds the count to the video. Then it deletes the key.
+
+A crash anywhere leaves either the pending key, which is counted next time, or a flushing key, which the next flush applies, and the batch id stops it from being added twice. So `view_count` is a few seconds behind, and exact. The app's demo sends 600 view reports from 150 sessions at once, and gets 150.
+
+This is the same rename trick as click counting in [the URL shortener article](/blog/designing-a-url-shortener), where I measured the alternative: reading the count and then deleting it lost 777 of 102,888 clicks; renaming lost none.
+
+---
+
+## Every lock and guard
+
+| Race or mistake | What stops it |
+|---|---|
+| A resent chunk written twice | the offset must match, under the row lock |
+| Uncommitted bytes left in the file | cut back to the offset before every write |
+| A wrong or corrupted file becoming a video | SHA-256 checked after the last byte |
+| Two workers taking the same task | `FOR UPDATE SKIP LOCKED` |
+| A dead worker holding a task forever | a 30-second lease, renewed every 10 |
+| A frozen worker finishing someone else's task | a new token with every claim, checked on every write |
+| A frozen worker overwriting a finished file | scratch files, renamed only after the token check |
+| A task that kills every worker | given up at the next claim after 3 attempts |
+| Two tasks releasing the same waiting task | the row lock on the waiting task's count |
+| Delete and finish deadlocking | lock the video first, always |
+| Joins between pieces | no B-frames, renumbered counters, audio in one piece |
+| ffmpeg reading something it shouldn't | a whitelist of input formats |
+| Thousands of views on one row | count in Redis, add every 2 s, once per batch id |
+
+The ffmpeg whitelist deserves a sentence. ffmpeg reads hundreds of formats, and some are dangerous in an upload: a playlist format can point at the server's own files. Every ffmpeg that opens an upload is limited to the containers cameras and editors actually write.
+
+---
+
+## When things break
+
+| Broken | What happens |
+|---|---|
+| The connection during an upload | `HEAD`, then continue from there |
+| The API dies mid-chunk | Postgres has the offset; bytes after it are cut off |
+| The last byte arrives as the upload expires | both lock the row; the first one wins |
+| A worker dies | another takes its task within 30 seconds |
+| A worker freezes and wakes up | its token is old; it deletes its own scratch file and nothing else |
+| A file crashes ffmpeg every time | given up after 3 attempts; the video fails with a reason |
+| 1080p fails, the rest is fine | the video plays without 1080p |
+| Redis is down | views aren't counted; watching goes on |
+| Postgres is down | no uploads and no new plays; whoever is watching goes on |
+
+What I'd watch: the age of the oldest ready task (encoding is falling behind), the number of fenced completions (leases may be too short for the slowest tasks), the time from upload to watchable at the 95th percentile, and the share of `403`s on `/media` (links expiring under people's feet).
+
+---
+
+## Scaling further
+
+1. **Uploads straight to object storage.** Presigned multipart URLs, so the API only signs, and a lifecycle rule deletes unfinished parts.
+2. **A real CDN** in front of `/media`, checking signatures at the edge.
+3. **CMAF segments**, one encoding for both HLS and DASH, and newer codecs (VP9, AV1) beside H.264 for the devices that have them.
+4. **Per-title encoding.** A cartoon needs fewer bits than a football match; measure each video and choose its bitrates.
+5. **A queue per kind of work**, GPU machines for encoding and cheap ones for probes, scaled by queue length.
+6. **Cold storage** for videos nobody watches: keep the source and one quality, re-encode on demand.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| The queue in Postgres | task, video and results change in one transaction | thousands of claims a second is the ceiling |
+| Many small tasks | one video uses many machines; a crash loses one piece | ~12% overhead, and joins need care |
+| Lowest quality first | watchable early | sharp pictures arrive later |
+| Signed links | the CDN checks them alone | a link outlives "make private" by up to an hour |
+| Several qualities stored | players can switch | roughly twice the storage of one quality |
+| No B-frames | clean joins | ~10% larger files |
+
+---
+
+## Questions you might get
+
+**Why cut the video before encoding, instead of encoding it whole?** Speed and safety. One machine takes about as long as the video; many machines take minutes. And a worker that dies loses 4 seconds of work, not an hour.
+
+**Why HLS rather than one MP4 file?** An MP4 has one quality. With pieces, the player switches quality every few seconds as the network changes, and the CDN caches small files that are easy to evict.
+
+**How long should a piece be?** Shorter pieces start faster and switch faster. Longer ones compress better and mean fewer requests. Two to six seconds is usual.
+
+**A video gets 10 million views in an hour. What breaks?** Not the video: it's in the CDN. The counter would, at 2,800 updates a second on one row, which is why views are collected and added every 2 seconds.
+
+**Why not Kafka or SQS for the tasks?** At millions of tasks a day, a dedicated queue is fine. But the graph, what waits for what, still has to live somewhere: usually a workflow engine, like the one in [the Uber article](/blog/designing-uber).
+
+**How do you know a worker is dead and not just slow?** You don't, and that's the point of fencing. The lease decides when someone else may *start*; the token decides who may *finish*.
+
+---
+
+## Looking back
+
+The part I expected to be hard, video, turned out to be mostly ffmpeg's problem, plus a handful of seams where pieces meet. The hard parts were the same ones as in every other system in this series: deciding which copy of the truth to believe, and in what order to do two things.
+
+The offset in the database beats the size of the file. The token beats the worker's own belief that it's still in charge. And a check protects only the steps that come after it: the frozen worker was refused every time, and still overwrote a finished segment, until the rename moved below the check.
