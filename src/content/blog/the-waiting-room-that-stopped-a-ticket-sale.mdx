@@ -1,0 +1,201 @@
+---
+title: "One Seat, a Thousand Buyers: The Waiting Room That Stopped a Ticket Sale"
+excerpt: "Every part of my ticket sale was correct on its own: the waiting room, the seat locks, the careful handling of lost payment answers. Together they stopped selling with 16 seats free and 241 people in line. Here is how, and the five lines that fixed it."
+publishedAt: 2026-12-24
+readingTime: 9
+tags: ["system-design", "concurrency", "redis", "postgres", "engineering"]
+---
+
+A concert goes on sale at 10:00:00. 500,000 people want 20,000 seats. Three things have to go right: nobody gets a seat twice, nobody pays for a seat they don't get, and the site is still up at 10:01.
+
+I built a small version of that system to learn how it works: a Rails API, Postgres for seats and orders, Redis for a waiting room. It had tests for every race I could think of, and they all passed. Then I ran a demo with real processes and a payment company that sometimes doesn't answer, and the sale stopped. Not with an error. It just stopped selling, with seats still free and people still waiting.
+
+This post is about that bug. To see why it happened, you first need the three parts of the design, because each of them was right.
+
+---
+
+## The design in one minute
+
+```mermaid
+flowchart TB
+    fans["500,000 people"]
+    room["Waiting room<br/>a few hundred inside at a time"]
+    hold["Hold seats<br/>one Postgres transaction"]
+    pay["Pay<br/>three steps"]
+    redis[("Redis<br/>the line")]
+    pg[("Postgres<br/>seats, orders")]
+    gw["Payment company"]
+
+    fans --> room
+    room -- "your turn" --> hold --> pay
+    room --- redis
+    hold & pay --> pg
+    pay -- "charge, with a key" --> gw
+```
+
+**The waiting room.** The writes are not the problem: 20,000 seats in orders of two is 10,000 orders, which Postgres finishes in under a minute. The problem is the crowd. So only a limited number of people may be "inside" and pick seats at a time. Everyone else gets a place in a line and an answer like "you are number 4,120, ask again in 15 seconds".
+
+**Holding seats.** Inside, choosing two seats is one Postgres transaction that takes all of them or none. It locks the rows with `FOR UPDATE SKIP LOCKED`, so two people who want the same seat never wait for each other: the second one simply doesn't get it and is told so at once.
+
+**Paying.** A charge can't be rolled back, so it can't sit inside a database transaction. It is three steps instead:
+
+1. Commit the order as `paying`. From now on its seats can't expire.
+2. Call the payment company, with an idempotency key for this attempt.
+3. Commit the result: `paid`, or back to `pending` if the card was declined.
+
+The interesting case is step 2 when **no answer comes back**. A timeout is not a "no". The charge may have gone through, and the answer got lost on the way back. If we guess "failed", we sell a seat that someone has already paid for. If we guess "paid", we give away a seat for free. So we don't guess: the order stays `paying`, the customer sees "we are checking your payment", and a job asks the payment company a minute later what happened to that key.
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: seats held, 8 minutes
+    pending --> paying: pay. The seats can't expire now
+    paying --> paid: charged
+    paying --> pending: declined, or it never arrived
+    pending --> expired: time is over
+```
+
+I was quite pleased with that last part. It is the kind of thing that is easy to get wrong, and I had a test for every place where the server could die between the three steps.
+
+---
+
+## How the waiting room works
+
+The line lives in Redis as two sorted sets per event:
+
+- `line`: who is waiting, ordered by their place.
+- `inside`: who may shop, scored by the moment their turn ends.
+
+One Lua script does all of it in a single step: drop those whose time is over, let the next people in if there is room, and answer "where am I?". There is no job that opens the door. **Everyone who asks "is it my turn?" also moves the line along.** As long as anyone is waiting, someone is asking.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Waiting : joined
+  Waiting --> Called : there is room inside
+  Called --> Inside : shows up within 30 s
+  Called --> [*] : doesn't, the next one is called
+  Inside --> [*] : paid, or 10 minutes are over
+```
+
+Look at the last arrow. A place inside is given back in exactly three ways:
+
+- you don't show up within 30 seconds of being called,
+- you **pay**,
+- or your 10 minutes run out.
+
+Cancelling an order doesn't give the place back, on purpose: you cancelled because you want different seats, and you still need your turn to choose them.
+
+That rule looked complete to me. Each of the three ways is a clear end of somebody's turn.
+
+---
+
+## The demo
+
+The demo lets 300 simulated people loose on 100 seats, with 20 allowed inside at a time. Each of them joins the line, asks for their turn every half second, tries to hold two seats, and pays. To make it realistic, one in four payments times out: the charge goes through, but the answer never comes back.
+
+I started it and waited. And waited. After five minutes it was still running. Here is what the system looked like:
+
+| | |
+|---|---|
+| People inside | **20 of 20** |
+| Seats still free | **16** |
+| People in the line | **241** |
+
+No errors anywhere. Every request got a correct answer. The 241 people in the line were told, correctly, that there was no room. The 16 free seats were, correctly, free. Nobody could buy them.
+
+---
+
+## What happened
+
+Go back to the three ways out of the room: not showing up, paying, or the time running out.
+
+Now take someone whose payment gets no answer. They are inside. They held their seats and pressed "pay". The order is `paying`, and the job will settle it in a minute. But in the waiting room, nothing has happened: they haven't paid, as far as the room knows, and their ten minutes aren't over. So they keep their place.
+
+They can't do anything with it. They can't choose more seats while their order is open. They are only waiting for an answer about money. But to the waiting room they look exactly like someone who is still shopping.
+
+One in four payments had no answer. Each such person held a place for up to ten minutes. With 20 places, it only had to happen 20 times:
+
+```mermaid
+sequenceDiagram
+    participant L as The line (241 people)
+    participant R as Waiting room (20 places)
+    participant P as Payment company
+    Note over R: 20 people inside, the sale is going well
+    R->>P: someone pays
+    P--xR: no answer
+    Note over R: they stay inside, 19 places left for shoppers
+    R->>P: someone else pays
+    P--xR: no answer
+    Note over R: ... it happens 20 times
+    Note over R: 20 of 20 places held by people who only wait
+    L->>R: is it my turn?
+    R-->>L: no, the room is full
+    Note over L,R: 16 seats free, nobody can reach them
+```
+
+In the demo, the job that asks the payment company only runs once at the end. That is the same as a payment company that stays silent for the whole sale. In a real deployment the job runs every minute, and a payment it settles as `paid` does give the place back. So with a payment company that is merely slow, each lost answer costs a place for a minute or two, and the sale gets slower.
+
+But when the payment company is *down*, the job gets no answer either. Then every place is held for the full ten minutes, and the next people who are let in pay, get no answer, and stay too. The room fills with people who only wait, at exactly the moment you can least afford it.
+
+**Every part was correct.** The waiting room counted correctly. The payment logic correctly refused to guess. The seat locks were never wrong. The bug was in the space between them: the room's idea of "done shopping" was "paid", and the payment code had just introduced a third outcome that was neither paid nor failed.
+
+---
+
+## The fix
+
+The fix is five lines in the payment code, four of them a comment:
+
+```ruby
+rescue Gateway::Unknown
+  # Say so, and let the job find out. Guessing "failed" would sell a paid
+  # seat again; guessing "paid" would give it away.
+  #
+  # They can't choose more seats while this is open, and paying again needs no
+  # turn. If they kept their place, a gateway that's down would fill the room
+  # with people who wait, and stop the sale for everybody.
+  WaitingRoom.leave(order.event_id, order.user_id)
+end
+```
+
+When the payment has no answer, the person gives their place back at once. That is safe for two reasons, and both had to be true before I was willing to write that line:
+
+- **They don't need the place any more.** Their seats are already held, and an order in `paying` can't expire, so nobody can take them away.
+- **They can still finish.** Paying again, for example with another card after a decline, doesn't need a turn. A turn is for choosing seats. Whoever holds seats may pay for them.
+
+Before the fix, I wrote a test that failed for exactly this reason: an event with room for one person, Ana inside and Budi waiting. Ana's payment gets no answer, and the test asks whether Budi is let in. It said no. After the fix it says yes, and Ana can still pay later, without a turn.
+
+Then the demo again:
+
+| | |
+|---|---|
+| Finished after | **6.7 seconds**, 2,353 requests |
+| Paid at once | 55 people |
+| No answer at first | 13 people |
+| Sold out | 232 people |
+| After the job asked the payment company | 100 seats, 100 tickets, 68 orders, every charge right |
+| Errors of our own | 0 |
+
+From over five minutes stuck to under seven seconds, with every seat sold and every charge matching a ticket.
+
+---
+
+## A second bug, of the same family
+
+While I was in that code I found another one, smaller and of the same kind.
+
+Before the sale opens, the waiting room answers "ask again in 30 seconds": nobody needs to hammer it at 9:52. And a person who is called has 30 seconds to show up, because many people who are called have long closed the tab.
+
+Two numbers, both 30, written in two different files. Now take someone who asked at 9:59:59. They are told to come back at 10:00:29. At 10:00:00 the sale opens, the next person to ask moves the line, and our early bird is called, with 30 seconds to show up. They come back at 10:00:29.9, or a moment later because of the network, and their place at the very front is gone.
+
+The "ask again" time is now 15 seconds, with a comment next to it that names the other number. **Two times that depend on each other should be written next to each other**, so that whoever changes one sees the other.
+
+---
+
+## What I take from it
+
+**A limit is only as good as the rule for when people leave.** Every system that caps how many may be inside, whether it is a connection pool, a semaphore, a rate limiter or a waiting room, has two rules: when someone may enter, and when they are done. We think hard about the first one. The second one is where it breaks, because each new way to end up "neither here nor there" needs its own answer. A connection that is checked out but never returned, a job claimed by a worker that froze, a shopper waiting on a payment company: it is all the same bug.
+
+**A new state is a question for every other part of the system.** I added `paying` because a lost answer is neither success nor failure. That was right. But I only asked what `paying` means for the seats and for the money. I didn't ask what it means for the waiting room, or for anything else that looks at a person and decides whether they are finished. When you add a state, list everything that reads the old ones.
+
+**Tests prove what you thought of.** Every test I had passed, and they were good tests: two people and one seat, a server dying between the steps of a payment, five clicks on "pay". Each tested one part. The bug only existed when many people, a full room and a silent payment company came together, and that only showed up when I ran the whole thing with real processes. Running a sale end to end, with some of the outside world broken on purpose, found something that a hundred unit tests wouldn't have.
+
+**Watch the number that would have shown it.** I now think the most useful chart during a sale is *people inside* next to *seats sold per minute*. A room that is full while nothing is sold means something holds the places. It would have told me in the first minute what took me a while to find in the code.
