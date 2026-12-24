@@ -1,13 +1,12 @@
 ---
-import { getCollection } from 'astro:content'
 import Layout from '../../layouts/Layout.astro'
 import PostList from '../../components/PostList.astro'
 import TagList from '../../components/TagList.astro'
-import { longDate, seriesPlace } from '../../lib/content'
+import { longDate, publishedPosts, seriesPlace } from '../../lib/content'
 import { SERIES } from '../../lib/series'
 
 export async function getStaticPaths() {
-  const posts = await getCollection('blog')
+  const posts = await publishedPosts()
   return posts.map((post) => ({ params: { slug: post.slug }, props: { post } }))
 }
 
@@ -39,7 +38,7 @@ const series = post.data.series && SERIES[post.data.series]
 // neighbours are already linked above, so they aren't repeated here.
 const tags = new Set(post.data.tags)
 const linked = new Set([post.slug, place?.prev?.slug, place?.next?.slug])
-const related = (await getCollection('blog'))
+const related = (await publishedPosts())
   .filter((p) => !linked.has(p.slug))
   .map((p) => ({ p, shared: p.data.tags.filter((t) => tags.has(t)).length }))
   .sort((a, b) => b.shared - a.shared || b.p.data.publishedAt.getTime() - a.p.data.publishedAt.getTime())

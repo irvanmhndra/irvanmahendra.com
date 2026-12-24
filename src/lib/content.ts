@@ -2,15 +2,21 @@ import { getCollection, type CollectionEntry } from 'astro:content'
 
 type Post = CollectionEntry<'blog'>
 
+// Every post that is not a draft. Use this, never getCollection('blog'), so a
+// draft can't leak into a page, a list, the feed or a tag count.
+export function publishedPosts(filter: (post: Post) => boolean = () => true) {
+  return getCollection('blog', (post) => !post.data.draft && filter(post))
+}
+
 export async function sortedPosts() {
-  const posts = await getCollection('blog')
+  const posts = await publishedPosts()
   return posts.sort((a, b) => b.data.publishedAt.getTime() - a.data.publishedAt.getTime())
 }
 
 // Every tag with how many posts use it, most used first.
 export async function tagCounts() {
   const counts = new Map<string, number>()
-  for (const post of await getCollection('blog')) {
+  for (const post of await publishedPosts()) {
     for (const tag of post.data.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1)
   }
   return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -18,7 +24,7 @@ export async function tagCounts() {
 
 // The posts of a series in reading order: oldest first.
 export async function seriesPosts(series: string) {
-  const posts = await getCollection('blog', (p) => p.data.series === series)
+  const posts = await publishedPosts((p) => p.data.series === series)
   return posts.sort((a, b) => a.data.publishedAt.getTime() - b.data.publishedAt.getTime())
 }
 

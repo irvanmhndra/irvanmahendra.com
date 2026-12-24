@@ -23,7 +23,7 @@ npm run preview  # preview production build
 - `src/styles/global.css` — all styles, CSS custom properties for light/dark theming
 - `src/pages/projects.astro` — products, from `src/content/projects/*.json` (`/work` redirects here)
 - `src/components/SiteHeader.astro`, `SiteFooter.astro`, `ThemeToggle.astro` — shared chrome (rendered by the layout)
-- `src/lib/content.ts` — sorting and date helpers shared by the pages
+- `src/lib/content.ts` — sorting and date helpers shared by the pages; read posts through `publishedPosts()`/`sortedPosts()`, never `getCollection('blog')`, so drafts stay hidden
 
 ## Design
 A plain, conventional engineer portfolio: Inter, neutral zinc greys, one centered column (60rem; body text and articles capped at 44rem for reading), blue only for links in posts. Keep the copy factual and short; no slogans. Experience and skills live as data at the top of `src/pages/index.astro`.
@@ -42,6 +42,7 @@ readingTime: 5
 tags: []
 featuredImage: '/blog-images/filename.jpg'  # optional
 series: system-design  # optional, a key from src/lib/series.ts
+draft: true  # optional, hides the post everywhere; its URL should redirect (ops/nginx.conf)
 ---
 ```
 Every tag gets a page at `/blog/tags/<tag>`, so reuse an existing tag before adding a new spelling (`postgres`, not `postgresql`). A post in a series shows "Part n of m" and previous/next links; its place follows `publishedAt`. Posts of 15 or more minutes get a contents list.

@@ -1,12 +1,9 @@
 import rss from '@astrojs/rss'
-import { getCollection } from 'astro:content'
+import { sortedPosts } from '../lib/content'
 import type { APIContext } from 'astro'
 
 export async function GET(context: APIContext) {
-  const posts = await getCollection('blog')
-  const sorted = posts.sort(
-    (a, b) => b.data.publishedAt.getTime() - a.data.publishedAt.getTime()
-  )
+  const sorted = await sortedPosts()
 
   return rss({
     title: "Irvan Mahendra's Blog",

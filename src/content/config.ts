@@ -11,6 +11,8 @@ const blog = defineCollection({
     tags: z.array(z.string()).default([]),
     featuredImage: z.string().optional(),
     series: z.enum(seriesKeys).optional(),
+    // Kept in the repo but left out of every page, the feed and the sitemap.
+    draft: z.boolean().default(false),
   }),
 })
 
