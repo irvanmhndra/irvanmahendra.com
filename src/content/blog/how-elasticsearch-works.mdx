@@ -1,0 +1,523 @@
+---
+title: "How Elasticsearch Works: A Database Built Around Words"
+excerpt: "Finding a word in a million texts takes a millisecond, if you turned the texts inside out beforehand. I built a small search engine that gives the same scores as Elasticsearch, then measured the rest: why a new document is invisible for a second, what changing one number costs, and how 12,165 confirmed writes became zero."
+publishedAt: 2026-12-27T03:00:00Z
+readingTime: 12
+tags: ["databases", "elasticsearch", "search", "performance"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A shop has a million products, and somebody types "running shoes" into the search box.
+
+In SQL, the first attempt is usually `LIKE '%running shoes%'`. It works, in the sense that it reads all million texts. It took 133 ms on my laptop for a single word, with several processes sharing the work. It also finds nothing for "shoes for running", and if there are 30,000 results, it can't say which ten are the best.
+
+That last one is the real problem. A normal query has a right answer: a row matches or it doesn't. A search has *good* answers and better ones.
+
+Elasticsearch is built for that. Almost everything about it follows from one idea, and so do its strange habits, such as not finding a document that you've just saved.
+
+**The short version:** a search engine stores, for every word, the list of documents that contain it. Finding a word means reading one list, and scoring means asking how rare the word is and how much of the document it makes up. These lists are written in files that never change, called segments. That makes reading fast and simple. It also means that new documents show up with a delay, that an update writes the whole document again, and that background merges have to clean up. Use it next to your main database, not instead of it.
+
+To see how the center of it works, I wrote a small search engine in Go. For the same eight documents, it gives the same scores as Elasticsearch, to six decimals. The code samples are simplified from it, with a tab per language, and all four versions give those scores too. The measurements are from Elasticsearch 9.6 on my laptop, with a million documents made of random dictionary words.
+
+This is part 9 of a series on databases.
+
+---
+
+## Turn it inside out
+
+A table goes from the document to its words. A search asks the other way round: from a word to the documents. So that's how it's stored. It's called an **inverted index**, and it's the same thing as the index at the back of a book.
+
+```mermaid
+flowchart LR
+  I1["coat"] --> D2["2: Rain coat"]
+  I2["rain"] --> D2
+  I2 --> D1["1: Red shoes for running<br/>in the rain"]
+  I3["running"] --> D1
+  I4["shoes"] --> D1
+  I3 --> D0["0: Running shoes"]
+  I4 --> D0
+```
+
+"running shoes" is now two short lists, and the documents in both of them are the ones with both words. The lists are sorted by number, so walking through two of them at once is easy. It doesn't matter how many other documents there are.
+
+<CodeTabs>
+
+```go
+// Analyze turns text into terms. (A real one also handles word endings.)
+func Analyze(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+}
+
+type Posting struct{ Doc, Count int } // which document, how many times
+
+type Index struct {
+	Postings map[string][]Posting
+	Length   []int // words per document
+	Total    int   // words in all of them
+}
+
+// Add gives the document the next number.
+func (x *Index) Add(text string) {
+	doc := len(x.Length)
+	terms := Analyze(text)
+
+	for _, term := range terms {
+		list := x.Postings[term]
+		if n := len(list); n > 0 && list[n-1].Doc == doc {
+			list[n-1].Count++ // the same word again
+		} else {
+			x.Postings[term] = append(list, Posting{doc, 1})
+		}
+	}
+	x.Length = append(x.Length, len(terms))
+	x.Total += len(terms)
+}
+```
+
+```ts
+/** Turns text into terms. (A real one also handles word endings.) */
+function analyze(text: string): string[] {
+  return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+type Posting = { doc: number; count: number }; // and how many times
+
+class Index {
+  postings = new Map<string, Posting[]>();
+  length: number[] = []; // words per document
+  total = 0; // words in all of them
+
+  /** Gives the document the next number. */
+  add(text: string): void {
+    const doc = this.length.length;
+    const terms = analyze(text);
+
+    for (const term of terms) {
+      const list = this.postings.get(term) ?? [];
+      const last = list.at(-1);
+      if (last?.doc === doc) {
+        last.count++; // the same word again
+      } else {
+        list.push({ doc, count: 1 });
+      }
+      this.postings.set(term, list);
+    }
+    this.length.push(terms.length);
+    this.total += terms.length;
+  }
+}
+```
+
+```rust
+/// Turns text into terms. (A real one also handles word endings.)
+fn analyze(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+struct Posting {
+    doc: usize,
+    count: u32, // how many times
+}
+
+#[derive(Default)]
+struct Index {
+    postings: HashMap<String, Vec<Posting>>,
+    length: Vec<usize>, // words per document
+    total: usize,       // words in all of them
+}
+
+impl Index {
+    /// Gives the document the next number.
+    fn add(&mut self, text: &str) {
+        let doc = self.length.len();
+        let terms = analyze(text);
+        self.length.push(terms.len());
+        self.total += terms.len();
+
+        for term in terms {
+            let list = self.postings.entry(term).or_default();
+            match list.last_mut() {
+                // the same word again
+                Some(last) if last.doc == doc => last.count += 1,
+                _ => list.push(Posting { doc, count: 1 }),
+            }
+        }
+    }
+}
+```
+
+```ruby
+# Turns text into terms. (A real one also handles word endings.)
+def analyze(text) = text.downcase.scan(/[[:alnum:]]+/)
+
+class Index
+  attr_reader :postings, :length, :total
+
+  def initialize
+    @postings = Hash.new { |all, term| all[term] = {} }
+    @length = [] # words per document
+    @total = 0   # words in all of them
+  end
+
+  # Gives the document the next number.
+  def add(text)
+    doc = @length.size
+    terms = analyze(text)
+
+    # term => { document => how many times }
+    terms.tally.each { |term, count| @postings[term][doc] = count }
+    @length << terms.size
+    @total += terms.size
+  end
+end
+```
+
+</CodeTabs>
+
+---
+
+## What counts as a word?
+
+Before a text goes in, it's cut into **terms**, by a so-called analyzer. This step decides more about the quality of a search than anything else. The same sentence, with two of the built-in ones:
+
+```text
+The Runners were running in new RUNNING shoes!
+
+standard   the runners were running in new running shoes
+english    runner were run new run shoe
+```
+
+With `english`, a search for "shoe" finds "shoes". With `standard`, it doesn't.
+
+The important part is that **the query goes through the same steps**. It has to, because in the index there's only `shoe`. A surprising number of "why doesn't it find this" problems are exactly that: the two sides were cut differently.
+
+One of them hits nearly everybody once. By default, a string is stored twice: as `text`, cut into terms, and as `keyword`, in one piece. I stored a document with the city `New York` and looked for the exact value:
+
+| Query | Found |
+|---|---|
+| `term` on `city`, for "New York" | 0 |
+| `term` on `city.keyword`, for "New York" | 1 |
+
+The first one looks for a single term `New York`, but the index only has `new` and `york`. Use `text` for searching, `keyword` for filtering, sorting and grouping. And write down the types yourself instead of letting Elasticsearch guess them from the first document.
+
+---
+
+## Which one is best?
+
+Now the score. The formula is called **BM25**, and it has three simple ideas in it:
+
+- **A rare word says more.** If nearly every document has "shoes" and few have "waterproof", then "waterproof" decides.
+- **Repeating a word helps, but less each time.** Ten times "shoes" isn't ten times as much about shoes.
+- **In a short text, a word weighs more.** "Running shoes" is about running shoes. A long article that mentions them once may not be.
+
+<CodeTabs>
+
+```go
+const (
+	k1 = 1.2  // how soon repeating a word stops helping
+	b  = 0.75 // how much a long text counts against a document
+)
+
+// Search returns a score for every document with at least one of the words.
+func (x *Index) Search(query string) map[int]float64 {
+	docs := float64(len(x.Length))
+	average := float64(x.Total) / docs
+	scores := map[int]float64{}
+
+	for _, term := range Analyze(query) { // the same steps as for the text
+		list := x.Postings[term]
+		n := float64(len(list))
+		rarity := math.Log(1 + (docs-n+0.5)/(n+0.5))
+
+		for _, p := range list {
+			count := float64(p.Count)
+			length := float64(x.Length[p.Doc]) / average
+			norm := k1 * (1 - b + b*length)
+			scores[p.Doc] += rarity * count * (k1 + 1) / (count + norm)
+		}
+	}
+	return scores
+}
+```
+
+```ts
+const K1 = 1.2; // how soon repeating a word stops helping
+const B = 0.75; // how much a long text counts against a document
+
+/** Returns a score for every document with at least one of the words. */
+function search(index: Index, query: string): Map<number, number> {
+  const docs = index.length.length;
+  const average = index.total / docs;
+  const scores = new Map<number, number>();
+
+  for (const term of analyze(query)) { // the same steps as for the text
+    const list = index.postings.get(term) ?? [];
+    const n = list.length;
+    const rarity = Math.log(1 + (docs - n + 0.5) / (n + 0.5));
+
+    for (const { doc, count } of list) {
+      const length = index.length[doc]! / average;
+      const norm = K1 * (1 - B + B * length);
+      const score = (rarity * count * (K1 + 1)) / (count + norm);
+      scores.set(doc, (scores.get(doc) ?? 0) + score);
+    }
+  }
+  return scores;
+}
+```
+
+```rust
+const K1: f64 = 1.2; // how soon repeating a word stops helping
+const B: f64 = 0.75; // how much a long text counts against a document
+
+/// Returns a score for every document with at least one of the words.
+fn search(index: &Index, query: &str) -> HashMap<usize, f64> {
+    let docs = index.length.len() as f64;
+    let average = index.total as f64 / docs;
+    let mut scores = HashMap::new();
+
+    // the same steps as for the text
+    for term in analyze(query) {
+        let Some(list) = index.postings.get(&term) else {
+            continue;
+        };
+        let n = list.len() as f64;
+        let rarity = (1.0 + (docs - n + 0.5) / (n + 0.5)).ln();
+
+        for p in list {
+            let count = p.count as f64;
+            let length = index.length[p.doc] as f64 / average;
+            let norm = K1 * (1.0 - B + B * length);
+            let score = rarity * count * (K1 + 1.0) / (count + norm);
+            *scores.entry(p.doc).or_insert(0.0) += score;
+        }
+    }
+    scores
+}
+```
+
+```ruby
+K1 = 1.2  # how soon repeating a word stops helping
+B = 0.75  # how much a long text counts against a document
+
+# Returns a score for every document with at least one of the words.
+def search(index, query)
+  docs = index.length.size
+  average = index.total.fdiv(docs)
+  scores = Hash.new(0.0)
+
+  analyze(query).each do |term| # the same steps as for the text
+    list = index.postings.fetch(term, {})
+    rarity = Math.log(1 + (docs - list.size + 0.5) / (list.size + 0.5))
+
+    list.each do |doc, count|
+      length = index.length[doc] / average
+      norm = K1 * (1 - B + B * length)
+      scores[doc] += rarity * count * (K1 + 1) / (count + norm)
+    end
+  end
+  scores
+end
+```
+
+</CodeTabs>
+
+That's all of it. For my eight documents, the search for "running shoes" gives this, in my version and in Elasticsearch:
+
+| Score | Document |
+|---|---|
+| 1.478 | running shoes |
+| 0.995 | running |
+| 0.892 | red shoes for running in the rain |
+| 0.824 | the best running shoes for running a marathon in wet and cold weather |
+| 0.813 | shoes shoes shoes |
+| 0.707 | shoes |
+
+You can check the ideas in there. "running" is above "shoes", because it's in fewer documents. Saying "shoes" three times helps a little.
+
+And the second place is debatable, isn't it? A document with only *one* of the words beats two that have both. The formula knows nothing about what people want. That's why real search pages add rules on top: all the words must be there, a match in the title counts more, popular products go up. Getting that right is most of the work, and you need real searches from real users for it.
+
+---
+
+## Files that never change
+
+The lists have to be stored compactly, one after another, sorted. You can't insert a document in the middle of that cheaply. So Elasticsearch (or rather Lucene, the library inside it) doesn't. It collects new documents in memory and writes them out as a small, complete index of its own, a **segment**. Once written, a segment is never changed.
+
+```mermaid
+flowchart LR
+  W["New<br/>documents"] --> L["Log on disk<br/>(translog)"]
+  W --> B["Buffer<br/>in memory"]
+  B -->|"refresh,<br/>every second"| S3["Segment 3<br/>small, new"]
+  subgraph S["What a search sees"]
+    direction TB
+    S3
+    S2["Segment 2<br/>small"]
+    S1["Segment 1<br/>big, from many<br/>small ones"]
+  end
+```
+
+A search asks every segment and puts the answers together. In the background, small ones are merged into bigger ones. If you've read the article on [LSM trees](/blog/b-trees-and-lsm-trees), this will look familiar.
+
+There are three consequences that you'll notice from the outside.
+
+**A new document is invisible at first.** It's in the buffer, not in a segment. I saved one and searched for it right away:
+
+```text
+get by id:           found
+search right away:   0 results
+search again:        found after 0.8 to 1.0 s
+```
+
+That second is a setting, `refresh_interval`. It's also why a test that saves something and then searches for it fails now and then. You can ask for `refresh=wait_for` when you save, which waits for the next refresh.
+
+**Don't refresh after every write.** Each one makes a tiny segment, and they all have to be merged again:
+
+| Writing | Documents per second |
+|---|---|
+| one by one, `refresh=true` | 71 |
+| one by one | 159 |
+| in batches of 100 | 13,000 |
+| in batches of 1,000 | **36,000** |
+
+The bigger lesson in there is the batch. "One by one" waits for the disk each time, while a `_bulk` request waits once for all of its documents. For a million of them, that's half a minute instead of almost two hours.
+
+**An update is a delete and an insert.** The old version is marked as deleted, but stays in its file. I changed one number in each of 100,000 documents, and the index went from 42 MB to **84 MB**. After a merge, it was 42 again. It doesn't matter how small the change is, since the whole document is written and analyzed again. A counter that changes with every page view doesn't belong in a search index.
+
+---
+
+## Fast at what?
+
+A million documents, 364 MB, one shard:
+
+| Query | Time | Matches |
+|---|---|---|
+| a word in 947,961 documents | 1 ms | |
+| a word in 631 documents | 0.7 ms | |
+| both of them | 0.9 ms | 601 |
+| the exact phrase of two words | 4 ms | 2,585 |
+| `*asma*`, any part of a word | 4 ms | 11,926 |
+| one typo allowed | 1 ms | 710 |
+
+(If a result says "10,000 or more", that's on purpose. Counting stops there by default, because the best ten can be found without looking at all matches.)
+
+`*asma*` is much better than `LIKE`, since it goes through the different *words*, not the texts. There were only 100,000 of them here, though. Real data has many more, with numbers, typos and names, and a wildcard at the start then gets slow.
+
+How does Postgres do on the same data? It has a full-text search of its own, with an inverted index called GIN:
+
+| | Postgres | Elasticsearch |
+|---|---|---|
+| no index, `LIKE '%gasman%'` | 133 ms | |
+| find a rare word with the index | **0.4 ms** | 0.7 ms |
+| best 10 of 32,000 matches | 205 ms | **0.8 ms** |
+| average price in 50 categories | 72 ms | **21 ms** |
+
+So Postgres is just as good at *finding*. The difference is in *ranking*: it has to fetch and score all 32,000, while Elasticsearch keeps what it needs in the index and skips parts that can't make the top ten. (Storing the processed text in a column of its own would help Postgres here. I didn't.) For a search box on an internal tool, or some ten thousand articles, Postgres is enough, and you've saved yourself a system.
+
+The last row works because of a second structure. For numbers and keywords, Elasticsearch also stores the values **by column**, called doc values. That's what sorting and statistics read. `text` fields don't have it, and grouping by one gets you an error.
+
+---
+
+## Lists inside documents
+
+This one is worth knowing before it bites. A document has a list of variants:
+
+```json
+{ "items": [
+  { "name": "shirt", "size": "S" },
+  { "name": "shoes", "size": "XL" }
+] }
+```
+
+Does it have a *shirt* in size *XL*? No. But the query for `name: shirt` and `size: XL` **finds it**.
+
+An inverted index knows words and documents, nothing in between. What it stores is `items.name: shirt, shoes` and `items.size: S, XL`. Which belonged together is gone. If you declare the field as `nested`, each item is stored as a small hidden document of its own, and the same query correctly finds nothing. It costs more, so use it where the combination matters.
+
+---
+
+## Many servers
+
+An index is split into **shards**, and each of them is a complete Lucene index. A copy of a shard is called a replica, and it can answer searches too. A document's id decides which shard it's in, but a *search* can't know, so it asks all of them:
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant N as Any node
+  participant S1 as Shard 1
+  participant S2 as Shard 2
+  C->>N: search, best 10
+  N->>S1: your best 10?
+  N->>S2: your best 10?
+  S1-->>N: 10 ids with scores
+  S2-->>N: 10 ids with scores
+  N->>N: best 10 of these 20
+  N->>S1: these 6 documents, please
+  N->>S2: and these 4
+  S1-->>N: documents
+  S2-->>N: documents
+  N-->>C: result
+```
+
+**Going to page 1,000 is expensive.** For results 9,991 to 10,000, *each* shard has to send its best 10,000, because all of them could be from the same one. Even with a single shard, it took 6.6 ms instead of 0.8. After 10,000, Elasticsearch refuses. For going through everything, there's `search_after`, which says "continue after this one", the same idea as the cursor in [a timeline](/blog/designing-twitters-home-timeline).
+
+**Scores depend on the shard.** How rare is a word? Each shard answers that from its own documents. I put the same eight documents into three shards, and "shoes shoes shoes" moved from fifth place to second. With many documents, it evens out. In a test with a handful, it's very confusing, so use one shard there.
+
+**More shards don't make a small index faster.** Each search has to visit all of them. Shards of some tens of gigabytes are a common recommendation, and below that, one is fine. You can't simply change the number later without copying the data into a new index.
+
+---
+
+## Can it be your main database?
+
+Elasticsearch has a log, and by default it's synced to disk before a write is confirmed. I wrote for three seconds and killed the process, twice:
+
+| Log | Confirmed | There after the restart |
+|---|---|---|
+| `request`, the default | 531 | **531** |
+| `async`, often recommended for speed | 12,165 | **0** |
+
+So it can be safe, if nobody has changed that setting. `async` syncs every five seconds, and I was faster than that.
+
+It still isn't a good main database. There are no transactions over several documents. There's nothing that says an order must belong to a customer. And you'll want to throw the index away one day, because a new analyzer means indexing everything again. That's only easy if the originals are somewhere else.
+
+So the usual setup is this:
+
+```mermaid
+flowchart TB
+  A["Application"] -->|"writes"| P[("Main database")]
+  P -->|"changes, in order"| Q["Queue or<br/>change log"]
+  Q -->|"in batches"| E[("Elasticsearch")]
+  A -->|"searches"| E
+```
+
+The detail that matters is the arrow in the middle. If the application writes to both itself, one of the writes will fail some day, and the two will differ forever. Take the changes from the database, through an outbox table or its log. The article on [Kafka](/blog/designing-kafka) is about the kind of queue that fits there. And number the versions, so that an old change arriving late can't overwrite a newer one.
+
+---
+
+## Common questions
+
+**How do I change an analyzer?** Make a new index, copy everything into it, and then switch the *alias*, a second name that the application uses. If you use an alias from the first day, nobody will notice.
+
+**How do I do search-as-you-type?** By indexing the beginnings of words as terms of their own, `ru`, `run`, `runn`. Then it's an ordinary lookup. For suggestions, I wrote about [another design](/blog/designing-search-autocomplete).
+
+**Why do people use it for logs?** Logs are only added, never changed, are searched by words and by time, and the newest matter most. That fits segments very well. Old ones are removed by deleting a whole index, which is one quick step. There's more about that in [designing a logging service](/blog/designing-a-logging-service).
+
+**What about vectors, for searching by meaning?** Elasticsearch can do that as well, and many teams combine the two: words for exact names and numbers, vectors for "something like this". It's a different kind of index, and an article of its own.
+
+---
+
+## Looking back
+
+The inverted index is one of those ideas that seem obvious once you've seen them. Do the work once, when the text comes in, and a million documents become one short list.
+
+The rest is the price for keeping those lists fast. They're packed tightly, so they can't be changed. They can't be changed, so there are segments. There are segments, so there's a delay, a merge, and a second copy of a document after a small update. None of it is a flaw. It's one decision, followed to the end.
+
+What the machine can't do for you is the part between `shoes shoes shoes` and what somebody actually wanted. That's still your job.
+
+Next in the series: Cassandra, where every server is equal and you design the tables from the queries.
