@@ -1,0 +1,1075 @@
+---
+title: "Designing a Hotel Reservation System: Never Selling the Last Room Twice"
+excerpt: "Two guests press Book for the last room in the same second. One must get it, the other must hear no, every time, and rooms nobody pays for must come back. A small booking system on one Postgres, the race that sells a room twice, the deadlocks that hide in a correct design, and what they cost when measured."
+publishedAt: 2026-12-26T03:00:00Z
+readingTime: 19
+tags: ["system-design", "concurrency", "postgres", "booking"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+"Design Booking.com" is a common interview question, and it sounds like a question about scale. It mostly isn't. A big booking site has a lot of searches, but the bookings themselves are few, and they all fit in one database.
+
+The hard part is smaller and nastier. Two guests press "Book" for the last Deluxe room in the same second. One of them must get it and the other must be told no, every single time. A phone that loses its answer in a tunnel and sends the request again must not book twice. And rooms that somebody holds but never pays for must go back on sale.
+
+I built a small version to look at exactly that: hotels, room types, a calendar of nights, bookings that hold rooms for 15 minutes, and a job that lets them go. Then I attacked it with threads. This article explains the design, shows where the obvious version breaks, and measures it. Along the way, the attack found a deadlock in my own code that none of the tests had seen.
+
+**The short version:** a booking doesn't take room 304, it takes *one Deluxe room for each night of the stay*. So stock is a counter per room type and night, and a booking is one `UPDATE` that only succeeds where enough is left; if any night is full, the whole transaction is undone. A unique key per press makes retries harmless. An unpaid booking holds its rooms for 15 minutes, then a job gives them back, one booking per transaction. And every transaction takes the nights in date order, because a correct design can still deadlock.
+
+The code samples are trimmed to what matters, with a tab per language. I ran the Go and Rust versions against Postgres on the same scenarios, and they give the same results as the app. The TypeScript tab is only type-checked, against a minimal database client. The Ruby tab is the app's own code, trimmed. The SQL tabs show the same statements as plain SQL.
+
+---
+
+## What it has to do
+
+- List hotels in a city, with their room types.
+- Show which room types are free for a stay, and what the stay costs.
+- Book 1 to 10 rooms of a type, pay for them, or cancel.
+
+And how well:
+
+- **Never sell a room twice,** however many people book at once.
+- **One press, one booking,** even if the request arrives twice.
+- **Unpaid rooms come back** after 15 minutes.
+- **Search may be a little old. A booking may not.**
+
+That last line is the core of the design. Search and booking are two different problems, and they get two different answers: search can come from anywhere, as long as the booking itself checks again.
+
+Left out on purpose: the payment itself (that's the [payment system](/blog/designing-a-payment-system) in this series), accounts, prices that change per night, and room numbers.
+
+---
+
+## The numbers
+
+| | Calculation | Result |
+|---|---|---:|
+| Stock rows | 5,000 hotels × 20 room types × 365 nights | 36.5 million |
+| Size | 36.5M × ~60 bytes, with the index | ~4 GB |
+| Bookings | 100,000 rooms, 70% full, 2 nights each, per day | under 1 per second; perhaps 50/s in a sale |
+| Searches | 100 to 1,000 per booking | ~100/s, thousands in a sale |
+
+This is a small system. One Postgres holds all of it with room to spare. The difficulty isn't size but **many people wanting the same row**: a popular hotel opens bookings for New Year's Eve, and a few thousand people want the same eight nights of the same room type. Adding servers does nothing for that. Every one of those bookings has to change the same counter.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+  G[Guest] -->|search| AV[Availability]
+  G -->|book, with a key per press| BK[Book]
+  PAY[Payment provider] -->|paid| CF[Confirm]
+  EX[Expiry job, every minute] --> LC[Give rooms back]
+  OP[Calendar job, daily] -->|a new night on sale| PG
+  AV -->|one GROUP BY| PG[(Postgres)]
+  BK -->|take the nights and save the booking,<br/>one transaction| PG
+  CF --> PG
+  LC --> PG
+```
+
+There's one database and no cache, queue or lock service. Everything that must be right happens inside a Postgres transaction, because Postgres already has the one thing this problem needs: a lock on a row, and a condition checked after the lock is taken.
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Availability | answer "what's free" with one query | nobody can search, bookings still work |
+| Book | take the nights and save the booking together | nobody can book |
+| Confirm | turn a held booking into a paid one | payments wait, the provider retries |
+| Expiry job | give back rooms that weren't paid in time | nothing is oversold; unpaid rooms stay off sale |
+| Calendar job | put the 365th night on sale, every day | the calendar slowly runs out |
+| Postgres | the stock, the bookings, and every lock | nothing works, which beats booking wrongly |
+
+A booking moves through four states. Every arrow locks the booking first, and moves the rooms in the same transaction, so the status and the stock can't disagree:
+
+```mermaid
+stateDiagram-v2
+  [*] --> pending : booked, rooms held for 15 minutes
+  pending --> confirmed : paid in time
+  pending --> cancelled : guest cancels, rooms back
+  pending --> expired : not paid, rooms back
+  confirmed --> cancelled : guest cancels, rooms back
+```
+
+---
+
+## The API
+
+| Method | Path | Answers |
+|---|---|---|
+| GET | `/v1/hotels?city=` | hotels and their room types |
+| GET | `/v1/hotels/:id/availability?check_in=&check_out=&rooms=` | per room type: rooms left, free or not, total price |
+| POST | `/v1/reservations`, header `Idempotency-Key` | `201` new · `200` the same request again · `409` sold out or key reused · `422` |
+| GET | `/v1/reservations/:id` | the booking |
+| POST | `/v1/reservations/:id/confirm` | paid; again gives the same answer · `409` expired |
+| POST | `/v1/reservations/:id/cancel` | rooms go back; again gives the same answer |
+
+```
+POST /v1/reservations            Idempotency-Key: 6f1c…
+{"room_type_id": 3, "check_in": "2027-01-10",
+ "check_out": "2027-01-12", "rooms": 1,
+ "guest": {"name": "Ana", "email": "ana@example.com"}}
+
+201
+{"id": "0b9e…", "status": "pending", "nights": 2,
+ "total_price": 4800000, "expires_at": "…"}
+```
+
+`check_out` is the morning you leave. The 10th to the 12th is two nights: the 10th and the 11th. Every query below uses that half-open range, `date >= check_in AND date < check_out`, and getting it wrong by one is the most common bug in booking code.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+  direction LR
+  room_types ||--o{ room_inventories : "one row per night"
+  room_types ||--o{ reservations : "booked as"
+  room_types {
+    bigint id PK
+    bigint price_per_night
+    int total_rooms
+  }
+  room_inventories {
+    bigint room_type_id PK
+    date date PK
+    int total
+    int reserved
+  }
+  reservations {
+    date check_in
+    date check_out
+    int rooms
+    bigint total_price
+    string idempotency_key UK
+  }
+```
+
+**Why count rooms per night, and not rooms?** The obvious model has a table of rooms, and looks for one without an overlapping booking. It's harder to query and harder to lock, and it gives the guest a problem nobody asked for: with room 304 free on Friday and room 305 free on Saturday, a stay over both nights looks impossible, until somebody moves a guest. Hotels sell a type and pick the number at check-in, so the model does as well. Stock becomes a number, and a number is easy to protect.
+
+| Rule | What it prevents |
+|---|---|
+| Primary key `(room_type_id, date)` | two counters for one night; and it's the index every query uses |
+| `CHECK (reserved >= 0 AND reserved <= total)` | overbooking and negative stock, even with a bug in the code |
+| `idempotency_key` UNIQUE | two bookings from one press |
+| `total_price` copied into the booking | a later price change altering an old booking |
+| `CHECK` on status and dates | a status that doesn't exist, a stay of zero nights |
+
+Prices are whole rupiah in a `bigint`. Money is never a float.
+
+---
+
+## Never twice
+
+Here's the version that breaks. It's the one most people write first, because it reads like the requirement: look how many are left, and if there's one, take it.
+
+```mermaid
+sequenceDiagram
+  participant A as Ana
+  participant P as Postgres, 1 room left
+  participant B as Budi
+  A->>P: how many are left?
+  B->>P: how many are left?
+  P-->>A: 1
+  P-->>B: 1
+  A->>P: reserve it
+  B->>P: reserve it
+  Note over P: two guests, one room
+```
+
+Both reads happen before either write, so both see one room. Wrapping it in a transaction doesn't help: Postgres's default isolation lets both transactions read the same old value, and both writes succeed.
+
+The version that works puts the question and the change into one statement:
+
+```sql
+UPDATE room_inventories SET reserved = reserved + 1
+ WHERE room_type_id = 3
+   AND date >= '2027-01-10' AND date < '2027-01-12'
+   AND reserved + 1 <= total;
+```
+
+Postgres locks each row it changes. Budi's statement reaches the row Ana just changed and waits for her transaction to finish. Then it checks the condition **again, on the new value**: `1 + 1 <= 1` is false, and his row isn't changed. The code compares the number of changed rows with the number of nights. If one is missing, some night was full or isn't on sale yet, and the transaction is rolled back, which also gives back the nights it did take.
+
+There's one more statement in front of it, which I'll come back to: the nights are locked in date order first.
+
+<CodeTabs>
+
+```go
+var ErrSoldOut = errors.New("sold out")
+
+// Take holds rooms for every night in [checkIn, checkOut), inside the
+// caller's transaction. The check is a conditional UPDATE: Postgres locks
+// each row it changes, so a second booking for the last room waits for
+// the first, then checks the condition again on the new value.
+func Take(ctx context.Context, tx *sql.Tx, roomType int64,
+	checkIn, checkOut time.Time, rooms int) error {
+	// Lock the nights by date first. An UPDATE locks rows in the order it
+	// reads them, which can be the order they lie on disk; two bookings
+	// could then each hold a night the other one wants.
+	_, err := tx.ExecContext(ctx, `
+		SELECT FROM room_inventories
+		 WHERE room_type_id = $1 AND date >= $2 AND date < $3
+		 ORDER BY date FOR UPDATE`, roomType, checkIn, checkOut)
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE room_inventories SET reserved = reserved + $4
+		 WHERE room_type_id = $1 AND date >= $2 AND date < $3
+		   AND reserved + $4 <= total`, roomType, checkIn, checkOut, rooms)
+	if err != nil {
+		return err
+	}
+	updated, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	// Some night was full or not on sale. The caller rolls back, and
+	// that gives back the nights we did take.
+	nights := int64(checkOut.Sub(checkIn).Hours() / 24)
+	if updated != nights {
+		return ErrSoldOut
+	}
+	return nil
+}
+```
+
+```ts
+export class SoldOut extends Error {}
+
+// Holds rooms for every night from checkIn up to checkOut, inside the
+// caller's transaction. The check is a conditional UPDATE: Postgres locks
+// each row it changes, so a second booking for the last room waits for
+// the first, then checks the condition again on the new value.
+export async function take(
+  tx: Client, roomType: number, checkIn: string, checkOut: string,
+  rooms: number,
+): Promise<void> {
+  // Lock the nights by date first. An UPDATE locks rows in the order it
+  // reads them, which can be the order they lie on disk; two bookings
+  // could then each hold a night the other one wants.
+  await tx.query(`
+    SELECT FROM room_inventories
+     WHERE room_type_id = $1 AND date >= $2 AND date < $3
+     ORDER BY date FOR UPDATE`, [roomType, checkIn, checkOut])
+  const { rowCount } = await tx.query(`
+    UPDATE room_inventories SET reserved = reserved + $4
+     WHERE room_type_id = $1 AND date >= $2 AND date < $3
+       AND reserved + $4 <= total`, [roomType, checkIn, checkOut, rooms])
+  // Some night was full or not on sale. The caller rolls back, and that
+  // gives back the nights we did take.
+  if (rowCount !== nightsBetween(checkIn, checkOut)) throw new SoldOut()
+}
+
+const nightsBetween = (checkIn: string, checkOut: string): number =>
+  (Date.parse(checkOut) - Date.parse(checkIn)) / 86_400_000
+```
+
+```rust
+#[derive(Debug)]
+pub enum BookError { SoldOut, KeyReused, Refused(String), Db(sqlx::Error) }
+
+impl From<sqlx::Error> for BookError {
+    fn from(e: sqlx::Error) -> Self { BookError::Db(e) }
+}
+
+/// Holds rooms for every night in `[check_in, check_out)`, inside the
+/// caller's transaction. The check is a conditional UPDATE: Postgres locks
+/// each row it changes, so a second booking for the last room waits for the
+/// first, then checks the condition again on the new value.
+pub async fn take(tx: &mut PgConnection, room_type: i64,
+                  check_in: NaiveDate, check_out: NaiveDate, rooms: i32)
+    -> Result<(), BookError> {
+    // Lock the nights by date first. An UPDATE locks rows in the order it
+    // reads them, which can be the order they lie on disk; two bookings
+    // could then each hold a night the other one wants.
+    sqlx::query("SELECT FROM room_inventories
+                  WHERE room_type_id = $1 AND date >= $2 AND date < $3
+                  ORDER BY date FOR UPDATE")
+        .bind(room_type).bind(check_in).bind(check_out)
+        .execute(&mut *tx).await?;
+    let updated = sqlx::query(
+        "UPDATE room_inventories SET reserved = reserved + $4
+          WHERE room_type_id = $1 AND date >= $2 AND date < $3
+            AND reserved + $4 <= total")
+        .bind(room_type).bind(check_in).bind(check_out).bind(rooms)
+        .execute(&mut *tx).await?
+        .rows_affected();
+    // Some night was full or not on sale. The caller rolls back, and
+    // that gives back the nights we did take.
+    let nights = (check_out - check_in).num_days() as u64;
+    if updated != nights {
+        return Err(BookError::SoldOut);
+    }
+    Ok(())
+}
+```
+
+```ruby
+# Take `rooms` for every night from check_in up to check_out, in ONE
+# conditional UPDATE. Postgres locks each row it changes, so a second
+# booking for the last room waits, then finds reserved = total.
+def self.take!(room_type_id, check_in, check_out, rooms)
+  nights = (check_out - check_in).to_i
+  lock_nights(room_type_id, check_in, check_out)
+  updated = where(room_type_id:, date: check_in...check_out)
+    .where("reserved + :rooms <= total", rooms:)
+    .update_all(["reserved = reserved + ?", rooms])
+  # Some night was full or not on sale. Raising rolls back the caller's
+  # transaction, which also gives back the nights we did take.
+  raise SoldOut unless updated == nights
+end
+
+# An UPDATE locks rows in the order it reads them, which can be the
+# order they lie on disk. Locking by date first gives every booking the
+# same order, so two of them can't each hold what the other wants.
+def self.lock_nights(room_type_id, check_in, check_out)
+  where(room_type_id:, date: check_in...check_out)
+    .order(:date).lock.pluck(:date)
+end
+```
+
+```sql
+-- One row per room type and night: "one Deluxe for the night of the 10th",
+-- not room 304. The number is chosen at check-in.
+CREATE TABLE room_inventories (
+  room_type_id bigint NOT NULL REFERENCES room_types,
+  date         date NOT NULL,
+  total        int NOT NULL,
+  reserved     int NOT NULL DEFAULT 0,
+  PRIMARY KEY (room_type_id, date),
+  -- The last line: even buggy code can't sell a room twice.
+  CHECK (reserved >= 0 AND reserved <= total)
+);
+
+-- Take one room for the 10th and the 11th. First the nights, locked in
+-- date order: an UPDATE locks rows in the order it reads them, and that
+-- can be the order they lie on disk.
+SELECT FROM room_inventories
+ WHERE room_type_id = 3
+   AND date >= '2027-01-10' AND date < '2027-01-12'
+ ORDER BY date FOR UPDATE;
+-- Then the question and the change in one statement.
+UPDATE room_inventories SET reserved = reserved + 1
+ WHERE room_type_id = 3
+   AND date >= '2027-01-10' AND date < '2027-01-12'
+   AND reserved + 1 <= total;
+-- Fewer rows than nights? Some night was full: ROLLBACK.
+
+-- What a search shows: a stay is as free as its fullest night.
+SELECT room_type_id, min(total - reserved) AS rooms_left
+  FROM room_inventories
+ WHERE room_type_id = ANY($1)
+   AND date >= '2027-01-10' AND date < '2027-01-12'
+ GROUP BY room_type_id
+HAVING count(*) = 2; -- every night must be on sale
+```
+
+</CodeTabs>
+
+### Measured: the race
+
+Two hundred guests at once, each booking two nights, for a room type with 10 rooms. In Go and in Rust, the same result every time: 10 booked, 190 told "sold out", and 10 reserved on each of the two nights.
+
+Then the look-then-write version from the diagram, in 20 rounds of 200 guests for 10 rooms:
+
+| | Rounds that oversold | Bookings made, of 200 possible | Errors |
+|---|---:|---:|---:|
+| Look, then write, no `CHECK` | 13 of 20 | 218 | 0 |
+| Look, then write, with the `CHECK` | 0 of 20 | 200 | 31 |
+
+In three runs, the broken version oversold in 13 to 17 of the 20 rounds. With the `CHECK` constraint it never oversold, but 31 guests got a database error instead of a polite "sold out". That's what the `CHECK` is for: it won't make a broken design correct, but it turns a silent oversell into a loud error. I'd keep it even with correct code, as the last line.
+
+The app's own test does the same with 4 threads and real commits. That detail matters: tests normally run inside one transaction that is rolled back at the end, and in there, this race can't happen at all.
+
+### The other ways to do it
+
+| Way | How | When |
+|---|---|---|
+| **Conditional `UPDATE`** (used here) | the condition in the `WHERE` | stock is a number; simplest, shortest lock |
+| Pessimistic lock | `SELECT … FOR UPDATE`, decide in the app, then write | the decision needs more logic than one condition |
+| Optimistic lock | a `version` column, retry if it changed | conflicts are rare |
+| `SERIALIZABLE` | the database detects the conflict; retry | rules across many rows |
+| A lock in Redis | take the lock, then write | rarely: the lock can expire while you still work |
+
+---
+
+## What is free?
+
+A stay is only as free as its fullest night. For the 10th to the 12th, with 5 rooms left on the first night and 1 on the second, the answer is 1. That's one `GROUP BY`, in the SQL tab above:
+
+```sql
+SELECT room_type_id, min(total - reserved) AS rooms_left
+  FROM room_inventories
+ WHERE room_type_id = ANY($1)
+   AND date >= '2027-01-10' AND date < '2027-01-12'
+ GROUP BY room_type_id
+HAVING count(*) = 2; -- every night must be on sale
+```
+
+The `HAVING` is easy to forget. Without it, a stay that runs past the end of the calendar looks free, because the missing night has no row to say no.
+
+The answer is a hint, not a promise. Between the search and the press of the button, somebody else can take the room, and that's fine: the booking checks again. This is what lets search scale separately later, from a replica or a cache, with answers a few seconds old.
+
+---
+
+## The same request twice
+
+A phone sends the booking, the answer gets lost in a tunnel, and the phone sends it again. Or the guest presses the button twice. The client makes one random key per *intent*, and sends it with every try:
+
+- Key seen before, same stay: return the first booking, `200`.
+- Key seen before, different dates or rooms: `409`. That's a bug in the client, and quietly returning the old booking would confuse somebody.
+- Key not seen yet: book.
+
+The hard case is the third one, twice at the same moment. Both requests look for the key, both find nothing, and both try to book:
+
+```mermaid
+sequenceDiagram
+  participant A as Click 1
+  participant P as Postgres, 1 room left
+  participant B as Click 2
+  A->>P: key seen? no
+  B->>P: key seen? no
+  A->>P: take the last room, insert booking
+  B->>P: take the last room
+  Note over B: waits for Click 1
+  A->>P: commit
+  P-->>B: no room left: sold out?
+  B->>P: key seen? yes, return that booking
+```
+
+The unique index on the key makes sure only one booking is ever inserted. But look at what the second click hits first: not the unique index, but the empty room, because the first click took it. The first version of my code answered that with `409 sold out`. The guest would see "sold out" and go and book another hotel, while holding a booking here.
+
+So both failures, the unique index and "sold out", end the same way: look once more whether our own key has won in the meantime.
+
+<CodeTabs>
+
+```go
+// Book returns the reservation's id and whether it is new. The client
+// makes one random key per intent, and sends it with every try.
+func Book(ctx context.Context, db *sql.DB, key string, r Request) (
+	id string, created bool, err error) {
+	if id, err = replay(ctx, db, key, r); id != "" || err != nil {
+		return id, false, err // a retry: the first result again
+	}
+	err = inTx(ctx, db, func(tx *sql.Tx) error {
+		if err := Take(ctx, tx, r.RoomType, r.CheckIn, r.CheckOut,
+			r.Rooms); err != nil {
+			return err
+		}
+		// The price is fixed now: a later change doesn't touch it.
+		return tx.QueryRowContext(ctx, `
+			INSERT INTO reservations (room_type_id, check_in, check_out,
+			  rooms, total_price, idempotency_key, expires_at)
+			SELECT id, $2, $3, $4::int,
+			       price_per_night * ($3::date - $2::date) * $4, $5,
+			       now() + interval '15 minutes'
+			  FROM room_types WHERE id = $1
+			RETURNING id`, r.RoomType, r.CheckIn, r.CheckOut, r.Rooms,
+			key).Scan(&id)
+	})
+	var pgErr *pq.Error
+	switch {
+	case errors.As(err, &pgErr) && pgErr.Code == "23505":
+		// The same request, sent twice at once: the other one won.
+		id, err = replay(ctx, db, key, r)
+		return id, false, err
+	case errors.Is(err, ErrSoldOut):
+		// Maybe to ourselves: the other half of a double click may
+		// have taken the last room.
+		if id, _ = replay(ctx, db, key, r); id != "" {
+			return id, false, nil
+		}
+	}
+	return id, err == nil, err
+}
+
+// replay finds an earlier booking with this key.
+func replay(ctx context.Context, db *sql.DB, key string, r Request) (
+	string, error) {
+	var id string
+	var same bool
+	err := db.QueryRowContext(ctx, `
+		SELECT id, (room_type_id, check_in, check_out, rooms)
+		         = ($2, $3::date, $4::date, $5)
+		  FROM reservations WHERE idempotency_key = $1`,
+		key, r.RoomType, r.CheckIn, r.CheckOut, r.Rooms).Scan(&id, &same)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", nil
+	case err != nil:
+		return "", err
+	case !same:
+		return "", ErrKeyReused // a bug in the client: say so
+	}
+	return id, nil
+}
+```
+
+```ts
+// Returns the reservation's id and whether it is new. The client makes
+// one random key per intent, and sends it with every try.
+export async function book(
+  db: Pool, key: string, r: Request,
+): Promise<{ id: string; created: boolean }> {
+  const first = await replay(db, key, r)
+  if (first) return { id: first, created: false } // a retry
+
+  try {
+    const id = await inTransaction(db, async (tx) => {
+      await take(tx, r.roomType, r.checkIn, r.checkOut, r.rooms)
+      // The price is fixed now: a later change doesn't touch it.
+      const { rows } = await tx.query<{ id: string }>(`
+        INSERT INTO reservations (room_type_id, check_in, check_out,
+          rooms, total_price, idempotency_key, expires_at)
+        SELECT id, $2, $3, $4::int,
+               price_per_night * ($3::date - $2::date) * $4, $5,
+               now() + interval '15 minutes'
+          FROM room_types WHERE id = $1
+        RETURNING id`, [r.roomType, r.checkIn, r.checkOut, r.rooms, key])
+      return rows[0].id
+    })
+    return { id, created: true }
+  } catch (e) {
+    // The same request, sent twice at once: the other one won. Or a
+    // double click took the last room from itself.
+    const unique = (e as { code?: string }).code === '23505'
+    if (unique || e instanceof SoldOut) {
+      const id = await replay(db, key, r)
+      if (id) return { id, created: false }
+    }
+    throw e
+  }
+}
+
+// An earlier booking with this key, or null.
+async function replay(db: Pool, key: string, r: Request) {
+  const { rows } = await db.query<{ id: string; same: boolean }>(`
+    SELECT id, (room_type_id, check_in, check_out, rooms)
+             = ($2, $3::date, $4::date, $5) AS same
+      FROM reservations WHERE idempotency_key = $1`,
+    [key, r.roomType, r.checkIn, r.checkOut, r.rooms])
+  if (rows.length === 0) return null
+  if (!rows[0].same) throw new KeyReused() // a bug in the client
+  return rows[0].id
+}
+```
+
+```rust
+/// Returns the reservation's id and whether it is new. The client makes
+/// one random key per intent, and sends it with every try.
+pub async fn book(db: &PgPool, key: &str, r: &Request)
+    -> Result<(String, bool), BookError> {
+    if let Some(id) = replay(db, key, r).await? {
+        return Ok((id, false)); // a retry: the first result again
+    }
+    let attempt = async {
+        let mut tx = db.begin().await?;
+        take(&mut tx, r.room_type, r.check_in, r.check_out, r.rooms).await?;
+        // The price is fixed now: a later change doesn't touch it.
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO reservations (room_type_id, check_in, check_out,
+               rooms, total_price, idempotency_key, expires_at)
+             SELECT id, $2, $3, $4::int,
+                    price_per_night * ($3 - $2) * $4, $5,
+                    now() + interval '15 minutes'
+               FROM room_types WHERE id = $1
+             RETURNING id::text")
+            .bind(r.room_type).bind(r.check_in).bind(r.check_out)
+            .bind(r.rooms).bind(key)
+            .fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok::<_, BookError>(id)
+    };
+    match attempt.await {
+        Ok(id) => Ok((id, true)),
+        // The same request, sent twice at once: the other one won. Or a
+        // double click took the last room from itself.
+        Err(e) if is_unique(&e) || matches!(e, BookError::SoldOut) => {
+            match replay(db, key, r).await? {
+                Some(id) => Ok((id, false)),
+                None => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn is_unique(e: &BookError) -> bool {
+    matches!(e, BookError::Db(sqlx::Error::Database(d))
+                if d.code().as_deref() == Some("23505"))
+}
+
+/// An earlier booking with this key, if there is one.
+async fn replay(db: &PgPool, key: &str, r: &Request)
+    -> Result<Option<String>, BookError> {
+    let found: Option<(String, bool)> = sqlx::query_as(
+        "SELECT id::text, (room_type_id, check_in, check_out, rooms)
+                          = ($2, $3, $4, $5)
+           FROM reservations WHERE idempotency_key = $1")
+        .bind(key).bind(r.room_type).bind(r.check_in).bind(r.check_out)
+        .bind(r.rooms)
+        .fetch_optional(db).await?;
+    match found {
+        Some((_, false)) => Err(BookError::KeyReused), // a client bug
+        other => Ok(other.map(|(id, _)| id)),
+    }
+}
+```
+
+```ruby
+# Returns [reservation, created?]. The client makes one random key per
+# intent, and sends it with every try.
+def book(key, room_type, check_in, check_out, rooms)
+  # Seen this key? Then this is a retry: the first result again.
+  replay = lambda do
+    old = Reservation.find_by(idempotency_key: key) or next
+    same = [old.room_type_id, old.check_in, old.check_out, old.rooms] ==
+           [room_type.id, check_in, check_out, rooms]
+    raise KeyReused unless same # a bug in the client: say so
+
+    [old, false]
+  end
+  first = replay.call and return first
+
+  reservation = Reservation.new(
+    room_type:, check_in:, check_out:, rooms:, idempotency_key: key,
+    status: "pending", expires_at: 15.minutes.from_now,
+    # The price is fixed now: a later change doesn't touch this booking.
+    total_price: room_type.price_per_night *
+                 (check_out - check_in).to_i * rooms
+  )
+  Reservation.transaction do
+    RoomInventory.take!(room_type.id, check_in, check_out, rooms)
+    reservation.save!
+  end
+  [reservation, true]
+rescue ActiveRecord::RecordNotUnique
+  replay.call # the same request, sent twice at once: the other one won
+rescue RoomInventory::SoldOut
+  # Maybe to ourselves: the other half of a double click may have
+  # taken the last room.
+  replay.call || raise
+end
+```
+
+```sql
+CREATE TABLE reservations (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  room_type_id    bigint NOT NULL REFERENCES room_types,
+  check_in        date NOT NULL,
+  check_out       date NOT NULL, -- the morning you leave
+  rooms           int NOT NULL,
+  total_price     bigint NOT NULL, -- fixed when booked, whole rupiah
+  status          text NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending', 'confirmed',
+                                    'cancelled', 'expired')),
+  idempotency_key text NOT NULL UNIQUE, -- two presses, one booking
+  expires_at      timestamptz,          -- when unpaid rooms go back
+  CHECK (check_out > check_in AND rooms > 0)
+);
+
+-- A booking: the nights and the reservation, together or not at all.
+BEGIN;
+UPDATE room_inventories SET reserved = reserved + 1
+ WHERE room_type_id = 3
+   AND date >= '2027-01-10' AND date < '2027-01-12'
+   AND reserved + 1 <= total; -- 2 rows, or ROLLBACK
+INSERT INTO reservations (room_type_id, check_in, check_out, rooms,
+                          total_price, idempotency_key, expires_at)
+VALUES (3, '2027-01-10', '2027-01-12', 1, 4800000, '6f1c…',
+        now() + interval '15 minutes');
+-- The key was used already? 23505: ROLLBACK, and return that booking.
+COMMIT;
+```
+
+</CodeTabs>
+
+### Measured: double clicks
+
+A hundred times: one room left, two requests with the same key at the same moment. Every time, both got the same booking id, and exactly one of them was marked as new. The same key with different dates got "key reused". Go and Rust agree.
+
+---
+
+## Holding and letting go
+
+Paying takes minutes: the guest types a card number, the bank sends a code. A database transaction can't stay open that long, because it would block everybody who wants those nights. So the booking is saved at once as `pending`, with the time at which it ends, and the rooms are taken right then. Nobody pays for a room that's gone.
+
+The price is that a guest who walks away holds rooms for 15 minutes. A job runs every minute and gives them back.
+
+**Payment and expiry can meet.** At 14 minutes 59.9 seconds, the payment arrives and the job starts. Both lock the booking row, so one waits for the other and then sees the new status. If the payment won, the job leaves it alone. If the job won, the payment gets `409`, and has to be refunded:
+
+```mermaid
+sequenceDiagram
+  participant Pay as Payment
+  participant P as Postgres
+  participant J as Expiry job
+  J->>P: lock booking (pending, too late)
+  Pay->>P: lock booking
+  Note over Pay: waits for the job
+  J->>P: rooms back, status expired, commit
+  P-->>Pay: status is expired
+  Note over Pay: 409, refund it
+```
+
+Two details make this hold:
+
+- **Confirm checks the time itself.** It doesn't trust the job to have run. A booking past its time is expired by confirm, so the answer doesn't depend on when the job last woke up.
+- **The refusal comes after the commit.** My first version expired the booking and then raised an error, in the same transaction. The error rolled back the expiry, and the rooms stayed held forever. Now confirm commits the expiry first, and only then says no.
+
+The job takes one booking per transaction, with `FOR UPDATE SKIP LOCKED`: several workers can share the work without waiting for each other, and a booking that a payment is holding right now is simply passed over until next time.
+
+<CodeTabs>
+
+```go
+// Confirm is called when the payment arrives. Payment messages repeat,
+// so it must be safe to call twice.
+func Confirm(ctx context.Context, db *sql.DB, id string) error {
+	var status string
+	err := inTx(ctx, db, func(tx *sql.Tx) error {
+		var late bool
+		// The job waits for us here, or we for it.
+		err := tx.QueryRowContext(ctx, `
+			SELECT status, coalesce(expires_at <= now(), false)
+			  FROM reservations WHERE id = $1 FOR UPDATE`, id).
+			Scan(&status, &late)
+		if err != nil || status != "pending" {
+			return err
+		}
+		if late { // too late, whether the job ran or not
+			status = "expired"
+			return expire(ctx, tx, id)
+		}
+		status = "confirmed"
+		_, err = tx.ExecContext(ctx, `UPDATE reservations
+			SET status = 'confirmed', expires_at = NULL WHERE id = $1`, id)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	// Refused only AFTER the commit: the expiry above must stay.
+	if status != "confirmed" {
+		return fmt.Errorf("reservation is %s", status)
+	}
+	return nil
+}
+
+// ExpireAll runs every minute: one booking per transaction, never a
+// batch. SKIP LOCKED lets several workers share the work.
+func ExpireAll(ctx context.Context, db *sql.DB) error {
+	for {
+		found := false
+		err := inTx(ctx, db, func(tx *sql.Tx) error {
+			var id string
+			err := tx.QueryRowContext(ctx, `
+				SELECT id FROM reservations
+				 WHERE status = 'pending' AND expires_at <= now()
+				 ORDER BY expires_at LIMIT 1
+				   FOR UPDATE SKIP LOCKED`).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			found = true
+			return expire(ctx, tx, id) // rooms back, status expired
+		})
+		if err != nil || !found {
+			return err
+		}
+	}
+}
+```
+
+```ts
+// Called when the payment arrives. Payment messages repeat, so it must
+// be safe to call twice.
+export async function confirm(db: Pool, id: string): Promise<void> {
+  const status = await inTransaction(db, async (tx) => {
+    // The job waits for us here, or we for it.
+    const { rows } = await tx.query<{ status: string; late: boolean }>(`
+      SELECT status, coalesce(expires_at <= now(), false) AS late
+        FROM reservations WHERE id = $1 FOR UPDATE`, [id])
+    const { status, late } = rows[0]
+    if (status !== 'pending') return status
+    if (late) { // too late, whether the job ran or not
+      await expire(tx, id)
+      return 'expired'
+    }
+    await tx.query(`UPDATE reservations
+      SET status = 'confirmed', expires_at = NULL WHERE id = $1`, [id])
+    return 'confirmed'
+  })
+  // Refused only AFTER the commit: the expiry above must stay.
+  if (status !== 'confirmed') throw new Error(`reservation is ${status}`)
+}
+
+// Every minute: one booking per transaction, never a batch. SKIP LOCKED
+// lets several workers share the work.
+export async function expireAll(db: Pool): Promise<void> {
+  for (;;) {
+    const found = await inTransaction(db, async (tx) => {
+      const { rows } = await tx.query<{ id: string }>(`
+        SELECT id FROM reservations
+         WHERE status = 'pending' AND expires_at <= now()
+         ORDER BY expires_at LIMIT 1 FOR UPDATE SKIP LOCKED`)
+      if (rows.length === 0) return false
+      await expire(tx, rows[0].id) // rooms back, status expired
+      return true
+    })
+    if (!found) return
+  }
+}
+```
+
+```rust
+/// Called when the payment arrives. Payment messages repeat, so it must
+/// be safe to call twice.
+pub async fn confirm(db: &PgPool, id: &str) -> Result<(), BookError> {
+    let mut tx = db.begin().await?;
+    // The job waits for us here, or we for it.
+    let (mut status, late): (String, bool) = sqlx::query_as(
+        "SELECT status, coalesce(expires_at <= now(), false)
+           FROM reservations WHERE id = $1::uuid FOR UPDATE")
+        .bind(id).fetch_one(&mut *tx).await?;
+    if status == "pending" && late {
+        expire(&mut tx, id).await?; // too late, whether the job ran or not
+        status = "expired".into();
+    } else if status == "pending" {
+        sqlx::query("UPDATE reservations SET status = 'confirmed',
+                       expires_at = NULL WHERE id = $1::uuid")
+            .bind(id).execute(&mut *tx).await?;
+        status = "confirmed".into();
+    }
+    tx.commit().await?;
+    // Refused only AFTER the commit: the expiry above must stay.
+    match status.as_str() {
+        "confirmed" => Ok(()),
+        _ => Err(BookError::Refused(status)),
+    }
+}
+
+/// Every minute: one booking per transaction, never a batch. SKIP LOCKED
+/// lets several workers share the work.
+pub async fn expire_all(db: &PgPool) -> Result<(), BookError> {
+    loop {
+        let mut tx = db.begin().await?;
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT id::text FROM reservations
+              WHERE status = 'pending' AND expires_at <= now()
+              ORDER BY expires_at LIMIT 1 FOR UPDATE SKIP LOCKED")
+            .fetch_optional(&mut *tx).await?;
+        let Some(id) = id else { return Ok(()) };
+        expire(&mut tx, &id).await?; // rooms back, status expired
+        tx.commit().await?;
+    }
+}
+```
+
+```ruby
+# Called when the payment arrives. Payment messages repeat, so it must
+# be safe to call twice.
+def confirm!(reservation)
+  reservation.with_lock do # SELECT … FOR UPDATE: the job waits, or we do
+    if reservation.status == "pending" &&
+       reservation.expires_at <= Time.current
+      expire_now(reservation) # too late, whether the job ran or not
+    end
+    if reservation.status == "pending"
+      reservation.update!(status: "confirmed", expires_at: nil)
+    end
+  end
+  # Raise only AFTER the transaction. Raising inside it would undo the
+  # expiry above, and keep the rooms held forever.
+  refuse(reservation) unless reservation.status == "confirmed"
+  reservation
+end
+
+# The job, every minute: one booking per transaction, never a batch.
+def expire_all
+  loop do
+    done = Reservation.transaction do
+      Reservation.where(status: "pending", expires_at: ..Time.current)
+                 .order(:expires_at).lock("FOR UPDATE SKIP LOCKED").first
+                 &.tap { expire_now(it) } # rooms back, status expired
+    end
+    break unless done
+  end
+end
+```
+
+```sql
+-- The payment arrived: lock the booking, so the expiry job can't
+-- decide at the same moment.
+BEGIN;
+SELECT status, coalesce(expires_at <= now(), false) AS late
+  FROM reservations WHERE id = $1 FOR UPDATE;
+-- pending and not late:
+UPDATE reservations SET status = 'confirmed', expires_at = NULL
+ WHERE id = $1;
+COMMIT;
+
+-- The expiry job, one booking per transaction. SKIP LOCKED: a booking
+-- another worker (or a payment) holds is simply passed over.
+BEGIN;
+SELECT id, room_type_id, check_in, check_out, rooms
+  FROM reservations
+ WHERE status = 'pending' AND expires_at <= now()
+ ORDER BY expires_at LIMIT 1
+   FOR UPDATE SKIP LOCKED;
+UPDATE room_inventories SET reserved = reserved - $rooms
+ WHERE room_type_id = $type AND date >= $in AND date < $out;
+UPDATE reservations SET status = 'expired', expires_at = NULL
+ WHERE id = $id;
+COMMIT;
+```
+
+</CodeTabs>
+
+### Measured: a late payment against the job
+
+A hundred times: a booking one second past its time, confirmed at the same moment as the job runs. Every time the result was consistent: status expired, the payment refused, and zero rooms still held. Confirming a paid booking twice gave the same success twice.
+
+---
+
+## Two deadlocks in a correct design
+
+Everything so far is correct: no oversell, no double booking, no lost rooms. It can still fail, because each transaction locks several rows, and two transactions that lock rows in different orders can each wait for the other forever. Postgres notices after a second (`deadlock_timeout`) and kills one of them. The guest gets an error.
+
+### The job and a guest
+
+The expiry job used to give back a hundred bookings in one transaction. Say it gave back the nights 12 and 13 for one booking, and then wanted 10 and 11 for the next. Meanwhile, a guest booking the 10th to the 14th had locked 10 and 11, and wanted 12 next:
+
+```mermaid
+sequenceDiagram
+  participant J as Job, one big transaction
+  participant P as Postgres
+  participant G as Guest, 10 to 14 Jan
+  J->>P: give back 12, 13 (locked)
+  G->>P: take 10, 11 (locked), now 12
+  Note over G: waits for the job
+  J->>P: give back 10, 11
+  Note over J: waits for the guest
+  P-->>G: ERROR: deadlock detected
+```
+
+The fix is to hold one booking at a time: each expiry gets its own transaction, so the job never holds one stay while asking for another.
+
+### Two guests, the same week
+
+This one I didn't know about until the measurements for this article. The conditional `UPDATE` locks the nights in the order it *reads* them. I'd assumed that was date order, because the primary key is `(room_type_id, date)` and the index is sorted that way.
+
+It isn't, necessarily. When Postgres has statistics on the table (autovacuum collects them on its own) and the range is small, it often reads the rows with a sequential or bitmap scan: in the order they lie on disk. And in Postgres every update writes a new copy of the row, often in a different place. After a few bookings, the nights of one week lie in no particular order, and two bookings of the same week can each lock a night that the other one wants.
+
+The app's tests never saw this. A test database is created fresh, has no statistics, and Postgres then guesses that the index is best, which happens to be in date order. When I ran `ANALYZE` in a test and had 4 threads book the same 7-night stay 40 times each, it failed with `ActiveRecord::Deadlocked` three times out of three.
+
+The fix is the extra statement in `take` above: lock the nights `ORDER BY date FOR UPDATE` first. Every transaction then takes them in the same order, and nobody can hold a later night while waiting for an earlier one. The test passed five times out of five afterwards, and the fix went into the app.
+
+### Measured: what lock order costs
+
+Sixteen clients booking the same room type for three seconds, with the same stay each time, so that they all want the same rows:
+
+| Stay | No order: bookings/s | Deadlocks | Date order: bookings/s | Deadlocks |
+|---|---:|---:|---:|---:|
+| 1 night | 9,893 | 0 | 6,088 | 0 |
+| 7 nights | 13 | 10 of 51 | 4,968 | 0 |
+| 30 nights | 16 | 14 of 64 | 2,214 | 0 |
+
+This measures only the taking of the nights, without inserting the booking, on my laptop. Two things stand out.
+
+The extra statement costs something: a one-night stay can't deadlock with itself, and there the ordered version is a third slower, because it's one more round trip. You could skip the lock for one-night stays.
+
+But without an order, a week-long stay doesn't get a little slower, it collapses: from about 5,000 bookings a second to 13. One in five tries ended in a deadlock, and every deadlock takes a full second to be found, while everyone behind it waits. This is exactly the New Year's Eve situation from the numbers section.
+
+And the job, giving back 40 expired stays while 20 guests book overlapping six-night stays, 30 rounds: 47 deadlocks with one big transaction (62 in another run), none with one booking per transaction.
+
+The rule behind both fixes is old and boring: **take locks in one order, or hold one at a time.**
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Two guests, the last room | the condition is in the `UPDATE`, checked after the row lock |
+| A bug that oversells anyway | `CHECK (reserved <= total)` turns it into an error |
+| One night of the stay is full | fewer rows changed than nights: roll everything back |
+| A stay past the end of the calendar | `HAVING count(*) = nights`, and the same count in `take` |
+| The same press, twice | a unique key; on conflict, return the winner |
+| "Sold out" to the guest who got it | look for the key again before saying no |
+| Payment and expiry at once | both lock the booking row first |
+| Confirm on a booking past its time | it expires it, commits, and only then refuses |
+| The job against a guest | one booking per transaction, `SKIP LOCKED` |
+| Two guests, overlapping stays | nights are locked in date order |
+| A price change after booking | the total is copied into the booking |
+
+---
+
+## When things break
+
+| Broken | Effect |
+|---|---|
+| The app dies during a booking | the transaction is undone: no rooms taken, no booking |
+| It dies after the commit, before the answer | the client repeats with the same key and gets its booking |
+| The expiry job doesn't run | nothing is oversold; unpaid rooms stay off sale, and confirm still refuses late payments |
+| The payment arrives twice | the second does nothing |
+| The payment arrives too late | `409`: refund it |
+| Postgres is down | nobody can book, which is better than booking wrongly |
+
+One thing that looks like a bug and isn't: until the job has run, an expired booking still counts as reserved, so for up to a minute a room looks taken when it isn't.
+
+What I'd watch in production:
+
+- **Deadlocks and lock waits** on `room_inventories`. A deadlock here means some code path takes the nights in a different order.
+- **`409` sold-out answers per room type.** A burst on one hotel is the New Year's Eve case, and the moment to think about a waiting room.
+- **Pending bookings older than 16 minutes.** If they pile up, the job isn't running.
+- **Late payments refunded.** If that's not rare, 15 minutes is too short.
+
+---
+
+## Scaling further
+
+1. **Search from a replica or a cache.** Its answers may be seconds old. Some guests will then get "sold out" at the very end. That's acceptable; two guests in one bed aren't.
+2. **Shard by hotel.** No booking spans two hotels, so every transaction stays on one shard and nothing here changes. Search across hotels needs its own index. And a trip that books two hotels is a [distributed transaction](/blog/designing-distributed-transactions); a saga fits it well, since a hotel booking can be cancelled.
+3. **A search engine** for "hotels near the beach with a pool, free next weekend", fed from the booking events.
+4. **A waiting room** for the opening of a holiday weekend: let in as many people as the hot rows can take, and queue the rest. The [ticket sale](/blog/designing-a-ticket-sale) in this series does exactly that.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Count per night | one simple condition, no puzzle with room numbers | a stay of 30 nights locks 30 rows |
+| Rooms taken before payment | nobody pays for a room that's gone | rooms blocked for 15 minutes by people who walk away |
+| Everything in one Postgres | transactions do the hard part | that Postgres is the ceiling |
+| `CHECK` in the database as well | a bug becomes an error, not an oversell | the rule lives in two places |
+| Nights locked in date order | no deadlocks between stays | one more round trip per booking |
+
+Real hotels often sell more rooms than they have, because some guests never show up. That's `reserved <= total * 1.1`, in the `UPDATE` and in the `CHECK`, and a plan for the evening when everybody does come.
+
+---
+
+## Questions you might get
+
+**Why not a lock in Redis?** The stock is in Postgres, and Postgres already locks the row. A second lock somewhere else can expire while the first server is still working, and then you need the condition in the `UPDATE` anyway.
+
+**What if a guest books two room types at once?** One transaction, and take the types in the order of their ids, then the nights in date order, or two such guests can deadlock. If one type is full, all of it is undone.
+
+**The payment went through, but our server was down?** The payment provider repeats its message until we answer. As a second net, check open bookings against the provider's list before expiring them.
+
+**How do you change the dates of a booking?** Take the new nights and give back the old ones in one transaction. Nights that are in both stay as they are; giving them back first could lose a room you already had.
+
+**Why not `SERIALIZABLE` and be done with it?** It works, and Postgres's version is good. But on a hot room type many transactions would be told to retry, and a retry is a full round trip. The conditional `UPDATE` waits a few milliseconds instead.
+
+**How do you test "never"?** With threads and real commits, and with statistics on the tables, so the planner behaves like it would in production. And with the `CHECK`: it turns a race you missed into an error you'll see.
+
+---
+
+## Looking back
+
+The whole design fits on an index card: count nights, take them in one conditional `UPDATE`, one key per press, hold for 15 minutes. That's what makes this a good interview question. The design is easy to say, and the interesting part is everything that goes wrong between two transactions that are each correct on their own.
+
+What surprised me was the second deadlock. The design was right, the tests were green, and the thing that broke it was the query planner choosing a different path once it knew how big the table was. A test database isn't a production database just because it has the same schema. Concurrency tests need statistics too, and any transaction that touches more than one row needs an order for them.
