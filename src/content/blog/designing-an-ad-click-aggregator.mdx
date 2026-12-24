@@ -1,0 +1,971 @@
+---
+title: "Designing an Ad Click Aggregator: Exactly Once, Without Distributed Transactions"
+excerpt: "Count a billion ad clicks a day, per ad and per minute, for dashboards that are seconds behind and invoices that must be exact. Clicks arrive late, twice, or out of order, and any process can die or freeze. A pipeline built and attacked on a laptop: the log position stored with the counts, fencing for workers that only seemed dead, watermarks, and a slow second path that corrects the fast one."
+publishedAt: 2026-12-26T05:00:00Z
+readingTime: 20
+tags: ["system-design", "streaming", "postgres", "redis"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+An advertiser pays for every click on their ad. So the number you show them has to be right: not one click counted twice, not one missing. At the same time they want a dashboard that's a few seconds behind, not a report tomorrow morning. And the clicks don't make it easy. They come from phones that were offline for an hour, from browsers that retry after a timeout, from clocks that are a year off. And the machines counting them die, or worse, freeze for ten seconds and then carry on as if nothing happened.
+
+"Design an ad click aggregator" is a common interview question because it packs most of stream processing into one problem: exactly-once counting, event time versus arrival time, late data, and checking your own numbers afterwards.
+
+I built a small version: an API that takes clicks, a log split into 8 partitions, workers that count, a second worker that archives every raw click, and a job that counts again from the archive and corrects the fast numbers. Then I ran it under load and killed parts of it while it worked. This article walks through the design, the four ideas it rests on, and what the measurements showed.
+
+**The short version:** each click gets an id from the browser and is appended to a log, once, by a script that checks and appends in one step. Workers read the log, add up a thousand clicks in memory, and write the sums **and their position in the log** in one database transaction, so a crash anywhere leads to counting each click exactly once. A worker that froze and woke up is stopped by a fence: its commit only matches if the position is still where it was. Clicks count in the minute they happened, and a watermark decides when a minute is final. And a slow second path counts again from the raw clicks, and adds the difference.
+
+The code samples are trimmed to what matters, with a tab per language. I ran the Go, TypeScript and Rust versions of the counting and recounting, and the Ruby counting, on the same 6,000 clicks, and they produce the same sums, byte for byte. The commit code ran against Postgres in Go and Rust; in TypeScript it's only type-checked, against a minimal database client. The Ruby tab is the app's own code, trimmed. The SQL tabs show the same statements as plain SQL.
+
+---
+
+## What it has to do
+
+- Take clicks from browsers and apps, in batches, and answer for each one.
+- Show clicks per ad, per minute and per country, a few seconds behind.
+- Show the most clicked ads of the last few minutes.
+- Say which numbers are final and which may still grow.
+- Count again from the raw data, and correct.
+
+And how well:
+
+- **Exact.** Not one click twice, not one missing.
+- **Any process may die or freeze** at any moment.
+- **One ad may get half of all clicks.**
+- **Clicks may be late,** and phones' clocks may be wrong.
+
+Left out on purpose: finding fake clicks, billing, and impressions (the same pipeline with a hundred times the volume).
+
+---
+
+## The numbers
+
+A billion clicks a day, over two million ads:
+
+| | Calculation | Result |
+|---|---|---:|
+| Clicks | 1 billion / 86,400 s | ~12,000/s, ~50,000/s at peak |
+| Log | 12,000/s × 150 bytes | 2 MB/s, 155 GB a day |
+| Click ids remembered for 24 hours | 1 billion × ~109 bytes in Redis | **~110 GB** |
+| Rows, one per click | | 1 billion a day |
+| Rows, added up per ad, minute and country | | perhaps 100 million a day |
+| Dashboard reads | some thousand dashboards, every few seconds | small |
+
+Two things follow. First, no database takes 50,000 single-row inserts a second for long, but it easily takes 50 transactions a second that each stand for a thousand clicks. So clicks go to a log first, and only sums go to the database. Second, the expensive part isn't counting, it's *remembering*. Knowing which click ids you've already seen costs more memory than everything else together, which is why that memory is limited to a day, and why there is a second path to repair what comes later.
+
+The 109 bytes is measured: 200,000 keys in the same shape as the app's, with a 24-hour expiry, took 109 bytes each in Redis.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+  API[Clicks from browsers and apps<br/>API: check, dedup, append] --> LOG[(Log: 8 partitions by click id)]
+  LOG --> AG[Aggregators]
+  LOG --> AR[Archiver]
+  AR --> F[(Archive files)]
+  F --> RC[Reconcile: add the difference]
+  AG -->|sums + position, one transaction| PG[(Postgres: ad x minute x country)]
+  RC --> PG
+```
+
+Dashboards read from Postgres. Here the log is Redis Streams and the archive is files of JSON lines; in production they'd be Kafka and Parquet on S3. The shape stays the same.
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| API | check a click, remember its id, append it | clients keep their clicks and send again |
+| Log | keep clicks in order until both readers are done | nothing is accepted, and nothing is lost |
+| Aggregators | add up clicks, write sums with their position | partitions wait a few seconds, then another worker goes on |
+| Archiver | copy every raw click to files | counting goes on; after a while the log fills up and the API says "later" |
+| Postgres | the sums, and where each partition stopped | clicks wait in the log |
+| Reconcile | count again from the files, and correct | the fast numbers stay nearly right |
+
+---
+
+## The API
+
+| Method | Path | Answers |
+|---|---|---|
+| POST | `/v1/clicks` | up to 500 clicks, a status for each. No login: it's called from other people's pages |
+| GET | `/v1/ads/:id/clicks?from=&to=&country=` | one number per minute, zeros included, and which ones are final |
+| GET | `/v1/top?seconds=300&limit=10` | the most clicked ads |
+| GET | `/v1/pipeline` | who reads which partition, and how far behind |
+
+```
+POST /v1/clicks
+{"clicks": [{"click_id": "6f1c1e8a-…", "ad_id": 1,
+  "occurred_at": "2026-12-23T12:00:05Z", "country": "ID"}]}
+
+202
+{"accepted": 1, "duplicates": 0, "retry_later": 0,
+ "results": [{"click_id": "6f1c…", "status": "accepted"}]}
+```
+
+Every click gets its own answer, and a batch is never all or nothing:
+
+| Status | What the client does |
+|---|---|
+| `accepted`, `duplicate` | forget it, it's counted |
+| `retry_later` | send it again after `Retry-After` |
+| `invalid`, `unknown_ad`, `too_old` | drop it; sending again won't help |
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+  direction LR
+  ads ||--o{ ad_clicks : "counted in"
+  ad_clicks {
+    bigint ad_id PK
+    timestamptz window_start PK
+    string country PK
+    bigint clicks
+    bigint late_clicks
+  }
+  checkpoints {
+    string consumer PK
+    int partition PK
+    string position
+    bigint watermark_ms
+    string owner
+    timestamptz lease_until
+  }
+```
+
+There's one table that matters, `ad_clicks`: one row per ad, minute and country. Its primary key answers "this ad, from 12 to 1 o'clock", and it's what `ON CONFLICT … clicks + n` adds to. A second index on `(window_start, ad_id)` answers "which ads were clicked most in the last five minutes".
+
+`checkpoints` is the other half of the trick: one row per reader and partition, saying where it stopped, who owns it, and until when.
+
+In Redis there are two kinds of keys per partition: `{p3}:clicks`, the log of partition 3, and `{p3}:seen:<click id>`, which exists for 24 hours. The `{p3}` in braces keeps both on the same Redis Cluster node, which matters in a moment.
+
+---
+
+## Ingest: do as little as possible
+
+`POST /v1/clicks` is the only path that sees every single click, so it does three things and nothing else: check the click, remember its id, append it to the log. It never touches Postgres.
+
+**The client makes the click id,** a random UUID, and sends the same id with every retry. Without that, a timeout leaves the client two bad choices: send again and maybe count twice, or don't and maybe lose the click.
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant I as API
+  participant R as Redis
+  B->>I: click 6f1c…
+  I->>R: not seen: remember and append
+  Note over B,I: the answer is lost in a tunnel
+  B->>I: click 6f1c… again
+  I->>R: seen before
+  I-->>B: duplicate: it's counted, forget it
+```
+
+**"Seen it?" and "append it" are one step.** Two retries arriving at the same moment would otherwise both see "not yet", and both append. Redis runs a Lua script as one step, with nothing in between:
+
+```lua
+-- KEYS[1] = the partition's log, KEYS[2..] = one "seen" key per click
+-- ARGV[1] = seconds to remember, ARGV[2] = most clicks the log may hold
+if redis.call('XLEN', KEYS[1]) >= tonumber(ARGV[2]) then return {-1} end
+local answers = {}
+for i = 2, #KEYS do
+  if redis.call('SET', KEYS[i], '1', 'NX', 'EX', ARGV[1]) then
+    redis.call('XADD', KEYS[1], '*', 'c', ARGV[i + 1])
+    answers[#answers + 1] = 1  -- accepted
+  else
+    answers[#answers + 1] = 0  -- seen before: a duplicate
+  end
+end
+return answers
+```
+
+A script on a Redis Cluster may only touch keys on one node. That's why the partition comes from the click id, and why the log and the "seen" keys share the `{p3}` tag.
+
+**Partition by click id, not by ad.** It sounds wrong at first, since you're counting per ad. But a retry then always lands in the same partition as its first try, so one script can check and append. And a suddenly popular ad is spread over all partitions instead of melting one. With 40% of a million clicks on one ad, partitioning by ad put 47.6% of all clicks on one of the 8 partitions; partitioning by click id put at most 12.6% on any of them, against a perfect 12.5%.
+
+**Don't trust the client's clock blindly.** A click "from the future" becomes "now". Otherwise one phone with its clock a year ahead would push the watermark a year ahead, and every other click would count as late. Clicks older than seven days are refused.
+
+**Push back instead of falling over.** A partition with 200,000 unhandled clicks takes nothing and answers `retry_later`. The ids of refused clicks aren't remembered, so the retry is accepted. And the log is only trimmed past what both readers have handled, so a dead archiver eventually stops ingest too: losing the archive would mean the numbers can't be checked any more.
+
+One bug from building it is worth telling. "Never touches Postgres" wasn't true at first. The list of valid ads was cached in memory and refreshed every five seconds, by whichever click came along. With Postgres down, every click failed, five seconds into the outage. Now the old list simply stays until a refresh works. A dependency you use once every five seconds is still a dependency.
+
+---
+
+## Counting exactly once
+
+Each partition is read by one aggregator at a time. It reads up to 1,000 clicks, adds them up in memory, and commits one transaction: the new sums, and the new position in the log.
+
+That's the whole trick. If the worker dies before the commit, nothing happened, and the next owner reads the same clicks again. If it dies after the commit, the position says they're done. Clicks may be **read** twice, but they can only be **committed** once, because the position and the counts are in the same transaction. Kafka's "exactly once" is the same idea: store your offsets in the same transaction as your output.
+
+First, the batch, in memory:
+
+<CodeTabs>
+
+```go
+type Click struct {
+	Ad      int64
+	Country string
+	At      int64 // when it happened, in ms, clamped to the server's clock
+}
+
+type Key struct {
+	Ad      int64
+	Start   int64 // the window's start, in ms
+	Country string
+}
+
+type Counts struct{ Clicks, Late int64 }
+
+// Batch adds up one batch in memory: thousands of clicks of a popular ad
+// become one row. It returns the sums and the partition's new watermark.
+func Batch(clicks []Click, watermark, window, lateness int64) (
+	map[Key]*Counts, int64) {
+	rows := map[Key]*Counts{}
+	newest := watermark + lateness
+	for _, c := range clicks {
+		k := Key{c.Ad, c.At - c.At%window, c.Country}
+		if rows[k] == nil {
+			rows[k] = &Counts{}
+		}
+		rows[k].Clicks++
+		// Late means: its window ended before the watermark that was
+		// already committed. Someone may have seen that window as final.
+		if k.Start+window <= watermark {
+			rows[k].Late++
+		}
+		newest = max(newest, c.At)
+	}
+	// "Nothing older than `lateness` before the newest click will come."
+	return rows, max(watermark, newest-lateness)
+}
+```
+
+```ts
+export interface Click {
+  ad: number
+  country: string
+  at: number // when it happened, in ms, clamped to the server's clock
+}
+
+export interface Counts { clicks: number; late: number }
+
+// Adds up one batch in memory: thousands of clicks of a popular ad become
+// one row. Returns the sums and the partition's new watermark.
+export function batch(
+  clicks: Click[], watermark: number, window: number, lateness: number,
+): { rows: Map<string, Counts>; watermark: number } {
+  const rows = new Map<string, Counts>()
+  let newest = watermark + lateness
+  for (const c of clicks) {
+    const start = c.at - (c.at % window)
+    const key = `${c.ad}/${start}/${c.country}`
+    const row = rows.get(key) ?? { clicks: 0, late: 0 }
+    row.clicks++
+    // Late means: its window ended before the watermark that was already
+    // committed. Someone may have seen that window as final.
+    if (start + window <= watermark) row.late++
+    rows.set(key, row)
+    newest = Math.max(newest, c.at)
+  }
+  // "Nothing older than `lateness` before the newest click will come."
+  return { rows, watermark: Math.max(watermark, newest - lateness) }
+}
+```
+
+```rust
+pub struct Click {
+    pub ad: i64,
+    pub country: String,
+    pub at: i64, // when it happened, in ms, clamped to the server's clock
+}
+
+/// (ad, window start in ms, country)
+pub type Key = (i64, i64, String);
+
+#[derive(Default, Debug)]
+pub struct Counts { pub clicks: i64, pub late: i64 }
+
+/// Adds up one batch in memory: thousands of clicks of a popular ad
+/// become one row. Returns the sums and the partition's new watermark.
+pub fn batch(clicks: &[Click], watermark: i64, window: i64, lateness: i64)
+    -> (BTreeMap<Key, Counts>, i64) {
+    let mut rows: BTreeMap<Key, Counts> = BTreeMap::new();
+    let mut newest = watermark + lateness;
+    for c in clicks {
+        let start = c.at - c.at % window;
+        let row = rows.entry((c.ad, start, c.country.clone())).or_default();
+        row.clicks += 1;
+        // Late means: its window ended before the watermark that was
+        // already committed. Someone may have seen that window as final.
+        if start + window <= watermark {
+            row.late += 1;
+        }
+        newest = newest.max(c.at);
+    }
+    // "Nothing older than `lateness` before the newest click will come."
+    (rows, watermark.max(newest - lateness))
+}
+```
+
+```ruby
+# Adds up one batch in memory: thousands of clicks of a popular ad become
+# one row update. Returns the sums and the partition's new watermark.
+def batch(clicks, watermark, window, lateness)
+  rows = Hash.new { |hash, key| hash[key] = [0, 0] } # [clicks, late]
+  newest = watermark + lateness
+  clicks.each do |click|
+    start = click["at"] - (click["at"] % window)
+    counts = rows[[click["ad"], start, click["c"]]]
+    counts[0] += 1
+    # Late means: its window ended before the watermark that was already
+    # committed. Someone may have seen that window as final.
+    counts[1] += 1 if start + window <= watermark
+    newest = [newest, click["at"]].max
+  end
+  # "Nothing older than `lateness` before the newest click will come."
+  [rows, [watermark, newest - lateness].max]
+end
+```
+
+</CodeTabs>
+
+Thousands of clicks of a popular ad become one row, and that matters more than it looks. I measured one hot row in Postgres, the row of a very popular ad:
+
+| | Updates per second | Clicks per second |
+|---|---:|---:|
+| 1 writer, one click per update | 10,910 | 10,910 |
+| 8 writers, one click per update | 12,444 | 12,444 |
+| 1 writer, 1,000 clicks per update | 10,778 | 10.8 million |
+| 8 writers, 1,000 clicks per update | 12,558 | 12.6 million |
+
+Eight writers on one row get barely further than one: each update waits for the row lock of the one before. You can't scale a hot row by adding writers. You scale it by making each write stand for more clicks. That's also the answer to "why not `UPDATE ads SET clicks = clicks + 1`": at peak, one popular ad would need more updates per second than its row can take, and a retry would count twice.
+
+### Leases and fences
+
+Who may read partition 3? A lock won't do, because a dead worker can't release it. So ownership is a **lease**: the row in `checkpoints` says "worker A, until 12:00:05". Every commit renews it; an idle worker renews it twice a second. If A dies, the lease runs out, and B takes the partition.
+
+The dangerous case isn't a worker that dies. It's one that **freezes**: a long garbage collection pause, a laptop lid, a VM being moved. It still has a batch in memory, and when it wakes up, it carries on and commits:
+
+```mermaid
+sequenceDiagram
+  participant A as Aggregator A
+  participant P as Postgres
+  participant B as Aggregator B
+  A->>P: claim partition 3, position 1700-0
+  Note over A: reads 1,000 clicks, then freezes
+  B->>P: lease ran out: claim it, position 1700-0
+  B->>P: counts + position 2700-0
+  Note over A: wakes up
+  A->>P: counts + position, if mine AND still 1700-0
+  P-->>A: 0 rows: fenced, roll back
+```
+
+The fence is in the `WHERE` of the position update: `owner = me AND position = where I started`. A zombie's commit matches no row, raises an error, and is rolled back together with every count it wrote.
+
+Why both conditions? Checking only the owner isn't enough. Say A loses the partition, B counts the batch, and later A gets the partition back, while still holding its old batch from before. The owner check passes. I tried exactly that with an owner-only fence: 412 clicks, counted 824 times. With the position in the condition, the update becomes a compare-and-set, and the old batch can't match.
+
+<CodeTabs>
+
+```go
+var ErrFenced = errors.New("fenced: somebody else owns the partition")
+
+// Commit writes a batch's sums and the log position after it, in one
+// transaction. After a crash the next owner starts from the last commit:
+// clicks may be read twice, but are counted once.
+func Commit(ctx context.Context, db *sql.DB, part int, owner, from,
+	to string, watermark int64, rows map[Key]*Counts) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// The fence: still the owner, and the position is where it was when
+	// this batch was read. A worker that froze and woke up matches nothing.
+	res, err := tx.ExecContext(ctx, `
+		UPDATE checkpoints SET position = $1, watermark_ms = $2,
+		       lease_until = now() + interval '5 seconds'
+		 WHERE consumer = 'aggregator' AND partition = $3
+		   AND owner = $4 AND position = $5`,
+		to, watermark, part, owner, from)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrFenced
+	}
+	// Same order in every transaction, or eight partitions adding to one
+	// hot row could deadlock.
+	keys := slices.SortedFunc(maps.Keys(rows), func(a, b Key) int {
+		return cmp.Or(cmp.Compare(a.Ad, b.Ad), cmp.Compare(a.Start, b.Start),
+			cmp.Compare(a.Country, b.Country))
+	})
+	for _, k := range keys {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO ad_clicks (ad_id, window_start, country, clicks,
+			                       late_clicks)
+			VALUES ($1, to_timestamp($2 / 1000.0), $3, $4, $5)
+			ON CONFLICT (ad_id, window_start, country) DO UPDATE
+			SET clicks = ad_clicks.clicks + EXCLUDED.clicks,
+			    late_clicks = ad_clicks.late_clicks + EXCLUDED.late_clicks`,
+			k.Ad, k.Start, k.Country, rows[k].Clicks, rows[k].Late)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+```
+
+```ts
+export class Fenced extends Error {}
+
+// Writes a batch's sums and the log position after it, in one
+// transaction. After a crash the next owner starts from the last commit:
+// clicks may be read twice, but are counted once.
+export async function commit(
+  db: Pool, part: number, owner: string, from: string, to: string,
+  watermark: number, rows: Map<string, Counts>,
+): Promise<void> {
+  await inTransaction(db, async (tx) => {
+    // The fence: still the owner, and the position is where it was when
+    // this batch was read. A worker that froze and woke up matches nothing.
+    const { rowCount } = await tx.query(`
+      UPDATE checkpoints SET position = $1, watermark_ms = $2,
+             lease_until = now() + interval '5 seconds'
+       WHERE consumer = 'aggregator' AND partition = $3
+         AND owner = $4 AND position = $5`,
+      [to, watermark, part, owner, from])
+    if (rowCount === 0) throw new Fenced() // rolls the whole batch back
+
+    // Same order in every transaction, or eight partitions adding to one
+    // hot row could deadlock. Keys are "ad/start/country".
+    const keys = [...rows.keys()].map((k) => k.split('/'))
+      .sort(([a1, s1, c1], [a2, s2, c2]) =>
+        +a1 - +a2 || +s1 - +s2 || (c1 < c2 ? -1 : c1 > c2 ? 1 : 0))
+    for (const [ad, start, country] of keys) {
+      const n = rows.get(`${ad}/${start}/${country}`)!
+      await tx.query(`
+        INSERT INTO ad_clicks (ad_id, window_start, country, clicks,
+                               late_clicks)
+        VALUES ($1, to_timestamp($2 / 1000.0), $3, $4, $5)
+        ON CONFLICT (ad_id, window_start, country) DO UPDATE
+        SET clicks = ad_clicks.clicks + EXCLUDED.clicks,
+            late_clicks = ad_clicks.late_clicks + EXCLUDED.late_clicks`,
+        [+ad, +start, country, n.clicks, n.late])
+    }
+  })
+}
+```
+
+```rust
+#[derive(Debug)]
+pub enum CommitError { Fenced, Db(sqlx::Error) }
+
+impl From<sqlx::Error> for CommitError {
+    fn from(e: sqlx::Error) -> Self { CommitError::Db(e) }
+}
+
+/// Writes a batch's sums and the log position after it, in one
+/// transaction. After a crash the next owner starts from the last
+/// commit: clicks may be read twice, but are counted once.
+pub async fn commit(db: &PgPool, part: i32, owner: &str, from: &str,
+                    to: &str, watermark: i64, rows: &BTreeMap<Key, Counts>)
+    -> Result<(), CommitError> {
+    let mut tx = db.begin().await?;
+    // The fence: still the owner, and the position is where it was when
+    // this batch was read. A worker that froze and woke up matches nothing.
+    let moved = sqlx::query(
+        "UPDATE checkpoints SET position = $1, watermark_ms = $2,
+                lease_until = now() + interval '5 seconds'
+          WHERE consumer = 'aggregator' AND partition = $3
+            AND owner = $4 AND position = $5")
+        .bind(to).bind(watermark).bind(part).bind(owner).bind(from)
+        .execute(&mut *tx).await?
+        .rows_affected();
+    if moved == 0 {
+        return Err(CommitError::Fenced); // dropping tx rolls back
+    }
+    // A BTreeMap iterates in key order: the same order in every
+    // transaction, so eight partitions adding to one row can't deadlock.
+    for ((ad, start, country), n) in rows {
+        sqlx::query(
+            "INSERT INTO ad_clicks (ad_id, window_start, country, clicks,
+                                    late_clicks)
+             VALUES ($1, to_timestamp($2 / 1000.0), $3, $4, $5)
+             ON CONFLICT (ad_id, window_start, country) DO UPDATE
+             SET clicks = ad_clicks.clicks + EXCLUDED.clicks,
+                 late_clicks = ad_clicks.late_clicks + EXCLUDED.late_clicks")
+            .bind(ad).bind(start).bind(country).bind(n.clicks).bind(n.late)
+            .execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+```
+
+```ruby
+# The aggregator's step: the position and the sums in one transaction.
+# After a crash the next owner starts from the last commit: clicks may be
+# read twice, but are counted once.
+def handle(entries)
+  rows, watermark = batch(entries.map(&:last), @watermark, window, lateness)
+  ActiveRecord::Base.transaction do
+    advance!(entries.last.first, watermark_ms: watermark) # the fence
+    AdClick.add(rows) # INSERT … ORDER BY ad, start, country ON CONFLICT +
+  end
+  @position = entries.last.first
+  @watermark = watermark
+end
+
+# Only the owner may move the position, and only from where it was when
+# the batch was read. A worker that froze and woke up matches nothing.
+def advance!(to, watermark_ms:)
+  moved = connection.exec_update(<<~SQL, "advance",
+    UPDATE checkpoints SET position = $1, watermark_ms = $2,
+           lease_until = now() + make_interval(secs => $3)
+     WHERE consumer = 'aggregator' AND partition = $4
+       AND owner = $5 AND position = $6
+  SQL
+    [to, watermark_ms, lease, partition, @owner, position])
+  raise Fenced, "partition #{partition}: not mine any more" if moved.zero?
+end
+```
+
+```sql
+CREATE TABLE ad_clicks (
+  ad_id        bigint NOT NULL,
+  window_start timestamptz NOT NULL,
+  country      text NOT NULL,
+  clicks       bigint NOT NULL DEFAULT 0,
+  late_clicks  bigint NOT NULL DEFAULT 0, -- came after it was final
+  PRIMARY KEY (ad_id, window_start, country)
+);
+
+CREATE TABLE checkpoints (
+  consumer     text NOT NULL, -- 'aggregator' or 'archiver'
+  partition    int NOT NULL,
+  position     text NOT NULL DEFAULT '0-0', -- last log entry handled
+  watermark_ms bigint NOT NULL DEFAULT 0,
+  owner        text,
+  lease_until  timestamptz,
+  PRIMARY KEY (consumer, partition)
+);
+
+-- One batch: the position and the sums, together or not at all.
+BEGIN;
+UPDATE checkpoints
+   SET position = '1700-999', watermark_ms = 1766491245000,
+       lease_until = now() + interval '5 seconds'
+ WHERE consumer = 'aggregator' AND partition = 3
+   AND owner = 'worker-a'     -- still mine?
+   AND position = '1700-0';   -- and nobody moved it since I read?
+-- 0 rows: fenced. ROLLBACK, and throw the batch away.
+INSERT INTO ad_clicks (ad_id, window_start, country, clicks, late_clicks)
+VALUES (1, '2026-12-23 12:00Z', 'ID', 412, 0),
+       (1, '2026-12-23 12:00Z', 'SG', 37, 1)
+ON CONFLICT (ad_id, window_start, country) DO UPDATE
+   SET clicks = ad_clicks.clicks + EXCLUDED.clicks,
+       late_clicks = ad_clicks.late_clicks + EXCLUDED.late_clicks;
+COMMIT;
+```
+
+</CodeTabs>
+
+Notice the sort in the middle. Eight partitions add to the same hot rows at the same time, and every transaction touches several rows. If two of them took the rows in different orders, each could hold a row the other wants: a deadlock. Sorting the rows the same way in every transaction rules that out. The [hotel reservation](/blog/designing-a-hotel-reservation-system) article in this series found the same bug the hard way.
+
+### Measured: fencing
+
+The same scenario in Go and Rust against Postgres: B commits a batch, the frozen A tries to commit the same batch, and then A gets the partition back and tries again with its stale batch. Both of A's commits were fenced, and the counts were 412 and 37, exactly once.
+
+---
+
+## Time: windows, watermarks and late clicks
+
+A click counts in the one-minute window in which it *happened*, not when it arrived. They don't arrive in order: a phone was offline, a retry came later, a partition was behind. So when is 12:00 to 12:01 done?
+
+The **watermark** of a partition is "the newest click it has seen, minus 15 seconds": a guess that nothing older will still come. A window is **final** when it ends before the lowest watermark of all partitions. Every report says up to where it's final.
+
+```mermaid
+flowchart TB
+  P0[Partition 0: newest 12:01:20<br/>watermark 12:01:05]
+  P1[Partition 1: newest 12:01:13<br/>watermark 12:00:58]
+  P2[Partition 2: no traffic<br/>watermark follows the clock]
+  P0 --> MIN[Lowest: 12:00:58]
+  P1 --> MIN
+  P2 --> MIN
+  MIN --> FIN[Final: every window<br/>that ended before 12:00:58]
+```
+
+Clicks for a window that was already final are still counted, in `clicks` and in `late_clicks`, so a dashboard can show that a final number changed, and by how much. Worked through, with a lateness of 15 seconds:
+
+| Arrives | Happened at | Watermark after it | Counted in | Late? |
+|---|---|---|---|---|
+| 1st | 12:00:50 | 12:00:35 | 12:00 | |
+| 2nd | 12:01:10 | 12:00:55 | 12:01 | |
+| 3rd | 12:00:58 | 12:00:55 | 12:00 | no: 12:00 isn't final yet |
+| 4th | 12:01:20 | 12:01:05, so 12:00 is final | 12:01 | |
+| 5th | 12:00:59 | 12:01:05 | 12:00 | **yes**: counted, and marked |
+
+The batch code below produces exactly that table, in Go, TypeScript and Rust alike.
+
+Two details took me a while:
+
+- **Late is judged by the watermark already committed,** not the one the current batch moves. If a batch holds a click from 12:00:59 and one from 12:01:20, the newer one mustn't make the older one late: nobody could have seen 12:00 as final yet.
+- **An idle partition follows the clock.** The slowest partition decides what's final. A partition without traffic has no newest click, so without this, it would hold back every window forever. And a partition without a *worker* rightly stops windows from becoming final, because its clicks aren't counted yet.
+
+### Measured: the price of lateness
+
+The lateness is a dial between fresh and complete. On my test stream, where 5% of clicks arrive up to 30 seconds behind, with 10-second windows:
+
+| Lateness | Clicks counted as late |
+|---|---:|
+| 1 s | 4.01% |
+| 2 s | 3.30% |
+| 5 s | 2.99% |
+| 15 s | 1.34% |
+| 30 s | 0% |
+
+A short lateness means numbers that are final sooner, and more of them change afterwards. That's a business decision more than a technical one: how long may "final" take, and how often may a final number move? The answer depends entirely on how late your real clicks are, so the first thing to build is a histogram of that.
+
+---
+
+## The archive, and counting again
+
+The stream is fast and nearly right. There are two ways it can be wrong. A retry after the 24 hours of remembered ids is counted twice, and the counting code can have a bug. So a second reader copies every raw click to files, one per partition and hour, and a slow job counts again from those files.
+
+The archiver writes, syncs the file, and only then moves its position. That's **at least once**: a crash between writing and moving writes the same lines again. A crash in the middle of a line leaves half a line, so the next write starts on a new line, and readers skip what doesn't parse. Duplicates are fine, because whoever reads the archive drops them by click id anyway.
+
+Reconciling has to deal with a moving target: the aggregators keep counting while it runs. It works like this:
+
+```mermaid
+sequenceDiagram
+  participant R as Reconcile
+  participant P as Postgres
+  participant F as Archive files
+  R->>P: snapshot: counts AND positions
+  Note over R,P: committed together, so they fit
+  R->>F: count clicks up to those positions,<br/>each click id once
+  Note over P: the stream keeps adding meanwhile
+  R->>P: ADD the difference
+```
+
+1. **An advisory lock** first: two reconciles at once would add the same difference twice.
+2. **One snapshot** of the counts *and* the positions, in a `REPEATABLE READ` transaction. They were committed together, so this snapshot fits, without stopping anything.
+3. **If the archive is behind** the aggregators, stop: it can't check what it doesn't have.
+4. **Count the files,** skipping lines beyond each partition's snapshot position (the stream hadn't counted those yet), and keeping only the first copy of each click id.
+5. **Add the difference,** don't set the number.
+
+Step 5 in numbers: the snapshot said 100, the files say 97. While we were counting, 5 new clicks arrived, so the row is now at 105. Setting it to 97 would lose those 5. Adding −3 gives 102, which is right.
+
+<CodeTabs>
+
+```go
+type Line struct {
+	Partition int
+	Seq       string // its position in the log, "ms-n"
+	ID        string // the click id from the browser
+	Click
+}
+
+// Recount counts the archive again: exactly the clicks that the snapshot
+// of the stream counted, each click id once.
+func Recount(lines []Line, upto map[int]string, window int64) map[Key]int64 {
+	counts := map[Key]int64{}
+	seen := map[string]bool{}
+	for _, l := range lines {
+		if after(l.Seq, upto[l.Partition]) {
+			continue // the stream hadn't got this far in the snapshot
+		}
+		if seen[l.ID] {
+			continue // archived twice, or a retry the stream let through
+		}
+		seen[l.ID] = true
+		counts[Key{l.Ad, l.At - l.At%window, l.Country}]++
+	}
+	return counts
+}
+
+// Fix returns what to ADD to each row. Setting the right number instead
+// would erase the clicks the stream counted while we were recounting.
+func Fix(counted, recounted map[Key]int64) map[Key]int64 {
+	delta := map[Key]int64{}
+	for k, n := range recounted {
+		delta[k] = n - counted[k]
+	}
+	for k, n := range counted {
+		if _, ok := recounted[k]; !ok {
+			delta[k] = -n
+		}
+	}
+	maps.DeleteFunc(delta, func(_ Key, d int64) bool { return d == 0 })
+	return delta
+}
+
+// after compares two log positions, "ms-n", as numbers.
+func after(a, b string) bool {
+	var am, an, bm, bn int64
+	fmt.Sscanf(a, "%d-%d", &am, &an)
+	fmt.Sscanf(b, "%d-%d", &bm, &bn)
+	return am > bm || am == bm && an > bn
+}
+```
+
+```ts
+export interface Line extends Click {
+  partition: number
+  seq: string // its position in the log, "ms-n"
+  id: string // the click id from the browser
+}
+
+// Counts the archive again: exactly the clicks that the snapshot of the
+// stream counted, each click id once. Keys are "ad/start/country".
+export function recount(
+  lines: Line[], upto: Map<number, string>, window: number,
+): Map<string, number> {
+  const counts = new Map<string, number>()
+  const seen = new Set<string>()
+  for (const l of lines) {
+    // The stream hadn't got this far in the snapshot.
+    if (after(l.seq, upto.get(l.partition) ?? '0-0')) continue
+    // Archived twice, or a retry the stream let through.
+    if (seen.has(l.id)) continue
+    seen.add(l.id)
+    const key = `${l.ad}/${l.at - (l.at % window)}/${l.country}`
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return counts
+}
+
+// What to ADD to each row. Setting the right number instead would erase
+// the clicks the stream counted while we were recounting.
+export function fix(
+  counted: Map<string, number>, recounted: Map<string, number>,
+): Map<string, number> {
+  const delta = new Map<string, number>()
+  for (const key of new Set([...counted.keys(), ...recounted.keys()])) {
+    const d = (recounted.get(key) ?? 0) - (counted.get(key) ?? 0)
+    if (d !== 0) delta.set(key, d)
+  }
+  return delta
+}
+
+// Compares two log positions, "ms-n", as numbers.
+function after(a: string, b: string): boolean {
+  const [am, an] = a.split('-').map(BigInt)
+  const [bm, bn] = b.split('-').map(BigInt)
+  return am > bm || (am === bm && an > bn)
+}
+```
+
+```rust
+pub struct Line {
+    pub partition: i32,
+    pub seq: String, // its position in the log, "ms-n"
+    pub id: String,  // the click id from the browser
+    pub click: Click,
+}
+
+/// Counts the archive again: exactly the clicks that the snapshot of the
+/// stream counted, each click id once.
+pub fn recount(lines: &[Line], upto: &HashMap<i32, String>, window: i64)
+    -> BTreeMap<Key, i64> {
+    let mut counts = BTreeMap::new();
+    let mut seen = HashSet::new();
+    for l in lines {
+        let limit = upto.get(&l.partition).map_or("0-0", |s| s.as_str());
+        if position(&l.seq) > position(limit) {
+            continue; // the stream hadn't got this far in the snapshot
+        }
+        if !seen.insert(l.id.as_str()) {
+            continue; // archived twice, or a retry the stream let through
+        }
+        let c = &l.click;
+        *counts.entry((c.ad, c.at - c.at % window, c.country.clone()))
+            .or_insert(0) += 1;
+    }
+    counts
+}
+
+/// What to ADD to each row. Setting the right number instead would erase
+/// the clicks the stream counted while we were recounting.
+pub fn fix(counted: &BTreeMap<Key, i64>, recounted: &BTreeMap<Key, i64>)
+    -> BTreeMap<Key, i64> {
+    counted.keys().chain(recounted.keys())
+        .map(|k| {
+            let d = recounted.get(k).copied().unwrap_or(0)
+                - counted.get(k).copied().unwrap_or(0);
+            (k.clone(), d)
+        })
+        .filter(|&(_, d)| d != 0)
+        .collect()
+}
+
+/// A log position, "ms-n", as a pair of numbers that sorts correctly.
+fn position(s: &str) -> (u64, u64) {
+    let (ms, n) = s.split_once('-').unwrap_or((s, "0"));
+    (ms.parse().unwrap_or(0), n.parse().unwrap_or(0))
+}
+```
+
+```ruby
+# Exactly the clicks that the snapshot of the stream counted, each click
+# id once.
+def recount(positions)
+  counts = Hash.new(0)
+  seen = Set.new
+  Archive.each_click(@from) do |partition, click|
+    # The stream hadn't got this far in the snapshot.
+    next if Pipeline.after?(click["sid"], positions.fetch(partition, "0-0"))
+    # Archived twice, or a retry the stream let through.
+    next unless seen.add?(click["id"])
+
+    start = Pipeline.window_start(click["at"])
+    next unless start >= @from && start < @to
+
+    counts[[click["ad"], start, click["c"]]] += 1
+  end
+  counts
+end
+
+# The fix ADDS the difference. Setting the right number instead would
+# erase the clicks the stream counted while we were recounting.
+def compare(counted, recounted)
+  (counted.keys | recounted.keys).sort.filter_map do |key|
+    delta = recounted.fetch(key, 0) - counted.fetch(key, 0)
+    [key, delta] unless delta.zero?
+  end
+end
+```
+
+```sql
+-- The counts and the positions they belong to, at one moment. They were
+-- committed together, so one snapshot fits, without stopping anything.
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT ad_id, window_start, country, clicks FROM ad_clicks
+ WHERE window_start >= '2026-12-23 12:00Z'
+   AND window_start <  '2026-12-23 13:00Z';
+SELECT partition, position FROM checkpoints
+ WHERE consumer = 'aggregator';
+COMMIT;
+
+-- The snapshot said 100, the files say 97. Meanwhile 5 new clicks came,
+-- so the row is at 105. Setting it to 97 would lose them; adding -3
+-- gives 102, which is right.
+UPDATE ad_clicks SET clicks = clicks + (-3)
+ WHERE ad_id = 1 AND window_start = '2026-12-23 12:00Z'
+   AND country = 'ID';
+```
+
+</CodeTabs>
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| A retry, or two at the same moment | the client's click id; "seen?" and "append" in one script |
+| A crash before or after a commit | position and counts in the same transaction |
+| A dead worker | its lease runs out, another takes the partition |
+| A worker that froze and woke up | the fence: owner and old position in the `WHERE` |
+| Eight partitions on one hot row | sums per batch; rows always in the same order |
+| A phone clock a year ahead | a click from the future becomes "now" |
+| A partition without traffic | its watermark follows the clock |
+| A full log | `retry_later`; the ids of refused clicks aren't remembered |
+| A dead archiver | the log is only trimmed past both readers |
+| A retry after 24 hours, a bug in the code | reconcile from the archive, add the difference |
+| Two reconciles at once | an advisory lock |
+
+---
+
+## When things break
+
+The app's demo runs 12 clients sending batches of 50 for 24 seconds, with 10-second windows, a 2-second lease and ids remembered for only 6 seconds. 40% of clicks are for one ad, 3% arrive 20 to 40 seconds late, and 2% are sent again after 8 seconds, after their ids are forgotten. Meanwhile it kills an aggregator, freezes another and wakes it up, kills the archiver and restarts it, and kills the API and restarts it. My run:
+
+| | |
+|---|---:|
+| Clicks sent | 232,200 (9,664/s) |
+| Unique clicks accepted | 229,043 |
+| Batches resent after errors | 36 |
+| API latency, p50 / p99 | 48 ms / 129 ms |
+| Stream's count, once every window was final | 232,200 |
+| Over by | 3,157 |
+| Retries accepted after their ids were forgotten | 3,157 |
+| Counted as late | 8,873 |
+| Reconcile | 283 rows differed, by 3,157 clicks, corrected |
+| After reconciling | 229,043: every ad exact |
+| The frozen aggregator | fenced on partitions 4, 5, 6 and 7 |
+
+The stream was over by exactly the number of retries that came after their ids were forgotten, not one click more or less, despite everything that was killed. And the batch path found and removed exactly those.
+
+| Broken | Effect |
+|---|---|
+| An aggregator dies | its partitions stand still for up to 5 seconds, then another goes on from the last commit |
+| It freezes and wakes up | its commit matches no row; the batch is thrown away |
+| The archiver dies | counting goes on; if nobody restarts it, the log fills up and ingest says `retry_later` |
+| Redis is down | `503`; the clients still have their clicks |
+| Redis loses its last second | those clicks were accepted and are gone; real systems keep the log on several machines |
+| Postgres is down | clicks are still accepted, and wait in the log |
+| The counting code had a bug for a day | fix it, then reconcile that day from the archive |
+
+What I'd watch in production:
+
+- **Lag per partition,** in clicks and in seconds. One partition behind holds back "final" for everyone.
+- **Fenced commits.** A few are normal after a deploy; a steady stream means leases are too short for your pauses.
+- **Late clicks per window,** and how much final numbers move.
+- **Reconcile's difference.** Small and explained by late retries is healthy. Anything else is a bug on one of the two paths.
+
+---
+
+## Scaling further
+
+| Here | At a billion clicks a day |
+|---|---|
+| Redis Streams, 8 partitions | Kafka, a few hundred partitions; same keys, same offsets-in-the-output idea |
+| Workers with leases in Postgres | Flink or Kafka Streams: checkpoints, watermarks and late data built in |
+| Postgres `ad_clicks` | ClickHouse, Druid or Pinot, rolled up to hours and days after a while |
+| JSON lines per hour | Parquet on S3, partitioned by hour; reconcile with Spark every night |
+| Click ids in Redis for 24 hours | the same, or a Bloom filter per hour to save memory, at the price of a few real clicks dropped as false duplicates |
+| One region | ingest in every region and ship the clicks to one place, or aggregate per region and add up |
+
+The [Kafka](/blog/designing-kafka) article in this series builds the log side of this: partitions, offsets, and consumer groups that hand partitions over, which is what the leases do here.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Partition by click id | retries find their first try; no ad can overload one partition | one ad's sums come from every partition, so eight writers meet at one row |
+| Position stored with the sums | exactly once with one ordinary transaction | the output must be a database that has transactions |
+| Remember ids for a day | bounded memory, ~110 GB | a retry after a day counts twice until the next reconcile |
+| 15 s lateness | few late clicks | "final" comes 15 s later |
+| Two paths | mistakes can be found and repaired | two programs that must agree on what a click is |
+| Only sums in Postgres | small and fast | a question nobody thought of ("which browsers?") needs the archive |
+
+---
+
+## Questions you might get
+
+**Kafka has exactly-once built in. Why all this?** It has it from Kafka to Kafka. As soon as the result lands somewhere else, a database or a dashboard, the position has to be stored there, together with the result. That's the same trick as here, and it works without any [distributed transaction](/blog/designing-distributed-transactions).
+
+**One ad gets 90% of the clicks. What breaks?** Not the partitions: they're split by click id. The ad's row in Postgres is written by all partitions, but once per batch of up to 1,000 clicks, not once per click.
+
+**What does "final" promise?** That the stream doesn't expect more. It's a guess with a number attached, not a proof. Invoices should use the reconciled numbers of the day before.
+
+**Why add the difference instead of replacing the numbers?** Because recounting takes minutes, and clicks don't stop meanwhile.
+
+**Lambda or kappa?** Two paths is the lambda architecture. Kappa keeps only the stream, and recounts by reading the log again with fixed code. That needs a log that keeps everything, and it repeats the mistake if the mistake is in the code that both would share.
+
+**How would you count unique people instead of clicks?** Sums can be added, unique counts can't. Store a HyperLogLog per window instead: about 12 KB, around 1% off, and two of them can be merged.
+
+---
+
+## Looking back
+
+What I like about this design is how little machinery the hard part needs. "Exactly once" sounds like it needs a distributed transaction between the log and the database. It doesn't: it needs the position to live *in* the database, next to the counts, and a `WHERE` clause that only matches if nobody else moved it. Everything else, retries, crashes, zombies, falls out of that.
+
+What surprised me was where the real cost sits. Counting a billion clicks is cheap once they're added up per batch. Remembering which billion clicks you've seen is the expensive part, and because that memory has to end somewhere, the numbers can never be perfect from the stream alone. The second path isn't a luxury for when things go wrong. It's what makes the first path allowed to be fast.
