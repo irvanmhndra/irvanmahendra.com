@@ -1,0 +1,956 @@
+---
+title: "Designing Twitter's Home Timeline: Do the Work When Writing, or When Reading?"
+excerpt: "Showing the newest posts of everybody you follow is one SQL query, until 200 million people ask ten times a day. The real question is when to do the work: when somebody posts, or when somebody reads. With a fan-out measured at a million followers, a race that lost every tweet it touched, and a deadlock that two people following each other hit 29 times in 30."
+publishedAt: 2026-12-24T23:00:00Z
+readingTime: 23
+tags: ["system-design", "postgres", "redis", "concurrency"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Open the app, and see the newest posts of everybody you follow. That's the home timeline, and it's the first thing hundreds of millions of people look at, several times a day.
+
+For one user it's a single query: find the people I follow, take their newest tweets, sort by time, show twenty. Any database answers that in a millisecond. The question "design Twitter" is about what happens when 23,000 people a second ask it, and a few of the people being followed have 80 million followers.
+
+At that size the interesting question is no longer *how* to build the timeline. It's *when*. You can do the work when somebody reads: gather the tweets at that moment. Or you can do it when somebody posts: put the new tweet in every follower's timeline straight away, so that reading is just looking. Both are right for some people and badly wrong for others. Twitter does both, and so does the version I built.
+
+**The short version:** a tweet is saved in Postgres, and a background job copies its id into a Redis list for each follower who was active lately. Reading a timeline is reading one list. Authors with more than 10,000 followers are skipped by that job, and their tweets are merged in at the moment somebody reads. The lists are only a cache: each one can be rebuilt from Postgres, and that rebuild has a race that lost every tweet I aimed at it until it was fixed.
+
+The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the tests. The Go, TypeScript and Rust tabs are translations. The Go and Rust ones ran against a real Postgres and Redis, the TypeScript one is type-checked, and all four make the same ids from the same clock. The SQL tab shows the tables and the statements the code sends, also run against Postgres.
+
+---
+
+## What it has to do
+
+- Post a tweet of up to 280 characters, and delete it.
+- Follow and unfollow. Like and unlike.
+- The **user timeline**: one person's tweets, newest first.
+- The **home timeline**: the tweets of everybody I follow, and my own, newest first.
+
+And how well:
+
+- **The home timeline opens in under 200 ms.** It's the first screen, every time. Slow here means slow everywhere.
+- **A tweet may reach followers a few seconds late.** Nobody can tell whether Bob's tweet showed up in Alice's timeline after one second or after three. This freedom, called **eventual consistency**, is what the whole design is built on. Without it, posting would have to wait until every follower's timeline was updated.
+- **An accepted tweet is never lost.** A lost *timeline* is fine, as long as it can be made again.
+
+Left out on purpose: ranking (the "For you" tab), replies, retweets, pictures, search and private accounts. Ranking changes what's in the timeline, not how it gets there, so it comes back in the last part of "Scaling further".
+
+---
+
+## The numbers
+
+| | Calculation | Result |
+|---|---|---:|
+| Timeline reads | 200M people × 10 a day ÷ 86,400 s | ~23,000/s |
+| Tweets | 500M a day ÷ 86,400 s | ~5,800/s |
+| Copies, if every tweet goes to every follower | 5,800 × ~200 followers | ~1.2M/s |
+| One tweet by someone with 80M followers | 80M copies at 1.2M/s | over a minute |
+| Memory for timelines | 200M people × 800 ids × ~10 bytes | ~1.6 TB |
+| Tweets stored | 500M × ~300 bytes | ~150 GB a day |
+
+Three things follow from this table.
+
+**Reads outnumber writes about four to one in requests,** and far more in work. A read that gathers tweets from 200 people touches 200 places. A write touches one. If one of the two must be expensive, it should be the rarer one.
+
+**A million copies a second sounds like a lot, but each is tiny.** Putting a number at the front of a list in memory is about the cheapest thing a computer can do over a network. I measured it on my laptop: one process, a local Redis, batches of 1,000 pushes in one round trip.
+
+| Followers | Time | Pushes a second |
+|---:|---:|---:|
+| 10,000 | 13 ms | ~785,000 |
+| 100,000 | 120 ms | ~832,000 |
+| 1,000,000 | 1.29 s | ~777,000 |
+
+So one machine does what the estimate needs, give or take. Spread over a few, it's comfortable.
+
+**The average is fine and the extremes are not.** 200 followers cost a fraction of a millisecond. 80 million cost over a minute from one process, during which every other tweet waits in the same queue. One average can't describe this system: the extremes need their own path.
+
+And memory: 1.6 TB for everybody is a lot, but most accounts are asleep on any given day. Only people who came by recently get a list.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    Bob([Bob posts]) --> W["POST /v1/tweets"]
+    W -- "tweet, counter and job<br/>in one transaction" --> PG[(Postgres)]
+    PG -- "job queue" --> J[fan-out job]
+    J -- "push the id to active<br/>followers' lists" --> RD[("Redis<br/>one list per user")]
+    Alice([Alice reads]) --> R["GET /v1/timeline"]
+    R -- "my list" --> RD
+    R -- "celebrities' tweets,<br/>ids to tweets,<br/>rebuilds" --> PG
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Postgres | the truth: users, tweets, follows, likes | everything stops |
+| Job queue (in Postgres) | runs the fan-out after the tweet is saved | tweets are saved but reach timelines late |
+| Fan-out job | copies a tweet id into followers' lists | the same as the queue |
+| Redis | one list of tweet ids per active user | home timelines fail; everything else works |
+| Home timeline | merges my list with celebrities' tweets | — |
+| Ids to tweets | turns 20 ids into 20 tweets, in 3 queries | — |
+
+Postgres holds everything that matters. Redis holds lists of numbers that could all be computed again. That one decision makes most failures dull: losing Redis costs speed, never data.
+
+Here's one tweet's journey, and one read:
+
+```mermaid
+sequenceDiagram
+    participant Bob
+    participant API
+    participant P as Postgres
+    participant J as Fan-out job
+    participant R as Redis
+    participant Alice as Alice (follows Bob)
+    Bob->>API: POST /v1/tweets
+    API->>P: BEGIN, tweet, tweets_count + 1, job, COMMIT
+    API-->>Bob: 201, without waiting for the copies
+    J->>P: Bob's followers, 1,000 at a time
+    J->>R: push the id to timeline:alice, and so on
+    Alice->>API: GET /v1/timeline
+    API->>R: the first ids of timeline:alice
+    API->>P: these tweets, their authors, my likes
+    API-->>Alice: 20 tweets and a cursor
+```
+
+Bob gets his answer before any follower has the tweet. That's the eventual consistency from the requirements, put to work: posting costs one transaction, however many followers Bob has.
+
+---
+
+## The API
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/v1/users` | `{handle, name}` → the user and a token, shown once |
+| GET | `/v1/users/:handle` | profile and counters |
+| GET | `/v1/users/:handle/tweets` | user timeline, `?before=<id>&limit=` |
+| POST, DELETE | `/v1/users/:handle/follow` | twice does the same as once |
+| POST | `/v1/tweets` | `{body}` → `201` |
+| DELETE | `/v1/tweets/:id` | the author only; others get `404` |
+| POST, DELETE | `/v1/tweets/:id/like` | twice does the same as once |
+| GET | `/v1/timeline` | home timeline, `?before=<id>&limit=` (20, at most 100) |
+
+A page of the home timeline looks like this:
+
+```json
+{
+  "tweets": [
+    {
+      "id": "129384756102938624",
+      "body": "hello",
+      "likes_count": 3,
+      "liked": true,
+      "user": { "handle": "bob", "name": "Bob" }
+    }
+  ],
+  "next_cursor": "129384750001115136"
+}
+```
+
+Three details are worth a second look.
+
+**Ids are strings.** The ids are 64-bit numbers, and JavaScript keeps numbers as 64-bit floats, which hold whole numbers exactly only up to 2⁵³. A tweet id above that gets rounded to a nearby number, and the browser silently asks for somebody else's tweet. Twitter's own API grew an `id_str` field for exactly this reason. Sending strings from the start costs nothing.
+
+**Deleting someone else's tweet is a 404, not a 403.** A 403 says "this exists, and it's not yours". A 404 says nothing. The less an API confirms to a stranger, the better.
+
+**Follow and like can be sent twice.** Phones resend when the network hiccups, and people double-tap. Both endpoints answer the same way the second time, and change nothing. How that's guaranteed is in the data model.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    users ||--o{ tweets : writes
+    users ||--o{ follows : "follows (follower_id)"
+    users ||--o{ follows : "is followed (followee_id)"
+    users ||--o{ likes : gives
+    tweets ||--o{ likes : gets
+    users {
+        bigint id PK
+        text handle UK
+        int followers_count
+        int following_count
+        int tweets_count
+    }
+    tweets {
+        bigint id PK "made by the app"
+        bigint user_id FK
+        text body "at most 280"
+        int likes_count
+    }
+    follows {
+        bigint follower_id PK
+        bigint followee_id PK
+    }
+    likes {
+        bigint user_id PK
+        bigint tweet_id PK
+    }
+```
+
+Every index answers a question somebody asks often:
+
+| Index or rule | The question it answers |
+|---|---|
+| `tweets (user_id, id DESC)` | "Bob's newest tweets": the user timeline, celebrities, rebuilding |
+| `follows (follower_id, followee_id)`, unique | "whom do I follow?", and following twice makes one row |
+| `follows (followee_id)` | "who follows Bob?": the fan-out job |
+| `CHECK (follower_id <> followee_id)` | nobody follows themselves, whatever the code does |
+| `likes (user_id, tweet_id)`, unique | "which of these did I like?", and a double tap counts once |
+
+**The counters repeat what `COUNT(*)` would say.** A profile shows "80M followers" on every visit. Counting 80 million rows each time isn't an option, so the number is kept in a column. The price: the counter must change in the same transaction as the row it counts, or the two drift apart. And because two transactions change the same counters at once, it's also where this app's deadlock lived. More on that below.
+
+**There's no `created_at` in the order.** The tweet's id is made by the app and sorts by time, so "newest first" is `ORDER BY id DESC`, and the id doubles as the cursor for the next page.
+
+In Redis, `timeline:<user_id>` is a list of up to 800 tweet ids, newest at the front. It expires 3 days after its owner was last seen.
+
+---
+
+## Ids that sort by time
+
+Why not let Postgres hand out ids with a sequence? Because with many database shards there's no single sequence anymore, and asking a central service for each id adds a network hop and a single point of failure to every tweet.
+
+Twitter's answer is called **Snowflake**: each id is a 64-bit number assembled from the time, the machine that made it, and a counter.
+
+```mermaid
+flowchart LR
+    A["41 bits<br/>milliseconds since 2026-01-01"] --- B["10 bits<br/>which worker"] --- C["12 bits<br/>sequence in that ms"]
+```
+
+- **No coordination.** Each of up to 1,024 workers makes up to 4,096 ids a millisecond on its own.
+- **Newer is bigger.** The time is in the top bits, so sorting by id is sorting by time (to the millisecond, across machines).
+- **41 bits of milliseconds last 69 years**, counted from an epoch you choose. Picking a recent one, here 2026-01-01, buys all of them.
+
+Two edge cases are where implementations go wrong. If the clock jumps *back* (time sync does this), the generator must not follow it, or it can repeat ids it already made: it keeps using the last time it saw. And if a millisecond's 4,096 ids are used up, it waits for the next millisecond.
+
+<CodeTabs>
+
+```go
+// Snowflake makes 64-bit ids that sort by time, without asking anybody:
+// | 41 bits: ms since 2026-01-01 | 10 bits: worker | 12 bits: sequence |
+type Snowflake struct {
+	mu       sync.Mutex
+	worker   int64 // 0..1023, a different one for every process
+	lastMs   int64
+	sequence int64
+	now      func() int64 // milliseconds since 1970
+}
+
+const epochMs = 1_767_225_600_000 // 2026-01-01T00:00:00Z
+
+func (s *Snowflake) Next() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := max(s.now(), s.lastMs) // the clock went back: never follow it
+	if now == s.lastMs {
+		s.sequence = (s.sequence + 1) & 4095
+		if s.sequence == 0 { // 4,096 ids in this millisecond already
+			for now <= s.lastMs {
+				now = s.now()
+			}
+		}
+	} else {
+		s.sequence = 0
+	}
+	s.lastMs = now
+	return (now-epochMs)<<22 | s.worker<<12 | s.sequence
+}
+```
+
+```ts
+// | 41 bits: ms since 2026-01-01 | 10 bits: worker | 12 bits: sequence |
+// 64 bits don't fit in a JavaScript number, so this uses bigint, and
+// the API sends ids as strings.
+const EPOCH_MS = 1_767_225_600_000n
+
+export class Snowflake {
+  private lastMs = -1n
+  private sequence = 0n
+
+  constructor(
+    private worker: bigint, // 0..1023, a different one per process
+    private now = () => BigInt(Date.now()),
+  ) {}
+
+  // One thread per process in Node, so no lock is needed here.
+  next(): bigint {
+    let now = this.now()
+    if (now < this.lastMs) now = this.lastMs // the clock went back
+    if (now === this.lastMs) {
+      this.sequence = (this.sequence + 1n) & 4095n
+      if (this.sequence === 0n) { // 4,096 ids in this ms already
+        while (now <= this.lastMs) now = this.now()
+      }
+    } else {
+      this.sequence = 0n
+    }
+    this.lastMs = now
+    return ((now - EPOCH_MS) << 22n) | (this.worker << 12n) | this.sequence
+  }
+}
+```
+
+```rust
+/// | 41 bits: ms since 2026-01-01 | 10 bits: worker | 12 bits: sequence |
+pub struct Snowflake {
+    worker: i64, // 0..1023, a different one for every process
+    state: Mutex<(i64, i64)>, // the last millisecond, and its sequence
+    now: fn() -> i64,
+}
+
+const EPOCH_MS: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z
+
+impl Snowflake {
+    pub fn next(&self) -> i64 {
+        let mut state = self.state.lock().unwrap();
+        let (last_ms, sequence) = &mut *state;
+
+        let mut now = (self.now)().max(*last_ms); // never back in time
+        if now == *last_ms {
+            *sequence = (*sequence + 1) & 4095;
+            if *sequence == 0 {
+                // 4,096 ids in this millisecond already
+                while now <= *last_ms {
+                    now = (self.now)();
+                }
+            }
+        } else {
+            *sequence = 0;
+        }
+        *last_ms = now;
+        (now - EPOCH_MS) << 22 | self.worker << 12 | *sequence
+    }
+}
+```
+
+```ruby
+# | 41 bits: ms since 2026-01-01 | 10 bits: worker | 12 bits: sequence |
+def next_id
+  @mutex.synchronize do # Puma runs threads: never the same id twice
+    now = @clock.call
+    now = @last_ms if now < @last_ms # the clock went back: don't follow
+
+    if now == @last_ms
+      @sequence = (@sequence + 1) & MAX_SEQUENCE
+      now = wait_next_ms(@last_ms) if @sequence.zero? # 4,096 already
+    else
+      @sequence = 0
+    end
+
+    @last_ms = now
+    ((now - EPOCH_MS) << 22) | (@worker_id << 12) | @sequence
+  end
+end
+```
+
+```sql
+-- The id says when: shift away worker and sequence, add the epoch.
+SELECT to_timestamp((1767225600000 + (129077189017628672 >> 22)) / 1000.0)
+         AS created_at,
+       (129077189017628672 >> 12) & 1023 AS worker,
+       129077189017628672 & 4095 AS sequence;
+
+-- And so "newest first" needs no created_at column at all.
+CREATE TABLE tweets (
+  id       bigint PRIMARY KEY,  -- made by the app, not by Postgres
+  user_id  bigint NOT NULL,
+  body     varchar(280) NOT NULL
+);
+CREATE INDEX tweets_by_author ON tweets (user_id, id DESC);
+```
+
+</CodeTabs>
+
+The four versions agree to the bit. Given the same fixed clock, worker 7, two ids in one millisecond, one in the next, and one after the clock jumped back 5 ms, each of them printed:
+
+```text
+129077189017628672 129077189017628673 129077189021822976 129077189021822977
+```
+
+The last id is bigger than the third, even though the clock went backwards: the generator stayed at the last millisecond it had used.
+
+One thing the code can't protect: **two processes with the same worker number make the same ids.** Assigning each process its own number is a deployment job, and the most likely way to break Snowflake in practice.
+
+---
+
+## Work when writing, or when reading?
+
+This is the heart of the question, so it's worth being exact about both sides.
+
+**Fan-out on read.** Posting is one insert. Reading means: find the 300 people I follow, fetch the newest tweets of each, merge them, keep the top 20. Nothing is wasted, because only what someone asks for is computed. But every read does the heavy work, and reads are the common case.
+
+**Fan-out on write.** Posting is one insert plus one copy per follower. Reading is "give me the first 20 ids of my list". Reads become trivially cheap, at the price of copies made for people who may never look.
+
+| | Fan-out on read | Fan-out on write |
+|---|---|---|
+| Posting | one insert | one insert, plus one copy per follower |
+| Reading | merge the tweets of everybody I follow | read one list |
+| Good for | authors with millions of followers | everybody else |
+| Wasted work | none | copies for people who never look |
+
+On my small test database, a merge over 500 followed authors took about 135 µs, and reading a list took about 50 µs. Both are fast, because 100,000 tweets fit in memory. The difference that matters at scale isn't these microseconds: it's that the merge touches 500 index ranges on whichever machines hold them, 23,000 times a second, while the list read touches one key.
+
+So most authors are fanned out on write. And the exception follows from the numbers: an author with 80 million followers would take over a minute of copying per tweet and hold up the queue for everyone else. Authors past a threshold, 10,000 followers here, are skipped by the fan-out. Their tweets are fetched when somebody reads, which is cheap for a good reason: an ordinary person follows a handful of celebrities, so it's one small query on the `(user_id, id DESC)` index.
+
+```mermaid
+flowchart TB
+    T[a new tweet] --> Q{author has<br/>10,000+ followers?}
+    Q -- no --> F[push the id to every<br/>active follower's list]
+    Q -- yes --> S[push it to the author's<br/>own list only]
+    S --> L[followers fetch it<br/>when they read]
+```
+
+The reading side then has two sources to combine: my list, and the newest tweets of the celebrities I follow. It joins them, drops anything at or after the cursor, sorts by id, removes duplicates, and keeps the first 20.
+
+Sorting again isn't decoration. Fan-out jobs run in parallel and can finish in any order, so a list in Redis isn't always in time order. The ids are, so sorting by id puts things right. Removing duplicates isn't either: a job that dies halfway through runs again, and pushes some ids twice.
+
+There's a rough edge at the threshold. When an author drops back below 10,000 followers, their tweets from the famous period are in nobody's list, and they're no longer merged in either. They come back when a list is rebuilt. Production systems use two thresholds, say up at 10,000 and down at 8,000, so that an author near the line doesn't flip back and forth, and rebuild what's needed when someone changes sides.
+
+---
+
+## The job commits with the tweet
+
+Saving a tweet and starting its fan-out are two things. If they happen separately, one can happen without the other:
+
+- Save the tweet, then crash before queueing the job: the tweet exists and reaches nobody.
+- Queue the job, then fail to save the tweet: the job looks for a tweet that isn't there.
+
+This app sidesteps both by keeping its job queue in Postgres, so the tweet, its counter and its job are written in one transaction. Either all three exist, or none do.
+
+With a queue outside the database, Kafka for example, you can't put the message in the same transaction. The usual answer is an **outbox**: write a "to be sent" row in the same transaction as the tweet, and let a separate process read those rows and publish them. It's the same idea: let the database's transaction decide what happened, then report it.
+
+The job itself is short. It checks that the tweet still exists, because it may have been deleted before the job ran. It pushes to the author's own list, because you see your own tweets. Then, unless the author is a celebrity, it walks the followers 1,000 at a time and pushes the id to each batch in one round trip.
+
+---
+
+## Only for people who are there
+
+1.6 TB of lists for everybody is a lot of memory for accounts that haven't opened the app in a year. So the fan-out pushes with `LPUSHX`, which adds to a list **only if it already exists**.
+
+- Someone who opened the app in the last 3 days has a list, and gets every new tweet in it.
+- Someone who didn't has no list. They cost the fan-out nothing.
+- When they come back, their list is rebuilt from Postgres. That first read is slower; every one after it is fast.
+
+Every read moves the list's expiry 3 days ahead, so active people never lose theirs.
+
+One detail: Redis has no empty lists. A list with nothing in it doesn't exist. Someone who follows nobody and hasn't posted would look like "no list" on every read, and trigger a rebuild every time. So every rebuilt list ends with a marker, the id `0`, which is left out when reading.
+
+---
+
+## A race while rebuilding
+
+Rebuilding a list is two steps: read the newest tweets from Postgres, then write the list to Redis. Between the two, the world goes on.
+
+```mermaid
+sequenceDiagram
+    participant A as Alice's rebuild
+    participant P as Postgres
+    participant R as Redis
+    participant J as Fan-out of Bob's tweet
+    A->>P: newest tweets of the people Alice follows
+    P-->>A: t1, t2
+    Note over P: Bob posts t3
+    J->>R: push t3 to timeline:alice, if it exists
+    R-->>J: it doesn't: nothing done
+    A->>R: write the list: t2, t1
+    Note over R: t3 is missing until the list expires, 3 days later
+```
+
+Bob's tweet is in Postgres, so it isn't lost. But it isn't in Alice's list, and nothing will put it there. A follow made at the same moment had the same problem: it deletes the list so that it's rebuilt with the new author, but there's no list yet to delete, and the rebuild that's running writes the old one.
+
+**The fix is to read again after writing.** From the moment the list exists, every fan-out push lands in it. Anything posted before that moment is in Postgres, so a second read sees it. If the second read matches the first, nothing was missed. If it doesn't, write the newer one and check again, up to three times.
+
+```mermaid
+sequenceDiagram
+    participant A as Alice's rebuild
+    participant P as Postgres
+    participant R as Redis
+    participant J as Fan-out of Bob's tweet
+    A->>P: read: t1, t2
+    Note over P: Bob posts t3
+    J->>R: push t3: no list yet, nothing done
+    A->>R: write t2, t1
+    A->>P: read again: t1, t2, t3
+    Note over A: different: write again
+    A->>R: write t3, t2, t1
+    A->>P: read again: t1, t2, t3
+    Note over A: the same: done
+```
+
+There was a trap inside the fix. Rails caches identical queries within one request, so the second read returned the first read's answer from memory, and the check always passed. The read has to run with that cache turned off.
+
+<CodeTabs>
+
+```go
+// Rebuild makes a timeline from Postgres. A tweet posted between the read
+// and the write would find no list and be lost, so: write, then read
+// again. From the moment the list exists, pushes land in it.
+func Rebuild(ctx context.Context, userID int64) ([]string, error) {
+	key := fmt.Sprintf("timeline:%d", userID)
+	ids, err := recentTweetIDs(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	for range 3 {
+		_, err := rdb.TxPipelined(ctx, func(p redis.Pipeliner) error {
+			p.Del(ctx, key)
+			p.RPush(ctx, key, ids) // ends with "0": empty is still a list
+			p.Expire(ctx, key, 72*time.Hour)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		again, err := recentTweetIDs(ctx, userID)
+		if err != nil || slices.Equal(again, ids) {
+			return ids, err
+		}
+		ids = again // something was posted meanwhile: write that
+	}
+	return ids, nil
+}
+```
+
+```ts
+// A tweet posted between the read and the write would find no list and
+// be lost, so: write, then read again. From the moment the list exists,
+// pushes land in it.
+export async function rebuild(userId: string): Promise<string[]> {
+  const key = `timeline:${userId}`
+  let ids = await recentTweetIds(userId)
+  for (let i = 0; i < 3; i++) {
+    await redis.multi()
+      .del(key)
+      .rpush(key, ...ids) // ends with "0": empty is still a list
+      .expire(key, 72 * 3600)
+      .exec()
+    const again = await recentTweetIds(userId)
+    if (again.join() === ids.join()) break
+    ids = again // something was posted meanwhile: write that
+  }
+  return ids
+}
+```
+
+```rust
+/// A tweet posted between the read and the write would find no list and
+/// be lost, so: write, then read again. From the moment the list exists,
+/// pushes land in it.
+pub async fn rebuild(
+    db: &PgPool,
+    redis: &mut MultiplexedConnection,
+    user_id: i64,
+) -> Result<Vec<String>, Error> {
+    let key = format!("timeline:{user_id}");
+    let mut ids = recent_tweet_ids(db, user_id).await?;
+    for _ in 0..3 {
+        let _: () = redis::pipe()
+            .atomic()
+            .del(&key)
+            .rpush(&key, &ids) // ends with "0": empty is still a list
+            .expire(&key, 72 * 3600)
+            .query_async(redis)
+            .await?;
+        let again = recent_tweet_ids(db, user_id).await?;
+        if again == ids {
+            break;
+        }
+        ids = again; // something was posted meanwhile: write that
+    }
+    Ok(ids)
+}
+```
+
+```ruby
+# A tweet posted between the read and the write would find no list and
+# be lost, so: write, then read again. From the moment the list exists,
+# pushes land in it; anything earlier is in the second read.
+def rebuild
+  values = recent_from_postgres
+  REBUILD_TRIES.times do
+    RedisStore.client.multi do |m|
+      m.del(@key)
+      m.rpush(@key, values) # ends with "0": empty is still a list
+      m.expire(@key, TTL)
+    end
+    again = recent_from_postgres
+    break if again == values
+
+    values = again
+  end
+  values
+end
+
+def recent_from_postgres
+  # Rails would answer the second read from the first one's result.
+  ActiveRecord::Base.uncached do
+    authors = @user.followees
+                   .where(followers_count: ...User::CELEBRITY_THRESHOLD)
+                   .pluck(:id) << @user.id
+    Tweet.where(user_id: authors).order(id: :desc).limit(SIZE)
+         .pluck(:id).map(&:to_s) << SENTINEL
+  end
+end
+```
+
+```sql
+-- The newest tweets of everybody I follow (celebrities excepted:
+-- those are merged in when reading) and my own. One index range per
+-- author on tweets (user_id, id DESC), merged by Postgres.
+SELECT t.id
+FROM tweets t
+WHERE t.user_id IN (
+  SELECT f.followee_id
+  FROM follows f JOIN users u ON u.id = f.followee_id
+  WHERE f.follower_id = 5 AND u.followers_count < 10000
+  UNION ALL
+  SELECT 5
+)
+ORDER BY t.id DESC
+LIMIT 800;
+```
+
+</CodeTabs>
+
+The SQL is the read itself. Celebrities are left out, because they're merged in on every read anyway:
+
+```mermaid
+flowchart LR
+    F["follows<br/>(follower_id = me)"] --> U{followers_count<br/>under 10,000?}
+    U -- yes --> A[authors]
+    M[me] --> A
+    A --> T["tweets (user_id, id DESC)<br/>one index range each"]
+    T --> O["newest 800, plus 0"]
+```
+
+### Measuring it
+
+I posted one tweet at a random moment during each of 300 rebuilds, and then checked whether the list had it. The rebuild's read took about 5.6 ms on my test data (500 followed authors, 100,000 tweets), and the tweet came 0 to 3 ms after it started, so it always landed inside the read.
+
+| Rebuild | New tweets missing from the list |
+|---|---:|
+| read, then write | 300 of 300 |
+| read, write, read again | 0 of 300 |
+
+That's the worst case on purpose: every tweet arrived inside the window. In production most rebuilds see no tweet in those 5 ms. But "most" times 23,000 reads a second still leaves people missing tweets every day, and nobody would ever find out why.
+
+---
+
+## Pages that don't repeat
+
+`LIMIT 20 OFFSET 10000` reads 10,020 rows and throws away 10,000. And if three tweets arrive while you read page 1, page 2 begins with three tweets you've already seen, because everything moved down three places.
+
+A **keyset** page asks a different question: "20 tweets with an id below the last one I saw". Equally fast on page 1 and page 500, with no repeats however much is posted in between. The cursor is simply the last id of the page.
+
+Home timelines end after about 800 tweets plus the celebrities'. A real service would continue from the database at that point. Very few people scroll that far.
+
+---
+
+## From ids to tweets
+
+The lists hold ids, not text. If they held the tweet itself, every edit, every like count and every name change would have to be written into millions of copies.
+
+Turning 20 ids into 20 tweets takes three queries, however many there are: the tweets, their authors, and which of them I liked. Not one query per tweet, the classic **N+1** mistake. A test counts the queries, so the mistake can't come back unnoticed.
+
+A deleted tweet's id stays in people's lists. It simply isn't found here, and is left out. This is **lazy deletion**: instead of hunting the id down in millions of lists, let readers skip it. A page can then hold fewer than 20 tweets, which is why the cursor, not the number of tweets, tells the app whether there's more.
+
+---
+
+## Two people at once
+
+Three races live in the follow and like buttons, and each is closed by the database rather than by the code.
+
+**A double tap on "like".** Both requests try to insert the same `(user, tweet)` row. The unique index refuses the second, and the counter is only touched by the one that got in.
+
+**Two likes at the same time.** Reading `likes_count`, adding one in the app and writing it back loses a like when two people do it together: both read 5, both write 6. `likes_count = likes_count + 1` runs inside Postgres, where the row is locked, so both count.
+
+**Alice follows Bob while Bob follows Alice.** Each follow changes two counters: the follower's `following_count` and the followee's `followers_count`. Alice's transaction locks Alice's row, then wants Bob's. Bob's transaction locks Bob's row, then wants Alice's. Each waits for the other, forever. Postgres notices after a second and kills one of them with a **deadlock** error.
+
+```mermaid
+sequenceDiagram
+    participant A as Alice follows Bob
+    participant P as Postgres
+    participant B as Bob follows Alice
+    A->>P: lock Alice (following + 1)
+    B->>P: lock Bob (following + 1)
+    A->>P: lock Bob (followers + 1)
+    Note over A: waits for Bob's transaction
+    B->>P: lock Alice (followers + 1)
+    Note over B: waits for Alice's transaction
+    P-->>B: deadlock detected: rolled back
+```
+
+The fix is to always lock in the same order, whoever follows whom: the smaller user id first. Then both transactions start with the same row. The second one waits for the first to finish, and then goes ahead.
+
+<CodeTabs>
+
+```go
+// Follow is safe to call twice, and safe while the other person follows
+// back at the same moment.
+func Follow(ctx context.Context, db *sql.DB, follower, followee int64) (
+	bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO follows (follower_id, followee_id) VALUES ($1, $2)
+		ON CONFLICT DO NOTHING`, follower, followee)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, nil // already following: the same answer as before
+	}
+
+	// Both counters, always the smaller user id first. Alice following
+	// Bob while Bob follows Alice would otherwise lock Alice then wait
+	// for Bob, and Bob then wait for Alice: a deadlock.
+	type bump struct {
+		id     int64
+		column string
+	}
+	bumps := []bump{
+		{follower, "following_count"},
+		{followee, "followers_count"},
+	}
+	slices.SortFunc(bumps, func(a, b bump) int {
+		return cmp.Compare(a.id, b.id)
+	})
+	for _, b := range bumps {
+		_, err := tx.ExecContext(ctx, `UPDATE users SET `+b.column+
+			` = `+b.column+` + 1 WHERE id = $1`, b.id)
+		if err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
+}
+```
+
+```ts
+// Safe to call twice, and safe while the other person follows back at
+// the same moment.
+export async function follow(
+  follower: number, followee: number,
+): Promise<boolean> {
+  return transaction(async (tx) => {
+    const { rowCount } = await tx.query(
+      `INSERT INTO follows (follower_id, followee_id) VALUES ($1, $2)
+       ON CONFLICT DO NOTHING`, [follower, followee])
+    if (rowCount === 0) return false // already following
+
+    // Always the smaller user id first, or Alice and Bob following
+    // each other at once lock in opposite orders: a deadlock.
+    const bumps: [number, string][] = [
+      [follower, 'following_count'],
+      [followee, 'followers_count'],
+    ]
+    bumps.sort((a, b) => a[0] - b[0])
+    for (const [id, column] of bumps) {
+      await tx.query(
+        `UPDATE users SET ${column} = ${column} + 1 WHERE id = $1`, [id])
+    }
+    return true
+  })
+}
+```
+
+```rust
+const FOLLOWING_PLUS_ONE: &str =
+    "UPDATE users SET following_count = following_count + 1 WHERE id = $1";
+const FOLLOWERS_PLUS_ONE: &str =
+    "UPDATE users SET followers_count = followers_count + 1 WHERE id = $1";
+
+/// Safe to call twice, and safe while the other person follows back at
+/// the same moment.
+pub async fn follow(
+    db: &PgPool,
+    follower: i64,
+    followee: i64,
+) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    let inserted = sqlx::query(
+        "INSERT INTO follows (follower_id, followee_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(follower)
+    .bind(followee)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Ok(false); // already following
+    }
+
+    // Always the smaller user id first, or Alice and Bob following each
+    // other at once lock in opposite orders: a deadlock.
+    let mut bumps = [
+        (follower, FOLLOWING_PLUS_ONE),
+        (followee, FOLLOWERS_PLUS_ONE),
+    ];
+    bumps.sort_by_key(|(id, _)| *id);
+    for (id, sql) in bumps {
+        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+```
+
+```ruby
+def self.follow(follower, followee)
+  Follow.transaction do
+    Follow.create!(follower:, followee:) # the unique index guards it
+    bump_counters(follower, followee, +1)
+  end
+  HomeTimeline.invalidate(follower.id) # rebuilt with the new author
+  true
+rescue ActiveRecord::RecordNotUnique
+  false # already following: the same answer as before
+end
+
+# Always the smaller user id first. Alice following Bob while Bob
+# follows Alice would otherwise lock Alice then wait for Bob, and Bob
+# then wait for Alice: a deadlock.
+def self.bump_counters(follower, followee, delta)
+  [[follower.id, :following_count], [followee.id, :followers_count]]
+    .sort_by(&:first)
+    .each { |id, column| User.update_counters(id, column => delta) }
+end
+```
+
+```sql
+CREATE TABLE users (
+  id               bigint PRIMARY KEY,
+  followers_count  integer NOT NULL DEFAULT 0,
+  following_count  integer NOT NULL DEFAULT 0
+);
+
+CREATE TABLE follows (
+  follower_id  bigint NOT NULL REFERENCES users,
+  followee_id  bigint NOT NULL REFERENCES users,
+  PRIMARY KEY (follower_id, followee_id), -- following twice: one row
+  CHECK (follower_id <> followee_id)      -- nobody follows themselves
+);
+CREATE INDEX follows_by_followee ON follows (followee_id); -- fan-out
+
+INSERT INTO users (id) VALUES (2), (5);
+
+-- User 5 follows user 2.
+BEGIN;
+INSERT INTO follows (follower_id, followee_id) VALUES (5, 2)
+ON CONFLICT DO NOTHING;  -- no row: already following, stop here
+-- The smaller id first, whoever follows whom.
+UPDATE users SET followers_count = followers_count + 1 WHERE id = 2;
+UPDATE users SET following_count = following_count + 1 WHERE id = 5;
+COMMIT;
+```
+
+</CodeTabs>
+
+I ran 30 pairs of people following each other at the same moment, with a millisecond between the two counter updates so that the window was easy to hit. The two versions differed only in the order of the updates.
+
+| Counter order | Deadlocks in 30 pairs |
+|---|---:|
+| follower first, then followee | 29 |
+| smaller id first | 0 |
+
+A deadlock isn't data loss: Postgres rolls one side back, and the user sees an error and taps again. But "following someone sometimes fails" is a bug report nobody can reproduce, and the fix is two lines.
+
+The Rust version, by the way, has the two `UPDATE` statements written out as constants. The other versions build the statement from the column name. The sqlx version I used refuses a query string assembled at runtime unless you wrap it to say you've checked it, which is a nudge worth following: two fixed statements are easier to read anyway.
+
+---
+
+## Every lock and guard
+
+| Race or mistake | What stops it |
+|---|---|
+| A tweet saved but never fanned out | the job is written in the same transaction |
+| A fan-out job running twice | reading removes duplicate ids |
+| Jobs finishing out of order | reading sorts by id |
+| A tweet posted during a rebuild | write the list, then read Postgres again |
+| Rails answering that second read from its cache | the read runs uncached |
+| Two ids from one process at the same moment | a mutex around the generator |
+| The clock jumping back | the generator never goes back in time |
+| Following twice | unique index on `(follower_id, followee_id)` |
+| Following yourself | a `CHECK` constraint |
+| A double-tapped like | unique index on `(user_id, tweet_id)` |
+| Two likes at once | `likes_count + 1` inside Postgres |
+| Two people following each other at once | counters updated in user id order |
+| A deleted tweet in millions of lists | skipped when ids become tweets |
+
+Almost every line is the database's job, not the app's. The app's code is what tells the database which rule to enforce.
+
+---
+
+## When things break
+
+| Broken | What happens |
+|---|---|
+| Redis loses its memory | nothing is lost; each timeline is rebuilt at its owner's next visit |
+| Redis is down | home timelines fail; posting, profiles and user timelines work; fan-out jobs wait and retry |
+| A fan-out job dies halfway | it runs again; duplicates are removed when reading |
+| The job workers fall behind | tweets arrive late; nothing is lost |
+| Postgres is down | everything stops |
+
+The dangerous one is the first. Redis coming back empty means that *every* active user's next read is a rebuild, and Postgres gets the whole site's reading load at once, exactly when it's least prepared. This is a **thundering herd**. The usual defences: warm the lists of the most active users before letting traffic back, limit how many rebuilds run at the same time and let the rest wait, and keep Redis replicated so that losing one machine isn't losing the data.
+
+What I'd watch:
+
+- **The age of the oldest fan-out job**, not the number of requests. If it grows, followers see tweets later and later, and nothing else will say so.
+- **The rebuild rate.** A sudden rise means lists are being lost or expired faster than expected.
+- **The rebuild retry rate.** If second reads often differ, rebuilds and posts are colliding a lot, and three tries may not be enough.
+- **Timeline latency at the 99th percentile**, split by whether the read was a rebuild.
+
+---
+
+## Scaling further
+
+1. **Split the fan-out.** One job per 1,000 followers instead of one per tweet, so that many workers share a big author and one slow job doesn't hold the rest.
+2. **Shard the lists** by user id across many Redis servers. No read ever needs two users' lists, so this splits cleanly.
+3. **Shard the tweets by author.** A user timeline then lives on one shard. Turning a page of ids into tweets asks several shards at once, so a cache of tweets by id goes in front.
+4. **Put a log like Kafka between posting and fan-out,** so that search, notifications and counting can read the same stream of new tweets.
+5. **Rank.** The list becomes a pool of candidates, and a model chooses and orders what to show when reading. The fan-out still decides what's *eligible*. That's how the "For you" tab sits on top of this design.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Copy when posting | reading is one list | about a million small writes a second |
+| Celebrities when reading | no tweet blocks the queue | a second path, and an edge at the threshold |
+| Ids only in the lists | edits and deletes cost nothing | a query for every page |
+| Lists only for active people | memory for who is actually here | the first read after a break is slow |
+| Counters stored in rows | profiles are cheap | must change in the same transaction, in a fixed order |
+| Ids made by the app | no central counter | each process needs its own worker number |
+
+---
+
+## Questions you might get
+
+**How long until followers see a tweet?** As long as the queue takes: normally under a second. For a celebrity's tweet, no time at all, because it's read straight from the database.
+
+**What happens when I unfollow someone?** My list is deleted, and the next read rebuilds it without them. Removing their ids from my list instead means searching the list and is easy to get subtly wrong. Deleting and rebuilding is simpler and always correct.
+
+**Why Redis lists rather than a table of `(user_id, tweet_id)`?** A table works and is cheaper per byte. But it means about a million inserts a second, on disk, for data that can be recomputed. Several companies use Cassandra as the middle ground: on disk, but built for exactly that write pattern.
+
+**How would you show "42 new tweets"?** Count how many ids in my list are greater than the newest one on screen. Ask every 30 seconds, or push it over a WebSocket.
+
+**What if a celebrity tweets ten times a minute?** Nothing different. Their tweets aren't copied, so their posting rate doesn't matter to the fan-out. It only grows the one small query that readers run.
+
+**Where does this design break first?** In the number of copies. It grows with tweets times followers. That's why the oldest fan-out job's age is the number to watch.
+
+---
+
+## Looking back
+
+The surprising part of this design is how little of it is about storing tweets. Tweets go into one table, with one index. The rest is about where to spend effort: on the writer or on the reader, on everybody or only on who's here, on exact answers or on answers a second late.
+
+And the bugs were where the two kinds of storage meet. Postgres and Redis are each correct on their own. The tweet that went missing during a rebuild, and the cached second read that would make the fix check nothing, both lived in the gap between them. No ordinary test opens that gap; forcing a tweet into it 300 times did, and 300 of 300 is hard to argue with.
