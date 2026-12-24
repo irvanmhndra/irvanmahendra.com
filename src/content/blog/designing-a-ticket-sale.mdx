@@ -13,7 +13,7 @@ A concert goes on sale at 10:00:00. 500,000 people want 20,000 seats. Three thin
 
 I built a small version of that system to learn how it works: an API server, Postgres for seats and orders, Redis for a waiting room, and two background jobs. This article walks through all of it: what it has to do, the numbers that shape it, the data model, how seats are held, how money is taken, how the line works, every race I could find, and the day the whole thing stopped selling while seats were still free.
 
-None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, Rust and TypeScript tabs are translations, checked to compile.
+None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
 
 ---
 
@@ -202,27 +202,6 @@ Steps 2, 4 and 5 are the heart of it:
 
 <CodeTabs>
 
-```ruby
-# Takes all the seats or none. Returns nil if any of them is gone.
-def hold(event, user, seat_ids)
-  Order.transaction do
-    order = Order.create!(event:, user:, expires_at: 8.minutes.from_now)
-
-    # A seat someone is taking this very moment counts as gone.
-    # Nobody waits, so nobody can deadlock either.
-    free = Seat.free.where(event_id: event.id, id: seat_ids)
-               .lock("FOR UPDATE SKIP LOCKED").to_a
-    # Fewer than asked for: roll back, the order goes too.
-    raise ActiveRecord::Rollback if free.size < seat_ids.size
-
-    Seat.where(id: seat_ids)
-        .update_all(status: "held", order_id: order.id,
-                    held_until: order.expires_at)
-    order
-  end
-end
-```
-
 ```go
 // Hold takes all the seats or none. ok is false if any of them is gone.
 func Hold(ctx context.Context, db *sql.DB, eventID, userID int64,
@@ -268,6 +247,59 @@ func Hold(ctx context.Context, db *sql.DB, eventID, userID int64,
 		return 0, false, err
 	}
 	return orderID, true, tx.Commit()
+}
+```
+
+```ts
+// Takes all the seats or none. Returns null if any of them is gone.
+export async function hold(
+  eventId: number,
+  userId: number,
+  seatIds: number[],
+): Promise<number | null> {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const order = await client.query<{ id: number }>(
+      `INSERT INTO orders (event_id, user_id, status, expires_at)
+       VALUES ($1, $2, 'pending', now() + interval '8 minutes')
+       RETURNING id`,
+      [eventId, userId],
+    )
+    const orderId = order.rows[0].id
+
+    // A seat someone is taking this very moment counts as gone.
+    // Nobody waits, so nobody can deadlock either.
+    const free = await client.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM (
+         SELECT id FROM seats
+         WHERE event_id = $1 AND id = ANY($2)
+           AND (status = 'available'
+                OR (status = 'held' AND held_until <= now()))
+         FOR UPDATE SKIP LOCKED
+       ) AS free`,
+      [eventId, seatIds],
+    )
+    if (free.rows[0].n < seatIds.length) {
+      await client.query('ROLLBACK') // the order goes too
+      return null
+    }
+
+    await client.query(
+      `UPDATE seats
+       SET status = 'held', order_id = $1,
+           held_until = now() + interval '8 minutes'
+       WHERE id = ANY($2)`,
+      [orderId, seatIds],
+    )
+    await client.query('COMMIT')
+    return orderId
+  } catch (err) {
+    await client.query('ROLLBACK')
+    throw err
+  } finally {
+    client.release()
+  }
 }
 ```
 
@@ -327,57 +359,25 @@ pub async fn hold(
 }
 ```
 
-```ts
-// Takes all the seats or none. Returns null if any of them is gone.
-export async function hold(
-  eventId: number,
-  userId: number,
-  seatIds: number[],
-): Promise<number | null> {
-  const client = await pool.connect()
-  try {
-    await client.query('BEGIN')
-    const order = await client.query<{ id: number }>(
-      `INSERT INTO orders (event_id, user_id, status, expires_at)
-       VALUES ($1, $2, 'pending', now() + interval '8 minutes')
-       RETURNING id`,
-      [eventId, userId],
-    )
-    const orderId = order.rows[0].id
+```ruby
+# Takes all the seats or none. Returns nil if any of them is gone.
+def hold(event, user, seat_ids)
+  Order.transaction do
+    order = Order.create!(event:, user:, expires_at: 8.minutes.from_now)
 
-    // A seat someone is taking this very moment counts as gone.
-    // Nobody waits, so nobody can deadlock either.
-    const free = await client.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM (
-         SELECT id FROM seats
-         WHERE event_id = $1 AND id = ANY($2)
-           AND (status = 'available'
-                OR (status = 'held' AND held_until <= now()))
-         FOR UPDATE SKIP LOCKED
-       ) AS free`,
-      [eventId, seatIds],
-    )
-    if (free.rows[0].n < seatIds.length) {
-      await client.query('ROLLBACK') // the order goes too
-      return null
-    }
+    # A seat someone is taking this very moment counts as gone.
+    # Nobody waits, so nobody can deadlock either.
+    free = Seat.free.where(event_id: event.id, id: seat_ids)
+               .lock("FOR UPDATE SKIP LOCKED").to_a
+    # Fewer than asked for: roll back, the order goes too.
+    raise ActiveRecord::Rollback if free.size < seat_ids.size
 
-    await client.query(
-      `UPDATE seats
-       SET status = 'held', order_id = $1,
-           held_until = now() + interval '8 minutes'
-       WHERE id = ANY($2)`,
-      [orderId, seatIds],
-    )
-    await client.query('COMMIT')
-    return orderId
-  } catch (err) {
-    await client.query('ROLLBACK')
-    throw err
-  } finally {
-    client.release()
-  }
-}
+    Seat.where(id: seat_ids)
+        .update_all(status: "held", order_id: order.id,
+                    held_until: order.expires_at)
+    order
+  end
+end
 ```
 
 </CodeTabs>
@@ -449,32 +449,6 @@ Trimmed down, it looks like this:
 
 <CodeTabs>
 
-```ruby
-def pay(order, card:)
-  # 1. Commit "paying". Only a pending order in time can start.
-  started = Order.where(id: order.id, status: "pending")
-                 .where("expires_at > now()")
-                 .update_all("status = 'paying', " \
-                             "payment_attempt = payment_attempt + 1")
-  raise OrderExpired if started.zero?
-  attempt = order.reload.payment_attempt
-
-  # 2. Call the payment company, with a key for this attempt.
-  begin
-    key = "order-#{order.id}-#{attempt}"
-    Gateway.charge(key:, amount_cents: order.total_cents, card:)
-  rescue Gateway::Declined
-    return finish(order, attempt, "declined") # back to "pending"
-  rescue Gateway::Unknown
-    # No answer is not a "no". Stay "paying"; a job asks in a minute.
-    return
-  end
-
-  # 3. Commit the result.
-  finish(order, attempt, "succeeded")
-end
-```
-
 ```go
 func Pay(ctx context.Context, db *sql.DB, order Order, card string) error {
 	// 1. Commit "paying". Only a pending order in time can start.
@@ -507,6 +481,38 @@ func Pay(ctx context.Context, db *sql.DB, order Order, card string) error {
 
 	// 3. Commit the result.
 	return finish(ctx, db, order, attempt, "succeeded")
+}
+```
+
+```ts
+export async function pay(order: Order, card: string): Promise<void> {
+  // 1. Commit "paying". Only a pending order in time can start.
+  const { rows } = await db.query<{ payment_attempt: number }>(
+    `UPDATE orders
+     SET status = 'paying', payment_attempt = payment_attempt + 1
+     WHERE id = $1 AND status = 'pending' AND expires_at > now()
+     RETURNING payment_attempt`,
+    [order.id],
+  )
+  if (rows.length === 0) throw new OrderExpiredError()
+  const attempt = rows[0].payment_attempt
+
+  // 2. Call the payment company, with a key for this attempt.
+  try {
+    const key = `order-${order.id}-${attempt}`
+    await gateway.charge(key, order.totalCents, card)
+  } catch (err) {
+    // Declined: back to "pending".
+    if (err instanceof GatewayDeclinedError) {
+      return finish(order, attempt, 'declined')
+    }
+    // No answer is not a "no". Stay "paying"; a job asks in a minute.
+    if (err instanceof GatewayUnknownError) return
+    throw err
+  }
+
+  // 3. Commit the result.
+  await finish(order, attempt, 'succeeded')
 }
 ```
 
@@ -545,36 +551,30 @@ pub async fn pay(
 }
 ```
 
-```ts
-export async function pay(order: Order, card: string): Promise<void> {
-  // 1. Commit "paying". Only a pending order in time can start.
-  const { rows } = await db.query<{ payment_attempt: number }>(
-    `UPDATE orders
-     SET status = 'paying', payment_attempt = payment_attempt + 1
-     WHERE id = $1 AND status = 'pending' AND expires_at > now()
-     RETURNING payment_attempt`,
-    [order.id],
-  )
-  if (rows.length === 0) throw new OrderExpiredError()
-  const attempt = rows[0].payment_attempt
+```ruby
+def pay(order, card:)
+  # 1. Commit "paying". Only a pending order in time can start.
+  started = Order.where(id: order.id, status: "pending")
+                 .where("expires_at > now()")
+                 .update_all("status = 'paying', " \
+                             "payment_attempt = payment_attempt + 1")
+  raise OrderExpired if started.zero?
+  attempt = order.reload.payment_attempt
 
-  // 2. Call the payment company, with a key for this attempt.
-  try {
-    const key = `order-${order.id}-${attempt}`
-    await gateway.charge(key, order.totalCents, card)
-  } catch (err) {
-    // Declined: back to "pending".
-    if (err instanceof GatewayDeclinedError) {
-      return finish(order, attempt, 'declined')
-    }
-    // No answer is not a "no". Stay "paying"; a job asks in a minute.
-    if (err instanceof GatewayUnknownError) return
-    throw err
-  }
+  # 2. Call the payment company, with a key for this attempt.
+  begin
+    key = "order-#{order.id}-#{attempt}"
+    Gateway.charge(key:, amount_cents: order.total_cents, card:)
+  rescue Gateway::Declined
+    return finish(order, attempt, "declined") # back to "pending"
+  rescue Gateway::Unknown
+    # No answer is not a "no". Stay "paying"; a job asks in a minute.
+    return
+  end
 
-  // 3. Commit the result.
-  await finish(order, attempt, 'succeeded')
-}
+  # 3. Commit the result.
+  finish(order, attempt, "succeeded")
+end
 ```
 
 </CodeTabs>
@@ -829,18 +829,6 @@ The fix is five lines in the payment code, four of them a comment:
 
 <CodeTabs>
 
-```ruby
-rescue Gateway::Unknown
-  # Say so, and let the job find out. Guessing "failed" would sell a paid
-  # seat again; guessing "paid" would give it away.
-  #
-  # They can't choose more seats while this is open, and paying again needs no
-  # turn. If they kept their place, a gateway that's down would fill the room
-  # with people who wait, and stop the sale for everybody.
-  WaitingRoom.leave(order.event_id, order.user_id)
-end
-```
-
 ```go
 err := gw.Charge(ctx, order.PaymentKey, order.TotalCents, card)
 if errors.Is(err, ErrUnknown) {
@@ -853,6 +841,21 @@ if errors.Is(err, ErrUnknown) {
 	// for everybody.
 	waitingRoom.Leave(ctx, order.EventID, order.UserID)
 	return nil
+}
+```
+
+```ts
+try {
+  await gateway.charge(order.paymentKey, order.totalCents, card)
+} catch (err) {
+  if (!(err instanceof GatewayUnknownError)) throw err
+  // Say so, and let the job find out. Guessing "failed" would sell a paid
+  // seat again; guessing "paid" would give it away.
+  //
+  // They can't choose more seats while this is open, and paying again needs no
+  // turn. If they kept their place, a gateway that's down would fill the room
+  // with people who wait, and stop the sale for everybody.
+  await waitingRoom.leave(order.eventId, order.userId)
 }
 ```
 
@@ -874,19 +877,16 @@ match gateway.charge(&order.payment_key, card).await {
 }
 ```
 
-```ts
-try {
-  await gateway.charge(order.paymentKey, order.totalCents, card)
-} catch (err) {
-  if (!(err instanceof GatewayUnknownError)) throw err
-  // Say so, and let the job find out. Guessing "failed" would sell a paid
-  // seat again; guessing "paid" would give it away.
-  //
-  // They can't choose more seats while this is open, and paying again needs no
-  // turn. If they kept their place, a gateway that's down would fill the room
-  // with people who wait, and stop the sale for everybody.
-  await waitingRoom.leave(order.eventId, order.userId)
-}
+```ruby
+rescue Gateway::Unknown
+  # Say so, and let the job find out. Guessing "failed" would sell a paid
+  # seat again; guessing "paid" would give it away.
+  #
+  # They can't choose more seats while this is open, and paying again needs no
+  # turn. If they kept their place, a gateway that's down would fill the room
+  # with people who wait, and stop the sale for everybody.
+  WaitingRoom.leave(order.event_id, order.user_id)
+end
 ```
 
 </CodeTabs>

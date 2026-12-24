@@ -18,7 +18,7 @@ Calling an email API is one line of code. Building a notification system is ever
 
 I built a small notification service to find out: an API server, Postgres, Redis, a pool of background workers, and fake email, SMS and push providers that can be told to fail in every way a real one does. This article walks through all of it, including three ways it managed to send a message twice, or not at all, before I fixed them.
 
-None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, Rust and TypeScript tabs are translations, checked to compile.
+None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
 
 ---
 
@@ -265,32 +265,6 @@ So here **the row is the job**. Saving the notification and its deliveries is on
 
 <CodeTabs>
 
-```ruby
-CLAIM = <<~SQL
-  UPDATE deliveries
-  SET status = 'queued', leased_until = now() + interval '15 minutes'
-  WHERE id IN (
-    SELECT id FROM deliveries
-    WHERE status = 'pending' AND priority = :priority AND due_at <= now()
-    ORDER BY due_at LIMIT :room
-    FOR UPDATE SKIP LOCKED
-  )
-  RETURNING id
-SQL
-
-# Moves what is due into the queue. Any number of dispatchers may run at
-# once: SKIP LOCKED never hands the same row to two of them.
-def dispatch(priority, room)
-  sql = Delivery.sanitize_sql_array([CLAIM, { priority:, room: }])
-  ids = Delivery.returning_values(sql)
-
-  # Committed first, pushed second. If we die in between, the lease runs
-  # out and the row comes round again.
-  Sidekiq::Client.push_bulk("class" => DeliverJob, "queue" => priority,
-                            "args" => ids.map { |id| [id] })
-end
-```
-
 ```go
 // Dispatch moves what is due into the queue. Any number of dispatchers
 // may run at once: SKIP LOCKED never hands the same row to two of them.
@@ -329,6 +303,29 @@ func Dispatch(ctx context.Context, db *sql.DB, q Queue,
 }
 ```
 
+```ts
+// Moves what is due into the queue. Any number of dispatchers may run at
+// once: SKIP LOCKED never hands the same row to two of them.
+export async function dispatch(priority: string, room: number) {
+  const { rows } = await db.query<{ id: string }>(
+    `UPDATE deliveries
+     SET status = 'queued', leased_until = now() + interval '15 minutes'
+     WHERE id IN (
+       SELECT id FROM deliveries
+       WHERE status = 'pending' AND priority = $1 AND due_at <= now()
+       ORDER BY due_at LIMIT $2
+       FOR UPDATE SKIP LOCKED
+     )
+     RETURNING id`,
+    [priority, room],
+  )
+
+  // Committed first, pushed second. If we die in between, the lease
+  // runs out and the row comes round again.
+  await queue.push(priority, rows.map((r) => r.id))
+}
+```
+
 ```rust
 /// Moves what is due into the queue. Any number of dispatchers may run at
 /// once: SKIP LOCKED never hands the same row to two of them.
@@ -360,27 +357,30 @@ pub async fn dispatch(
 }
 ```
 
-```ts
-// Moves what is due into the queue. Any number of dispatchers may run at
-// once: SKIP LOCKED never hands the same row to two of them.
-export async function dispatch(priority: string, room: number) {
-  const { rows } = await db.query<{ id: string }>(
-    `UPDATE deliveries
-     SET status = 'queued', leased_until = now() + interval '15 minutes'
-     WHERE id IN (
-       SELECT id FROM deliveries
-       WHERE status = 'pending' AND priority = $1 AND due_at <= now()
-       ORDER BY due_at LIMIT $2
-       FOR UPDATE SKIP LOCKED
-     )
-     RETURNING id`,
-    [priority, room],
+```ruby
+CLAIM = <<~SQL
+  UPDATE deliveries
+  SET status = 'queued', leased_until = now() + interval '15 minutes'
+  WHERE id IN (
+    SELECT id FROM deliveries
+    WHERE status = 'pending' AND priority = :priority AND due_at <= now()
+    ORDER BY due_at LIMIT :room
+    FOR UPDATE SKIP LOCKED
   )
+  RETURNING id
+SQL
 
-  // Committed first, pushed second. If we die in between, the lease
-  // runs out and the row comes round again.
-  await queue.push(priority, rows.map((r) => r.id))
-}
+# Moves what is due into the queue. Any number of dispatchers may run at
+# once: SKIP LOCKED never hands the same row to two of them.
+def dispatch(priority, room)
+  sql = Delivery.sanitize_sql_array([CLAIM, { priority:, room: }])
+  ids = Delivery.returning_values(sql)
+
+  # Committed first, pushed second. If we die in between, the lease runs
+  # out and the row comes round again.
+  Sidekiq::Client.push_bulk("class" => DeliverJob, "queue" => priority,
+                            "args" => ids.map { |id| [id] })
+end
 ```
 
 </CodeTabs>
@@ -428,24 +428,6 @@ Layers 2 and 3 in code:
 
 <CodeTabs>
 
-```ruby
-# Takes a queued delivery. Only one worker's UPDATE can match.
-def claim(id)
-  claimed = Delivery.where(id:, status: "queued")
-                    .update_all(["status = 'sending', claims = claims + 1, " \
-                                 "leased_until = ?", 2.minutes.from_now])
-  Delivery.find(id) if claimed == 1
-end
-
-# Every later write: only while the row is still ours. A worker that froze
-# past its lease holds an old number and changes nothing.
-def finish(**changes)
-  mine = Delivery.where(id: @delivery.id, status: "sending",
-                        claims: @delivery.claims)
-  mine.update_all(leased_until: nil, **changes)
-end
-```
-
 ```go
 // Claim takes a queued delivery and returns our claim number, or 0 if
 // another worker got there first.
@@ -477,6 +459,33 @@ func Finish(ctx context.Context, db *sql.DB, id string, claims int,
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
+}
+```
+
+```ts
+// Takes a queued delivery. Returns our claim number, or null if another
+// worker got there first.
+export async function claim(id: string): Promise<number | null> {
+  const { rows } = await db.query<{ claims: number }>(
+    `UPDATE deliveries
+     SET status = 'sending', claims = claims + 1,
+         leased_until = now() + interval '2 minutes'
+     WHERE id = $1 AND status = 'queued'
+     RETURNING claims`,
+    [id],
+  )
+  return rows[0]?.claims ?? null
+}
+
+// Writes the result, but only while the row is still ours. A worker that
+// froze past its lease holds an old number and changes nothing.
+export async function finish(id: string, claims: number, status: string) {
+  const { rowCount } = await db.query(
+    `UPDATE deliveries SET status = $3, leased_until = NULL
+     WHERE id = $1 AND status = 'sending' AND claims = $2`,
+    [id, claims, status],
+  )
+  return rowCount === 1
 }
 ```
 
@@ -517,31 +526,22 @@ pub async fn finish(
 }
 ```
 
-```ts
-// Takes a queued delivery. Returns our claim number, or null if another
-// worker got there first.
-export async function claim(id: string): Promise<number | null> {
-  const { rows } = await db.query<{ claims: number }>(
-    `UPDATE deliveries
-     SET status = 'sending', claims = claims + 1,
-         leased_until = now() + interval '2 minutes'
-     WHERE id = $1 AND status = 'queued'
-     RETURNING claims`,
-    [id],
-  )
-  return rows[0]?.claims ?? null
-}
+```ruby
+# Takes a queued delivery. Only one worker's UPDATE can match.
+def claim(id)
+  claimed = Delivery.where(id:, status: "queued")
+                    .update_all(["status = 'sending', claims = claims + 1, " \
+                                 "leased_until = ?", 2.minutes.from_now])
+  Delivery.find(id) if claimed == 1
+end
 
-// Writes the result, but only while the row is still ours. A worker that
-// froze past its lease holds an old number and changes nothing.
-export async function finish(id: string, claims: number, status: string) {
-  const { rowCount } = await db.query(
-    `UPDATE deliveries SET status = $3, leased_until = NULL
-     WHERE id = $1 AND status = 'sending' AND claims = $2`,
-    [id, claims, status],
-  )
-  return rowCount === 1
-}
+# Every later write: only while the row is still ours. A worker that froze
+# past its lease holds an old number and changes nothing.
+def finish(**changes)
+  mine = Delivery.where(id: @delivery.id, status: "sending",
+                        claims: @delivery.claims)
+  mine.update_all(leased_until: nil, **changes)
+end
 ```
 
 </CodeTabs>
