@@ -1,0 +1,843 @@
+---
+title: "Never Lost, Never Twice: Designing a Notification System"
+excerpt: "Calling an email API is one line. Not losing a message when a worker dies, not sending it twice when the network lies, keeping login codes fast during a campaign to millions, and surviving a provider that goes quiet: a full walk through a notification system I built."
+publishedAt: 2026-12-24
+readingTime: 25
+tags: ["system-design", "distributed-systems", "postgres", "redis", "engineering"]
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Calling an email API is one line of code. Building a notification system is everything around that line:
+
+- How do you not lose a notification when a worker dies halfway?
+- How do you not send it twice when a retry happens?
+- How does a login code arrive in seconds while a campaign is going out to a million people?
+- And what do you do when the email provider itself is down, or worse, slow?
+
+I built a small notification service to find out: an API server, Postgres, Redis, a pool of background workers, and fake email, SMS and push providers that can be told to fail in every way a real one does. This article walks through all of it, including three ways it managed to send a message twice, or not at all, before I fixed them.
+
+None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, Rust and TypeScript tabs are translations, checked to compile.
+
+---
+
+## What it has to do
+
+Other services send a *template* to a *user*: "login code to user 1", "order shipped to user 7". The service decides the rest:
+
+- Deliver by email, SMS or push, now or at a set time.
+- Respect the user: categories they switched off, quiet hours at night, at most 3 marketing messages a day.
+- Send campaigns to every user.
+- Say what became of each message, even when the provider reports it hours later.
+
+And how well:
+
+- **An accepted notification is never lost, and a retry never sends it twice.**
+- Login codes arrive in seconds, whatever else is going on.
+- It survives a provider that is down, slow, or silent.
+- Whoever calls us never waits for a provider.
+
+The first line contains a contradiction, and it's worth saying out loud early. "Never lost" and "never twice" can't both be guaranteed across a network. If you send and the answer never comes back, you either try again (and maybe send twice) or you don't (and maybe never sent it). Every design picks a side for that moment. This one prefers *not twice*, and the rest of the article shows how far that can be pushed.
+
+Left out on purpose: a template editor, an in-app inbox, and open and click tracking.
+
+---
+
+## The numbers
+
+Say 10 million users, 5 notifications a day each:
+
+| | |
+|---|---|
+| Notifications | 50 million a day, about 600 a second, 3,000 a second at peak |
+| One campaign to everybody | 10 million rows. At 1,000 a second, **almost 3 hours** |
+| Storage | 50 million rows of ~500 bytes: 25 GB a day. Keep 30 to 90 days, partitioned by day |
+
+Three more numbers shaped the design more than those.
+
+**Workers.** A call to a provider takes about 200 ms, nearly all of it waiting. 3,000 a second times 0.2 seconds is **600 calls in flight at once**. If the provider slows down to 2 seconds per call, that becomes 6,000. A slow provider is worse than a dead one: a dead one fails fast, a slow one eats every thread you have. That's why there are timeouts, a circuit breaker, and separate threads for what's urgent.
+
+**Writes.** Each delivery is written about five times: saved, queued, claimed, "I'm asking the provider now", sent. 3,000 a second means 15,000 writes a second. Postgres can do it with batching and decent disks, but it's the first thing to get tight.
+
+**The provider's rate limit.** 10 million emails at 100 a second, the limit of the first email provider here, take **28 hours**. At that point nobody's servers matter. You need a higher limit, a second provider, or to start the day before.
+
+So the real constraints are: a campaign and a login code can't stand in the same line, and the bottleneck is usually the provider, not us.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    svc["Other services"]
+    api["API server"]
+    pg[("PostgreSQL<br/>notifications, deliveries")]
+    disp["Dispatcher<br/>every 5 s, and on each request"]
+    q[("Redis queues<br/>critical / default / bulk")]
+    w["Workers<br/>rules, rate limit, breaker"]
+    prov["Email, SMS and<br/>push providers"]
+
+    svc -- "POST, Idempotency-Key" --> api
+    api -- "one transaction" --> pg
+    api -- "202" --> svc
+    pg -- "what's due?" --> disp
+    disp --> q --> w
+    w --> prov
+    w -- "sent / retry at / dead" --> pg
+    prov -- "signed receipt" --> api
+```
+
+The most important idea is in the middle: **Postgres is the queue, and Redis only holds what's due right now.** You can lose all of Redis and lose nothing, because every unfinished delivery is a row with a time on it.
+
+Each part has one job, and it's worth knowing what happens without it:
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| API server | save, and say "I have it" | callers get no `202` and keep the message themselves |
+| Postgres | remember | nothing works. The one part that needs a replica |
+| Dispatcher | "what is due now?" | messages wait. Any number of them may run |
+| Redis | a short list of work for right now | messages wait |
+| Workers | rules, call, result | the lease ends, others go on |
+| Providers | the last mile | the other provider, or wait |
+
+Here's a login code going through it:
+
+```mermaid
+sequenceDiagram
+    participant A as Auth service
+    participant R as API server
+    participant P as Postgres
+    participant Q as Redis
+    participant W as Worker
+    participant S as SMS provider
+    A->>R: POST /v1/notifications, Idempotency-Key
+    R->>P: notification + delivery (pending), COMMIT
+    R-->>A: 202
+    R->>Q: wake up the dispatcher
+    Q->>P: due? set "queued", lease 15 min
+    Q->>W: deliver 7c…
+    W->>P: claim it: "sending", claims = 1, lease 2 min
+    W->>W: expired? allowed? provider free?
+    W->>S: send, key 7c…
+    S-->>W: accepted
+    W->>P: "sent", if claims is still 1
+    S-->>R: later: signed receipt "delivered"
+```
+
+The `202` comes after the commit and before any sending. That is the whole promise of the API: *I have it*, not *it arrived*.
+
+And the life of one delivery:
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending
+    pending --> queued: due, dispatched
+    queued --> sending: a worker claims it
+    sending --> sent: provider accepted
+    sending --> pending: failed, quiet hours, throttled
+    sending --> skipped: opted out, expired, over the cap
+    sending --> bounced: address doesn't exist
+    sending --> dead: 6 failures, dead workers included
+    queued --> pending: lease ran out
+    sending --> pending: lease ran out
+    sent --> delivered: receipt
+    sent --> bounced: receipt
+    dead --> pending: retried by a person
+```
+
+---
+
+## The API
+
+| | |
+|---|---|
+| `POST /v1/notifications` | send. `202` means saved, not delivered |
+| `GET /v1/notifications/:id` | what became of it, per channel |
+| `GET` and `PUT /v1/users/:id/preferences` | opt in and out |
+| `POST /v1/campaigns`, `GET /v1/campaigns/:id` | send to everyone, watch progress |
+| `GET /v1/dead-letters`, `POST …/:id/retry` | what we gave up on |
+| `POST /v1/receipts/:provider` | called by the providers |
+
+```
+POST /v1/notifications            Idempotency-Key: login-8841
+{"user_id": 1, "template": "login_code", "data": {"code": "493021"}}
+
+202 {"id": 12, "deliveries": [{"channel": "sms", "status": "pending"}]}
+```
+
+Every possible answer tells the caller exactly what to do:
+
+| Answer | Means | The caller |
+|---|---|---|
+| `202` | saved | done |
+| `200` | the same `Idempotency-Key` with the same content: here's the first one | done |
+| `409 idempotency_key_reused` | the same key with *different* content | has a bug. Sending either one would be a guess |
+| `422 missing_data` | the template needs more | has a bug |
+| no answer, or `5xx` | nobody knows | sends it again, with the same key |
+
+The `422` deserves a word. A login code template that needs `code` and doesn't get it is refused right at the door. An error here reaches the developer who made it, in their own request. The same error in a worker an hour later reaches nobody.
+
+**Receipts** come from outside, so anyone could send one. The provider signs the timestamp and the body (`HMAC(secret, "timestamp.body")`), and anything unsigned, wrongly signed, or older than 5 minutes is refused. A repeated receipt changes nothing. A receipt for a message we don't know gets `204` anyway, because asking the provider to retry wouldn't help anyone.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    clients ||--o{ notifications : sends
+    users ||--o{ notifications : receives
+    users ||--o{ preferences : ""
+    templates ||--o{ notifications : ""
+    campaigns ||--o{ notifications : "fans out to"
+    notifications ||--|{ deliveries : "one per channel"
+    notifications {
+        text idempotency_key "unique per client"
+        jsonb data "fills the template"
+    }
+    deliveries {
+        text status
+        timestamp due_at "not before"
+        timestamp expires_at "not after"
+        timestamp leased_until "presumed dead after"
+        int claims "fencing token"
+        int failures
+        text provider "whom to ask again"
+    }
+    campaigns {
+        bigint cursor "last user handled"
+    }
+    templates {
+        text category "security, transactional, marketing"
+        text priority "critical, default, bulk"
+        text_array channels
+        int ttl_seconds "a code is useless after 5 minutes"
+    }
+    users {
+        text email
+        text phone
+        text push_token
+        text time_zone
+        int quiet_from "hour, in their zone"
+        int quiet_to
+    }
+```
+
+There's **one delivery row per channel**, because the email can fail while the push succeeds, and each needs its own state.
+
+**The caller says what, the template says how.** A service sends "login_code to user 1". Which channels, how urgent, which rules apply: all of that lives in the template. Otherwise every team decides for itself that its message is critical.
+
+The indexes each answer one question:
+
+| Index | Which question it answers |
+|---|---|
+| `deliveries (priority, due_at) WHERE status = 'pending'` | "what's due?", every 5 seconds. Partial, so millions of sent rows aren't in it |
+| `deliveries (leased_until) WHERE status IN ('queued', 'sending')` | "whose worker died?" |
+| `deliveries (notification_id, channel)` unique | one delivery per channel, never two |
+| `notifications (client_id, idempotency_key)` unique | the caller sent it again |
+| `notifications (campaign_id, user_id)` unique | nobody gets a campaign twice, even if the batch job has a bug |
+
+`preferences` only holds what differs from "everything on". 10 million users who never opened the settings page need no rows.
+
+The best way I found to understand the model is to follow one email through a bad day:
+
+| Time | What happens | `status` | `due_at` | `leased_until` | `claims` | `failures` | `provider` |
+|---|---|---|---|---|---|---|---|
+| 9:00:00 | accepted | pending | 9:00:00 | | 0 | 0 | |
+| 9:00:00 | dispatched | queued | | 9:15:00 | 0 | 0 | |
+| 9:00:01 | worker 1 claims it, calls mailpost | sending | | 9:02:01 | 1 | 0 | mailpost |
+| 9:00:01 | 503: surely not sent | pending | 9:00:04 | | 1 | 1 | *empty again* |
+| 9:00:05 | worker 2, mailpost again | sending | | 9:02:05 | 2 | 1 | mailpost |
+| 9:00:15 | no answer for 10 s: maybe sent | pending | 9:00:22 | | 2 | 2 | **mailpost** |
+| 9:00:25 | worker 3 asks mailpost, with the same key | sending | | 9:02:25 | 3 | 2 | mailpost |
+| 9:00:25 | "I have that one already" | sent | | | 3 | 2 | mailpost |
+
+Everything anybody needs to carry on is in the row. No worker has to remember anything, and that's exactly why any of them is allowed to die.
+
+---
+
+## Never lost: the row is the job
+
+The obvious code is "save the row, then push a job to the queue". It has a hole: if the process dies between those two lines, the row exists but nobody will ever send it. (This is the problem the **outbox pattern** solves.)
+
+So here **the row is the job**. Saving the notification and its deliveries is one transaction, and nothing else happens in the request. A dispatcher asks Postgres "what's due?" and moves it to Redis:
+
+<CodeTabs>
+
+```ruby
+CLAIM = <<~SQL
+  UPDATE deliveries
+  SET status = 'queued', leased_until = now() + interval '15 minutes'
+  WHERE id IN (
+    SELECT id FROM deliveries
+    WHERE status = 'pending' AND priority = :priority AND due_at <= now()
+    ORDER BY due_at LIMIT :room
+    FOR UPDATE SKIP LOCKED
+  )
+  RETURNING id
+SQL
+
+# Moves what is due into the queue. Any number of dispatchers may run at
+# once: SKIP LOCKED never hands the same row to two of them.
+def dispatch(priority, room)
+  sql = Delivery.sanitize_sql_array([CLAIM, { priority:, room: }])
+  ids = Delivery.returning_values(sql)
+
+  # Committed first, pushed second. If we die in between, the lease runs
+  # out and the row comes round again.
+  Sidekiq::Client.push_bulk("class" => DeliverJob, "queue" => priority,
+                            "args" => ids.map { |id| [id] })
+end
+```
+
+```go
+// Dispatch moves what is due into the queue. Any number of dispatchers
+// may run at once: SKIP LOCKED never hands the same row to two of them.
+func Dispatch(ctx context.Context, db *sql.DB, q Queue,
+	priority string, room int) error {
+	rows, err := db.QueryContext(ctx, `
+		UPDATE deliveries
+		SET status = 'queued', leased_until = now() + interval '15 minutes'
+		WHERE id IN (
+		  SELECT id FROM deliveries
+		  WHERE status = 'pending' AND priority = $1 AND due_at <= now()
+		  ORDER BY due_at LIMIT $2
+		  FOR UPDATE SKIP LOCKED
+		)
+		RETURNING id`, priority, room)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	// Committed first, pushed second. If we die in between, the lease
+	// runs out and the row comes round again.
+	return q.Push(ctx, priority, ids)
+}
+```
+
+```rust
+/// Moves what is due into the queue. Any number of dispatchers may run at
+/// once: SKIP LOCKED never hands the same row to two of them.
+pub async fn dispatch(
+    db: &PgPool,
+    queue: &impl Queue,
+    priority: &str,
+    room: i64,
+) -> sqlx::Result<()> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "UPDATE deliveries
+         SET status = 'queued', leased_until = now() + interval '15 minutes'
+         WHERE id IN (
+           SELECT id FROM deliveries
+           WHERE status = 'pending' AND priority = $1 AND due_at <= now()
+           ORDER BY due_at LIMIT $2
+           FOR UPDATE SKIP LOCKED
+         )
+         RETURNING id",
+    )
+    .bind(priority)
+    .bind(room)
+    .fetch_all(db)
+    .await?;
+
+    // Committed first, pushed second. If we die in between, the lease
+    // runs out and the row comes round again.
+    queue.push(priority, ids).await
+}
+```
+
+```ts
+// Moves what is due into the queue. Any number of dispatchers may run at
+// once: SKIP LOCKED never hands the same row to two of them.
+export async function dispatch(priority: string, room: number) {
+  const { rows } = await db.query<{ id: string }>(
+    `UPDATE deliveries
+     SET status = 'queued', leased_until = now() + interval '15 minutes'
+     WHERE id IN (
+       SELECT id FROM deliveries
+       WHERE status = 'pending' AND priority = $1 AND due_at <= now()
+       ORDER BY due_at LIMIT $2
+       FOR UPDATE SKIP LOCKED
+     )
+     RETURNING id`,
+    [priority, room],
+  )
+
+  // Committed first, pushed second. If we die in between, the lease
+  // runs out and the row comes round again.
+  await queue.push(priority, rows.map((r) => r.id))
+}
+```
+
+</CodeTabs>
+
+That one loop does the work of four features at once, because they're all just a `due_at`:
+
+- **new notifications**: due now;
+- **scheduled sending and quiet hours**: due later;
+- **retries**: due a bit later after a failure;
+- **crash recovery**: due again when a lease runs out.
+
+**Leases.** A claimed row gets a time after which its holder is presumed dead. A worker that dies never says so, but its lease runs out, and the dispatcher hands the row out again. `FOR UPDATE SKIP LOCKED` lets several dispatchers run side by side without ever giving out the same row twice.
+
+I ran the Go version against a real Postgres: two dispatchers at the same moment, room for 30 each, 50 rows due and one due in an hour. They handed out 50 rows between them, no duplicates, and the future row stayed where it was.
+
+Where can it die? Cut anywhere:
+
+| We die | What is left | Who goes on |
+|---|---|---|
+| before the commit | nothing, and no `202` | the caller sends it again |
+| after the commit | a `pending` row | the next dispatcher, within 5 seconds |
+| after "queued" is saved, before Redis has it | a `queued` row with a lease | after 15 minutes it's `pending` again |
+| before the call to the provider | `sending`, leased for 2 minutes | after that, a retry |
+| during the call | `sending`, and the provider's name | a retry at *that* provider |
+| after the call, before we wrote "sent" | the same | the provider says "I have it already" |
+
+**How long should a lease be?** Too short, and work is handed out twice while the first worker is still at it. Too long, and a dead worker's message waits. So there are two: 2 minutes for sending (a call takes 10 seconds at most), and 15 minutes for sitting in a queue (up to 5,000 jobs may be in front of it).
+
+The 15 minutes has a price. If Redis dies in exactly the moment between "queued" and the push, a login code is lost, because it's only valid for 5 minutes. The user asks for a new one. For a bank, I'd give `critical` its own lease of 30 seconds.
+
+**A message that kills its worker.** Some input makes a library crash the whole process. The lease ends, another worker picks it up, and dies too. In my first version this went on forever, because only *answers* from a provider counted as failures. Now a worker that's lost while sending counts as a failure too, and after six the message becomes a dead letter with the reason "the worker died". A queue without such a limit has no defence against a single bad message (a **poison message**).
+
+---
+
+## Never twice
+
+Exactly-once delivery doesn't exist across a network. What works is **at-least-once, plus making repeats harmless**, in four layers:
+
+1. **The caller retries** → the `Idempotency-Key` and a unique index.
+2. **The same job runs twice** → claiming is one `UPDATE … WHERE status = 'queued'`. Exactly one worker wins.
+3. **A slow worker wakes up after its lease ran out** → every write says `WHERE claims = <mine>`. `claims` only goes up, so the old worker's write matches nothing. This number is a **fencing token**.
+4. **The provider got it, but we never heard back** → we send the delivery's id as the provider's own idempotency key.
+
+Layers 2 and 3 in code:
+
+<CodeTabs>
+
+```ruby
+# Takes a queued delivery. Only one worker's UPDATE can match.
+def claim(id)
+  claimed = Delivery.where(id:, status: "queued")
+                    .update_all(["status = 'sending', claims = claims + 1, " \
+                                 "leased_until = ?", 2.minutes.from_now])
+  Delivery.find(id) if claimed == 1
+end
+
+# Every later write: only while the row is still ours. A worker that froze
+# past its lease holds an old number and changes nothing.
+def finish(**changes)
+  mine = Delivery.where(id: @delivery.id, status: "sending",
+                        claims: @delivery.claims)
+  mine.update_all(leased_until: nil, **changes)
+end
+```
+
+```go
+// Claim takes a queued delivery and returns our claim number, or 0 if
+// another worker got there first.
+func Claim(ctx context.Context, db *sql.DB, id string) (int, error) {
+	var claims int
+	err := db.QueryRowContext(ctx, `
+		UPDATE deliveries
+		SET status = 'sending', claims = claims + 1,
+		    leased_until = now() + interval '2 minutes'
+		WHERE id = $1 AND status = 'queued'
+		RETURNING claims`, id).Scan(&claims)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return claims, err
+}
+
+// Finish writes the result, but only while the row is still ours. A
+// worker that froze past its lease holds an old number and changes
+// nothing.
+func Finish(ctx context.Context, db *sql.DB, id string, claims int,
+	status string) (bool, error) {
+	res, err := db.ExecContext(ctx, `
+		UPDATE deliveries SET status = $3, leased_until = NULL
+		WHERE id = $1 AND status = 'sending' AND claims = $2`,
+		id, claims, status)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+```
+
+```rust
+/// Takes a queued delivery. Returns our claim number, or None if another
+/// worker got there first.
+pub async fn claim(db: &PgPool, id: &str) -> sqlx::Result<Option<i32>> {
+    sqlx::query_scalar(
+        "UPDATE deliveries
+         SET status = 'sending', claims = claims + 1,
+             leased_until = now() + interval '2 minutes'
+         WHERE id = $1 AND status = 'queued'
+         RETURNING claims",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Writes the result, but only while the row is still ours. A worker that
+/// froze past its lease holds an old number and changes nothing.
+pub async fn finish(
+    db: &PgPool,
+    id: &str,
+    claims: i32,
+    status: &str,
+) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE deliveries SET status = $3, leased_until = NULL
+         WHERE id = $1 AND status = 'sending' AND claims = $2",
+    )
+    .bind(id)
+    .bind(claims)
+    .bind(status)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+```
+
+```ts
+// Takes a queued delivery. Returns our claim number, or null if another
+// worker got there first.
+export async function claim(id: string): Promise<number | null> {
+  const { rows } = await db.query<{ claims: number }>(
+    `UPDATE deliveries
+     SET status = 'sending', claims = claims + 1,
+         leased_until = now() + interval '2 minutes'
+     WHERE id = $1 AND status = 'queued'
+     RETURNING claims`,
+    [id],
+  )
+  return rows[0]?.claims ?? null
+}
+
+// Writes the result, but only while the row is still ours. A worker that
+// froze past its lease holds an old number and changes nothing.
+export async function finish(id: string, claims: number, status: string) {
+  const { rowCount } = await db.query(
+    `UPDATE deliveries SET status = $3, leased_until = NULL
+     WHERE id = $1 AND status = 'sending' AND claims = $2`,
+    [id, claims, status],
+  )
+  return rowCount === 1
+}
+```
+
+</CodeTabs>
+
+Why layer 3 needs a number, step by step:
+
+```mermaid
+sequenceDiagram
+    participant W1 as Worker 1
+    participant P as Postgres
+    participant W2 as Worker 2
+    W1->>P: claim it → claims = 1
+    Note over W1: stands still for 3 minutes (garbage collection, a full CPU, a sleeping laptop)
+    Note over P: the lease ends, back to pending
+    W2->>P: claim it → claims = 2
+    W2->>P: "sent", WHERE claims = 2 → 1 row
+    Note over W1: wakes up, and has no idea that time has passed
+    W1->>P: "failed", WHERE claims = 1 → 0 rows. Ignored
+```
+
+Worker 1 can't just check the clock before it writes, because it could freeze again between the check and the write. Only the place where the write *lands* can decide.
+
+I ran exactly that scenario against Postgres with the Go version: claim (number 1), a second claim of the same job (refused), the lease runs out, a new worker claims (number 2) and writes "sent". Then the frozen worker wakes up and writes "pending" with number 1. Nothing changed; the row stayed "sent".
+
+### The hole the fencing token didn't cover
+
+The provider doesn't know our claim numbers. So worker 1 could wake up *before* its call, not after, and send a message that worker 2 had already sent, through a different provider. That was a real hole in this app.
+
+The fix was to give the note "I'm asking mailpost now", which is written before every call, the same condition. A worker that no longer owns the row can't write the note, and a worker that can't write the note doesn't call. What's left is the tiny gap between writing the note and making the call. Nobody can close that one, because the provider would have to take part.
+
+### Two SMS for one login code
+
+Layer 4 only works at the **same provider**. A second provider has never seen our key and will happily send the message again. So different answers must be treated differently:
+
+| Answer | Did it arrive? | Next |
+|---|---|---|
+| "No such number" | no, and it never will | `bounced`, no retry |
+| 503, connection refused | no | retry, any provider |
+| timeout | **maybe** | retry, only this provider |
+
+And here's a mistake this app made. First try: timeout. Second try: 503. A 503 means "surely not sent", so the third try went to the other SMS provider, and the user got two messages. But the 503 was about the *second* try. The first one was still a maybe. So now a delivery remembers its unanswered call until that same provider gives an answer, and the `provider` column in the bad-day table above is exactly that memory.
+
+The price is honest: if that provider stays down, this one message waits, and may end up as a dead letter even though another provider is free. For a login code you could decide the other way. Two codes are better than none.
+
+---
+
+## Keeping login codes fast
+
+```mermaid
+flowchart TB
+    subgraph shared["5 threads"]
+        d["default, picked 5 times as often"]
+        b["bulk"]
+    end
+    subgraph own["3 threads, for nothing else"]
+        c["critical"]
+    end
+    pg[("due in Postgres")]
+    pg -- "login codes" --> c
+    pg -- "orders, invoices" --> d
+    pg -- "campaigns" --> b
+```
+
+`critical` has **its own threads**. Queue weights alone aren't enough: they decide what's picked *next*, but if every thread is stuck waiting on a slow bulk call, nothing gets picked at all.
+
+The dispatcher also stops at 5,000 jobs per queue. Without that, a big campaign fills Redis, the last jobs sit there longer than their lease, get pushed again, and the queue only grows. This is **backpressure**: the rest waits in Postgres, where waiting is cheap.
+
+In numbers: a million emails at 100 a second take almost 3 hours. In a queue holding all of them, the last one would wait 3 hours, but its lease ends after 15 minutes. It would be pushed a second time, and a third, and most of the work would be jobs that open a row and find nothing to do. With 5,000 in the queue, the last one waits 50 seconds.
+
+What they still share is the provider. A campaign by *SMS* would use up the same 20 messages a second that login codes need. Here, campaigns go by email. If that changes, critical messages need their own slice of the limit, or their own provider.
+
+---
+
+## When a provider is down
+
+**Backoff with jitter.** Each failure waits longer, at a random moment: up to 5 seconds after the first, then up to 10, 20, 40 and 80. Without the randomness, everything that failed together comes back together and fails together again. All six tries are over within about two and a half minutes. That's for hiccups. A provider that's down for an hour is the breaker's job, because waiting for a breaker doesn't use up tries.
+
+**The circuit breaker.** After 5 failures in a row, stop calling that provider for 30 seconds, then let exactly **one** call through to test it. Email and SMS switch to a second provider in the meantime.
+
+```mermaid
+stateDiagram-v2
+    Closed --> Open : 5 failures in a row
+    Open --> HalfOpen : 30 seconds later
+    HalfOpen --> Closed : the one test call works
+    HalfOpen --> Open : it fails
+    note right of Closed : normal, every call goes out
+    note right of Open : no calls, use the other provider
+```
+
+Only silence and "503" count as failures. "No such number" is a *good* sign: the provider works, the number doesn't. If that counted, five wrong numbers in a row would switch off a perfectly healthy provider.
+
+**The rate limit.** Going over a provider's limit isn't free: it answers with errors, and those would open the breaker. So the workers slow themselves down with a token bucket per provider, shared by all of them through Redis. It's one Lua script, so two workers can never take the same token:
+
+```lua
+-- One bucket per provider, shared by every worker.
+-- KEYS: the bucket.  ARGV: rate per second, now in seconds.
+-- Returns 0 if you may send now, or how many seconds to wait.
+local rate, now = tonumber(ARGV[1]), tonumber(ARGV[2])
+local tokens, at = unpack(redis.call("HMGET", KEYS[1], "tokens", "at"))
+tokens = tonumber(tokens) or rate
+at = tonumber(at) or now
+
+-- Refill for the time that has passed, but never above one second's worth.
+tokens = math.min(rate, tokens + math.max(0, now - at) * rate)
+
+local wait = 0
+if tokens >= 1 then
+  tokens = tokens - 1
+else
+  wait = (1 - tokens) / rate
+end
+
+redis.call("HSET", KEYS[1], "tokens", tokens, "at", now)
+redis.call("EXPIRE", KEYS[1], 60)
+return tostring(wait)
+```
+
+Tested against a real Redis at 2 a second: the first two calls go at once, the third is told to wait half a second; a quarter of a second later, a quarter of a second is left; after a pause the bucket is full again.
+
+Being throttled, or having no provider available, isn't the message's fault, so neither counts as a failure. What each kind of trouble does:
+
+| Trouble | Counts as a failure | Next try | Which provider |
+|---|---|---|---|
+| throttled | no | when a token is free, plus up to a second | any |
+| no provider free | no | in 30 seconds | any |
+| 503 | yes | backoff | any, unless an older call is still unanswered |
+| timeout | yes | backoff | only this one |
+| the worker died | yes | when the lease ends | only the one it was asking |
+| quiet hours | no | in the morning | any |
+
+After 6 failures, a message becomes a **dead letter**, and a person decides.
+
+---
+
+## The rules are checked last
+
+The rules (opt-outs, quiet hours, the daily cap) are checked right before sending, not when the request comes in. Hours can pass in between, and someone who unsubscribed in the meantime must not get the message. A login code has an expiry, because late is worse than never. And security messages skip opt-outs, quiet hours and caps entirely.
+
+The order matters:
+
+| # | Question | If so | For whom |
+|---|---|---|---|
+| 1 | too late? | skipped | all |
+| 2 | no address for this channel? | skipped | all |
+| 3 | a security message? | **send**, nothing below counts | |
+| 4 | opted out? | skipped | transactional, marketing |
+| 5 | quiet hours? | wait until they end | transactional, marketing |
+| 6 | had 3 already in 24 hours? | skipped | marketing |
+
+The cap comes last because *asking uses up a place*. If it came before quiet hours, a message put off until morning would already have cost one of the three. And because the place is remembered under the delivery's id, a retry finds its own place and doesn't take a second one.
+
+**Quiet hours, worked out.** Ana lives in Jakarta, quiet from 22:00 to 7:00. It is 16:00 UTC.
+
+1. In her zone, it's 23:00. 22 to 7 crosses midnight, so "quiet" means 22 or later, *or* before 7. 23 is.
+2. The end is the next 7:00 in Jakarta, which is 0:00 UTC. That becomes the new `due_at`.
+3. At 0:00 UTC all the rules are asked again. She may have opted out during the night.
+
+Store the zone's *name* (`Asia/Jakarta`), never "+7". Where clocks change in summer, a fixed offset is wrong for half the year.
+
+---
+
+## Campaigns
+
+A campaign is spread out 1,000 users at a time. The new rows and the campaign's `cursor` commit **together**, so a crash continues exactly where it stopped:
+
+```mermaid
+sequenceDiagram
+    participant J as Campaign batch job
+    participant P as Postgres
+    participant Q as Redis
+    J->>P: lock the campaign, cursor = 2000
+    J->>P: users with id > 2000, the next 1,000
+    J->>P: 1,000 notifications, their deliveries, cursor = 3000
+    J->>P: COMMIT
+    J->>Q: next batch, please
+    Note over J,Q: died before this line? A resume job<br/>finds a campaign that hasn't moved for a minute
+```
+
+The alternatives, and why not:
+
+- **One job per user?** 10 million jobs in Redis before the first email goes out, and no answer to "how far are we?".
+- **One big `INSERT … SELECT`?** One transaction for hours. If it breaks at 99%, everything is undone.
+- **`OFFSET` instead of `id > cursor`?** `OFFSET 9000000` reads nine million rows just to skip them. And when a user is deleted in the meantime, everyone moves up by one and somebody is left out.
+
+Users who sign up while a campaign runs have higher ids, so they get it too. If that's not wanted, remember the highest id at the start.
+
+---
+
+## Receipts and templates
+
+**A receipt can be faster than we are.** The provider can send "delivered" while our worker is still writing "sent". So a receipt is also accepted while the row is `sending`, and the worker's later "sent" finds no row in that state and changes nothing. A state that only ever moves forward doesn't care in which order the news arrives.
+
+**`sent` isn't `delivered`.** `sent` means the provider took it. `delivered` means the provider says the phone or the mail server has it. Nobody can tell you "read". Keep them apart, or you'll tell a customer "it was delivered" when nobody knows.
+
+**Templates are checked at the door, but filled in at the end.** A typo fixed in the template in the morning is also fixed in messages that were waiting for quiet hours to end.
+
+---
+
+## Every lock and atomic step
+
+| Where | What | Protects against |
+|---|---|---|
+| dispatcher | `FOR UPDATE SKIP LOCKED` | two dispatchers, one row |
+| claiming | conditional `UPDATE` | the same job running twice |
+| every later write, and before each call | `WHERE claims = mine` | a worker that wakes up late |
+| campaign batches | a row lock on the campaign | two workers, the same batch |
+| cap, throttle, breaker | Lua scripts in Redis | two workers, one slot |
+| idempotency, campaign + user | unique indexes | anything that got past all of the above |
+
+The last line matters more than it looks. The unique indexes are the net under everything else: if any of the clever parts has a bug, the database still refuses the duplicate.
+
+---
+
+## The demo in numbers
+
+I ran the whole thing with real processes on my laptop:
+
+| | |
+|---|---|
+| A login code | sent after 0.2 s |
+| The same request twice | one notification |
+| The provider takes it, but never answers | sent after 1.3 s with one failure, and **one** SMS on the phone |
+| A login code in the middle of a campaign to 2,500 | 0.2 s, the same as without the campaign |
+| The campaign | about 60 emails a second, though the provider allows 100 |
+
+The last line is honest and worth a thought. A throttled message goes back to Postgres and comes round again with the next dispatcher run, up to 5 seconds later. In between, tokens are left unused. It's simple, and no thread ever sits waiting, but it leaves 40% of the limit on the table. To get closer to 100, the dispatcher would hand out only as many messages as the provider will take, instead of up to 5,000 at a time.
+
+---
+
+## When things break
+
+| Broken | Effect |
+|---|---|
+| we die after saving, before queueing | the dispatcher finds the row within 5 seconds |
+| a worker dies while sending | its lease ends after 2 minutes, and the same provider gets the same key |
+| one message crashes every worker | after 6 it's a dead letter |
+| a worker freezes and wakes up | it can neither call the provider nor write any more |
+| a provider is slow, but answers | threads fill up with waiting. Its queue grows; login codes have their own threads. This is the case to test for |
+| Redis is down | requests are still accepted. Nothing goes out until it's back |
+| Redis loses everything | queued work comes back when its 15-minute lease ends. Daily caps start again from zero |
+| one email provider is down | the other takes over after 5 failures |
+| all providers of a channel are down | deliveries wait. Login codes expire, because nobody wants one an hour late |
+| a campaign job crashes | it continues after the last saved batch |
+| the provider never sends a receipt | the delivery stays "sent": we know they took it, not that it arrived |
+| Postgres is down | requests are refused, so callers know and can try again |
+
+What I'd watch:
+
+| Number | The question behind it |
+|---|---|
+| age of the oldest due `pending` delivery, per priority | are we keeping up? The most important one. For `critical`, over 10 seconds should wake someone |
+| failure rate per provider | is somebody going down? |
+| open breakers | is somebody down? |
+| dead letters in the last hour | is something broken that no retry fixes? |
+| `sent` without a receipt after an hour | are messages vanishing behind the provider? |
+
+The first one is a single query, using the same partial index as the dispatcher:
+
+```sql
+SELECT priority, now() - min(due_at) AS behind
+FROM deliveries
+WHERE status = 'pending' AND due_at <= now()
+GROUP BY priority;
+```
+
+Counting requests per second says nothing about whether anything arrives. The age of the oldest waiting message does.
+
+---
+
+## Scaling further
+
+1. **Partition `deliveries` by day** and drop old partitions. Deleting 50 million rows a day would hurt more than inserting them.
+2. **One dispatcher, always running**, instead of one run per request. At 3,000 requests a second, 3,000 runs a second ask "what's due?", when one every 100 ms would do.
+3. **Separate workers per channel**, so a slow SMS provider can't hold up email.
+4. **Kafka instead of the Postgres queue**, at tens of thousands a second. You lose the free "due later" and have to build it (delay topics), so not before you need it.
+5. **Webhooks back to the calling service**, instead of it polling for status.
+
+If I used SQS or RabbitMQ instead, the design would barely change: a visibility timeout is the lease, a dead letter queue is `dead`, and the outbox is still needed, because "save the row and send to the queue" is still two systems you can die between.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Postgres is the queue | nothing lost, and "due later" for free | several writes per message. Fine up to some thousands a second |
+| `202` before sending | fast, and providers can be down | the caller has to ask what became of it |
+| rules checked just before sending | an opt-out works at once | work for messages that are then thrown away |
+| pinned to one provider after a timeout | no doubles | may be late, or never arrive |
+| one row per channel | clear state per channel | three rows for one notification |
+
+---
+
+## Looking back
+
+The thing I keep coming back to is how much of this system is about *not knowing*. A worker doesn't know it froze. A provider that timed out doesn't tell you whether it sent. A receipt doesn't know it arrived before the "sent". Almost every design decision here is an answer to "what do we do when we can't know?".
+
+And the answers turned out to be the same few tools over and over: write down what you're about to do before you do it, make every write conditional on still owning the row, give the other side a key so it can recognise a repeat, and let a unique index catch whatever slips through. None of them is clever on its own. Together they push "maybe twice" down to one tiny gap that only the provider could close.
+
+The bugs I found were all in the seams. A 503 that was about the wrong attempt. A frozen worker that was fenced off from writing but not from calling. A crash that didn't count as a failure because only answers did. Each piece was right about the thing it was looking at, and wrong about something it wasn't. That seems to be where distributed bugs live.
