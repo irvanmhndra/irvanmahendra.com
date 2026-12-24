@@ -1,0 +1,886 @@
+---
+title: "Designing Uber: Hexagons, City Shards and Trips That Survive Anything"
+excerpt: "A ride-hailing system for three Indonesian cities, built to learn how the big ones work: a hexagon grid for \"who is near\", a shard per city (and two for Jakarta), and every trip as a durable workflow that carries on while workers, the engine, shards and the wallet are killed under it."
+publishedAt: 2026-12-24T18:00:00Z
+readingTime: 27
+tags: ["system-design", "distributed-systems", "concurrency", "engineering"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A rider in Kemang opens the app and asks for a car. Somewhere within a few kilometres, a few hundred drivers are moving, each phone sending its position every few seconds. Which one do you ask? What if that driver doesn't answer? What if the server that was handling the trip dies at the moment the driver says yes? And what if the driver crosses from one part of the city into another, handled by a different server, right while all that happens?
+
+"Design Uber" is probably the most asked system design question there is, and for good reason. It has a bit of everything: geography, a lot of writes, real-time matching, money, and a process that takes twenty minutes and must not be lost halfway.
+
+I built a version of it to learn how that fits together, for Jakarta, Bandung and Surabaya. Jakarta is big enough to need two servers, so a line runs through the middle of it. Then I let riders ask for rides for 30 seconds while I killed and froze every part of the system, one after the other, and checked that every trip still ended, with the right driver, charged once.
+
+It's built on three ideas, and most of this article is about them:
+
+- **A grid of hexagons** says where things are. It's what Uber does too, with a library called H3.
+- **Every city is its own shard.** Jakarta is two.
+- **Every trip is a durable workflow**: a small program that reads top to bottom, and survives anything that dies under it. Uber built an engine for exactly this, called Cadence, and its authors later started Temporal.
+
+None of this depends on the language. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile, and they give the same answers as the Ruby code for the same input.
+
+**The short version:** the map is cut into hexagons, and groups of hexagons belong to shards. A shard knows from memory where its drivers are, because phones tell it every half second. A trip is a small program run by a workflow engine that writes down the result of every step. When anything dies, the program is run again from the top against what was written down, and so arrives where it was.
+
+---
+
+## What it has to do
+
+- Drivers send where they are, in three cities.
+- A rider gets the nearest free driver, who has 8 seconds to say yes. If not, the next one.
+- Pick up, drive, drop off, charge.
+- Look inside: every trip's history, step by step.
+
+And how well:
+
+- **Every trip comes to an end**, whatever dies in the middle.
+- **One driver per trip, one trip per driver, one charge per ride.**
+- A dead shard stops one part of one city, not the whole country.
+- More cities mean more shards, not bigger ones.
+
+Left out on purpose: prices that change with demand, real streets (distances here are straight lines), and real maps on a round earth. How to pair many riders with many drivers at once is a part of its own, and I built it in a separate, smaller app. It's near the end of this article.
+
+---
+
+## The numbers
+
+Say a country with a million drivers online and 10 million trips a day:
+
+| | |
+|---|---|
+| Position pings | 1 million drivers / every 4 s = **250,000 a second** |
+| Memory for all positions | 1 million × ~300 bytes = 300 MB |
+| Trips | about 116 a second, 500 in the evening |
+| Events in a trip's history | ~18 each, so up to 9,000 a second |
+| Histories | 27 GB a day |
+| Trips going on at the same time | 500 a second × 20 minutes = **600,000** |
+
+Two of these lines shape the whole design.
+
+**250,000 pings a second.** The positions themselves fit in the memory of a laptop. The *traffic* doesn't fit through one server. So shards here aren't about storage at all, they're about spreading the writes. 25 shards get 10,000 pings a second each, which is fine.
+
+**600,000 trips at once.** Each of them is mostly waiting: for a driver to answer, for the ride to end. If every trip held a thread or a process, you'd need 600,000 of them. So a waiting trip has to cost *nothing* except a few rows on disk. That's exactly what a workflow engine gives you, and we'll see how.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart LR
+    P["Phones<br/>drivers and riders"]
+    subgraph S["Shards: where drivers are"]
+        S1["jakarta-west"]
+        S2["jakarta-east"]
+        S3["bandung"]
+        S4["surabaya"]
+    end
+    E["Workflow engine<br/>histories, timers"]
+    W["Workers"]
+    Wa["Wallet"]
+
+    P -- "ping: I'm here" --> S
+    P -- "start a trip, yes or no" --> E
+    W -- "take work,<br/>return decisions" --> E
+    W -- "find, offer,<br/>assign, release" --> S
+    W -- "charge" --> Wa
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Shard | where drivers are, and what each one is doing | no new trips in its part of town for a moment |
+| Workflow engine | every trip's history, timers, signals | nothing moves; afterwards, everything goes on |
+| Workers | run the trip code and its steps | others take over after 2 to 3 seconds |
+| Wallet | take the fare, once per trip | rides end, the fare is taken later |
+| Phones | tell where they are, answer offers | that driver is simply not offered anything |
+
+The phones talk straight to the shards for positions, because that's the heavy traffic, and to the engine for everything a trip is waiting for.
+
+---
+
+## Hexagons, not squares
+
+To find "the drivers near me" you need to cut the map into pieces, so you can look at a few pieces instead of a million drivers. Squares are the obvious choice, and they have one problem: a square has four neighbours at distance 1, and four corners at distance 1.41. A ring of squares around you is a lumpy circle. "Within two steps" means 2 km in one direction and 2.8 km in another.
+
+A hexagon has six neighbours, and all of them are equally far away. That's why Uber built H3 on hexagons, and why this app does too. Rings of hexagons grow like this:
+
+| Steps | Cells | With 0.5 km cells, about |
+|---|---|---|
+| 0 | 1 | your own cell |
+| 1 | 7 | 1 km |
+| 2 | 19 | 2 km |
+| 4 | 61 | 3.5 km |
+
+The app has two sizes. Big cells, 8 km from the centre to a corner, decide which shard owns a place. Small cells, 0.5 km, are what drivers are filed under. A search starts with 4 rings around the rider, and widens to 7 and then 10 when nobody is free.
+
+The maths is less scary than it looks. Each hexagon has two coordinates, `q` and `r`, in what's called axial coordinates. To find the cell for a point, you turn the point into kilometres on a flat map, turn kilometres into hexagon units, and round to the nearest centre:
+
+<CodeTabs>
+
+```go
+// Cell names the hexagon a point is in: kilometres on a flat map,
+// then hexagon coordinates (q, r), rounded to the nearest centre.
+func Cell(lat, lng float64, resolution int) Hex {
+	x, y := xy(lat, lng)
+	size := sizes[resolution] // km from the centre to a corner
+	q, r := round((sqrt3/3*x-y/3)/size, (2.0/3*y)/size)
+	return Hex{resolution, q, r}
+}
+
+// Disk returns every cell at most k steps away: 1, 7, 19, 37 ...
+func Disk(c Hex, k int) []Hex {
+	var cells []Hex
+	for dq := -k; dq <= k; dq++ {
+		for dr := max(-k, -dq-k); dr <= min(k, -dq+k); dr++ {
+			cells = append(cells, Hex{c.Res, c.Q + dq, c.R + dr})
+		}
+	}
+	return cells
+}
+
+// round rounds all three cube coordinates, then fixes the one that
+// moved most, so that q + r + s is still 0.
+func round(q, r float64) (int, int) {
+	s := -q - r
+	rq, rr, rs := math.Round(q), math.Round(r), math.Round(s)
+	dq, dr, ds := math.Abs(rq-q), math.Abs(rr-r), math.Abs(rs-s)
+	if dq > dr && dq > ds {
+		rq = -rr - rs
+	} else if dr > ds {
+		rr = -rq - rs
+	}
+	return int(rq), int(rr)
+}
+```
+
+```ts
+// The hexagon a point is in: kilometres on a flat map, then hexagon
+// coordinates (q, r), rounded to the nearest centre.
+export function cell(lat: number, lng: number, res: number): Hex {
+  const [x, y] = xy(lat, lng)
+  const size = SIZES[res] // km from the centre to a corner
+  const [q, r] = round(
+    (SQRT3 / 3 * x - y / 3) / size, (2 / 3 * y) / size)
+  return { res, q, r }
+}
+
+// Every cell at most k steps away: 1, 7, 19, 37 ...
+export function disk(c: Hex, k: number): Hex[] {
+  const cells: Hex[] = []
+  for (let dq = -k; dq <= k; dq++) {
+    const to = Math.min(k, -dq + k)
+    for (let dr = Math.max(-k, -dq - k); dr <= to; dr++) {
+      cells.push({ res: c.res, q: c.q + dq, r: c.r + dr })
+    }
+  }
+  return cells
+}
+
+// Math.round(-2.5) is -2; Ruby, Go and Rust say -3, so this does too.
+const roundAway = (n: number) => Math.sign(n) * Math.round(Math.abs(n))
+
+// Round all three cube coordinates, then fix the one that moved
+// most, so that q + r + s is still 0.
+function round(q: number, r: number): [number, number] {
+  const s = -q - r
+  let [rq, rr] = [roundAway(q), roundAway(r)]
+  const rs = roundAway(s)
+  const [dq, dr, ds] =
+    [Math.abs(rq - q), Math.abs(rr - r), Math.abs(rs - s)]
+  if (dq > dr && dq > ds) rq = -rr - rs
+  else if (dr > ds) rr = -rq - rs
+  return [rq, rr]
+}
+```
+
+```rust
+/// The hexagon a point is in: kilometres on a flat map, then hexagon
+/// coordinates (q, r), rounded to the nearest centre.
+pub fn cell(lat: f64, lng: f64, res: usize) -> Hex {
+    let (x, y) = xy(lat, lng);
+    let size = SIZES[res]; // km from the centre to a corner
+    let (q, r) =
+        round((SQRT3 / 3.0 * x - y / 3.0) / size, (2.0 / 3.0 * y) / size);
+    Hex { res, q, r }
+}
+
+/// Every cell at most k steps away: 1, 7, 19, 37 ...
+pub fn disk(c: Hex, k: i64) -> Vec<Hex> {
+    let mut cells = Vec::new();
+    for dq in -k..=k {
+        for dr in (-k).max(-dq - k)..=k.min(-dq + k) {
+            cells.push(Hex { res: c.res, q: c.q + dq, r: c.r + dr });
+        }
+    }
+    cells
+}
+
+/// Round all three cube coordinates, then fix the one that moved
+/// most, so that q + r + s is still 0.
+fn round(q: f64, r: f64) -> (i64, i64) {
+    let s = -q - r;
+    let (mut rq, mut rr, rs) = (q.round(), r.round(), s.round());
+    let (dq, dr, ds) = ((rq - q).abs(), (rr - r).abs(), (rs - s).abs());
+    if dq > dr && dq > ds {
+        rq = -rr - rs;
+    } else if dr > ds {
+        rr = -rq - rs;
+    }
+    (rq as i64, rr as i64)
+}
+```
+
+```ruby
+# A cell for a point: kilometres on a flat map, then hexagon
+# coordinates (q, r), rounded to the nearest centre.
+def cell(lat, lng, resolution)
+  x, y = xy(lat, lng)
+  size = SIZES.fetch(resolution) # km from the centre to a corner
+  q, r = round((SQRT3 / 3 * x - y / 3.0) / size, (2.0 / 3 * y) / size)
+  "#{resolution}:#{q}:#{r}"
+end
+
+# Every cell at most k steps away: 1, 7, 19, 37 ... cells.
+def disk(cell, k)
+  resolution, q, r = parse(cell)
+  (-k..k).flat_map do |dq|
+    ([-k, -dq - k].max..[k, -dq + k].min).map do |dr|
+      "#{resolution}:#{q + dq}:#{r + dr}"
+    end
+  end
+end
+
+# Round all three cube coordinates, then fix the one that moved
+# most, so that q + r + s is still 0.
+def round(q, r)
+  s = -q - r
+  rq, rr, rs = q.round, r.round, s.round
+  dq, dr, ds = (rq - q).abs, (rr - r).abs, (rs - s).abs
+  if dq > dr && dq > ds
+    rq = -rr - rs
+  elsif dr > ds
+    rr = -rq - rs
+  end
+  [rq, rr]
+end
+```
+
+</CodeTabs>
+
+The rounding is the clever part, and I didn't invent it. A hexagon grid has a hidden third coordinate, `s = -q - r`. If you round all three separately, they may not add up to zero any more, and then the result isn't a real cell. So you round all three, and recompute the one that moved the most from the other two.
+
+There's a trap in the TypeScript tab: `Math.round(-2.5)` is `-2` in JavaScript, but `-3` in Ruby, Go and Rust. Half the map has negative coordinates, so a point exactly halfway between two cells would land in a different cell depending on the language. So I ran a thousand points through all four versions, and they agree.
+
+This app's hexagons are on a flat map, which is fine for one country: on Java's scale the error is under 1%. Real H3 puts them on a sphere, which is a lot harder, and has 16 sizes that nest inside each other.
+
+---
+
+## A shard per city, and a line through Jakarta
+
+How do you split the traffic? By place, because a search only cares about one place. A rider in Bandung never needs a driver in Surabaya, so a city is a natural shard.
+
+Jakarta has too many drivers for one shard, so its big hexagons are split in two, west and east of the middle. That creates a line through the city. Drivers cross it all day. And a rider standing near it may have their nearest driver on the other side.
+
+So a search asks **every shard that owns some of the cells within its rings**, at the same time, and takes the nearest driver from all the answers. This is called **scatter-gather**:
+
+<CodeTabs>
+
+```go
+// FindDriver asks every shard that owns some of the cells around the
+// rider, at the same time, and takes the nearest driver any of them
+// has. A shard that doesn't answer only makes the choice smaller.
+func FindDriver(ctx context.Context, from Point, exclude []string,
+	rings int) (*Found, error) {
+	shards := ShardsNear(from, rings)
+	answers := make([][]Found, len(shards))
+	errs := make([]error, len(shards))
+	var wg sync.WaitGroup
+	for i, name := range shards {
+		wg.Go(func() {
+			answers[i], errs[i] = AskNearest(ctx, name, from, rings, exclude)
+		})
+	}
+	wg.Wait()
+	if !slices.ContainsFunc(errs, func(e error) bool { return e == nil }) {
+		return nil, fmt.Errorf("no shard near %v answers", from)
+	}
+
+	var best *Found
+	for _, list := range answers { // nil for a shard that failed
+		for _, f := range list {
+			if best == nil || f.Km < best.Km {
+				best = &f
+			}
+		}
+	}
+	return best, nil
+}
+```
+
+```ts
+// Asks every shard that owns some of the cells around the rider, at
+// the same time, and takes the nearest driver any of them has. A
+// shard that doesn't answer only makes the choice smaller.
+export async function findDriver(
+  from: Point, exclude: string[], rings: number,
+): Promise<Found | undefined> {
+  const shards = shardsNear(from, rings)
+  const answers = await Promise.allSettled(
+    shards.map((name) => askNearest(name, from, rings, exclude)),
+  )
+  const found = answers.flatMap((a) =>
+    a.status === 'fulfilled' ? a.value : [])
+  if (answers.every((a) => a.status === 'rejected')) {
+    throw new Error(`no shard near ${from} answers`)
+  }
+  return found.reduce<Found | undefined>(
+    (best, f) => (best && best.km <= f.km ? best : f), undefined)
+}
+```
+
+```rust
+/// Asks every shard that owns some of the cells around the rider, at
+/// the same time, and takes the nearest driver any of them has. A
+/// shard that doesn't answer only makes the choice smaller.
+pub async fn find_driver(
+    from: Point,
+    exclude: Vec<String>,
+    rings: u32,
+) -> Result<Option<Found>, NoShard> {
+    let mut asking = JoinSet::new();
+    for name in shards_near(from, rings) {
+        let exclude = exclude.clone();
+        asking.spawn(ask_nearest(name, from, rings, exclude));
+    }
+
+    let mut answered = false;
+    let mut best: Option<Found> = None;
+    while let Some(answer) = asking.join_next().await {
+        let Ok(Ok(found)) = answer else { continue }; // failed: skip
+        answered = true;
+        for f in found {
+            if best.as_ref().is_none_or(|b| f.km < b.km) {
+                best = Some(f);
+            }
+        }
+    }
+    if answered {
+        Ok(best)
+    } else {
+        Err(NoShard(from))
+    }
+}
+```
+
+```ruby
+# Ask every shard that owns some of the cells around the rider, at
+# the same time, and take the nearest driver any of them has. A
+# shard that doesn't answer only makes the choice smaller.
+def find_driver(from, exclude, rings)
+  shards = Map.shards_near(*from, rings)
+  answers = shards.map do |name|
+    Thread.new do
+      @shard.(name, { "api" => "nearest", "lat" => from[0],
+                      "lng" => from[1], "rings" => rings,
+                      "exclude" => exclude })["found"]
+    rescue StandardError
+      nil
+    end
+  end.map(&:value)
+  raise IOError, "no shard near #{from} answers" if answers.all?(&:nil?)
+
+  answers.compact.flatten.min_by { |found| found["km"] }
+end
+```
+
+</CodeTabs>
+
+The decision that matters is in the error handling. One shard that doesn't answer doesn't fail the search. It makes the choice smaller: the rider gets the nearest driver among the shards that did answer. Only if *nobody* answers is it an error, and then the step is tried again later.
+
+In the demo runs, between 3 and 12 trips a run asked both Jakarta shards, and drivers crossed the line 10 to 13 times.
+
+### Where a driver is, and what a driver is doing
+
+My first version kept everything about a driver in the shard of the place they were in: their position, and the offer they'd just received.
+
+Then a driver with an offer crossed the line. The new shard had never heard of the offer. The old one had forgotten the driver, because the driver had left. The driver said yes, and nobody knew what to. The trip was lost.
+
+The simulation found this without any chaos at all, just by letting drivers drive. The fix was to see that these are two different kinds of data, and they need different keys:
+
+| What | Changes | Sharded by | Kept |
+|---|---|---|---|
+| where a driver is | every half second | place | only in memory |
+| what a driver is doing: an offer, a trip | a few times an hour | the driver | written to disk |
+
+Every driver now has a **home shard**, chosen from a hash of their id. It never changes, however far they drive. The offer lives there. Positions still go to the shard of the place, and a driver who crosses a line says goodbye to the old shard.
+
+The price is that a trip talks to two shards. It's worth it.
+
+### What may be forgotten, and what may not
+
+Positions are only in memory. If a shard restarts, it knows where everybody is again within half a second, because every phone pings again. There's nothing to back up. This is called **soft state**: it rebuilds itself.
+
+My first version treated offers the same way, and the simulation found the cost:
+
+1. A worker asks the shard to give driver 8 to a trip. The shard says yes.
+2. The answer is lost on the way back.
+3. The shard restarts, and forgets.
+4. The worker asks again. The shard has never heard of this, and says no.
+5. The trip takes another driver. Now two drivers are on their way to one rider.
+
+Offers and assignments are a **promise**, and a promise may not be forgotten. They're now written to the shard's journal on disk *before* it answers, and asking again gets the same yes. Positions can still be forgotten as much as they like.
+
+I think that's the most useful question to ask about any piece of data: if this is lost, does it come back by itself?
+
+---
+
+## A trip as a program
+
+Here's the whole trip. It's real code from the app, shortened a little:
+
+```ruby
+8.times do
+  found = w.activity("find_driver", from, tried, rings)
+  next w.sleep(1.5) unless found
+
+  tried << found["driver"]
+  next unless w.activity("offer", found, w.id)
+
+  answer = w.wait_signal("answer:#{found['driver']}", timeout: 8)
+  if answer&.fetch("accept") && w.activity("assign", found, w.id,
+                                           forever: true)
+    driver = found
+    break
+  end
+  w.activity("release", found, w.id)
+end
+return { "status" => "no_driver" } unless driver
+
+w.wait_signal("dropped:#{driver['driver']}", timeout: 40)
+w.activity("release", driver, w.id, forever: true)
+w.activity("charge", w.id, rider, fare, forever: true)
+```
+
+Read it as if nothing could go wrong: find a driver, offer them the trip, wait up to 8 seconds for an answer, and if it's a yes, assign them. Otherwise let them go and try the next one. Then wait for the ride to end, free the driver, and take the fare.
+
+Now the question is: what happens when the process running this dies at line 6, with an offer out and a timer running? And how does this code wait 8 seconds without holding a thread, when there are 600,000 trips?
+
+### Running it again from the top
+
+The trick is that this code is never "running" anywhere. It only runs for a moment, whenever something happens to the trip.
+
+Every trip has a **history** in the engine, a list of everything that happened:
+
+| # | Event | |
+|---|---|---|
+| 1 | started | from, to, rider |
+| 2 | activity scheduled, step 1 | `find_driver` |
+| 3 | activity completed, step 1 | driver 8, 0.6 km |
+| 4 | activity scheduled, step 2 | `offer` |
+| 5 | activity completed, step 2 | yes |
+| 6 | timer started, step 3 | `answer`, in 8 s |
+| 7 | signal | `answer`: accept |
+| 8 | timer cancelled, step 3 | |
+| … | | |
+| 18 | completed | driver 8, fare |
+
+When something happens, a driver answers or a timer fires, the engine adds it to the history and hands the whole history to a worker. The worker runs the trip code **from the top**. Every step the code takes gets a number. If the history already has a result for that step, the call returns it at once, without doing anything. The first step that has no result yet becomes a command for the engine, "please do this", and the code stops right there:
+
+<CodeTabs>
+
+```go
+// Activity has something done by a worker. On a replay, a step that
+// is in the history returns what happened then; the first step that
+// isn't becomes a command for the engine, and the code stops there.
+func (c *Context) Activity(name string, args ...any) any {
+	c.seq++
+	asked, ok := c.steps[c.seq]
+	if !ok {
+		c.commands = append(c.commands, Command{
+			Do: "activity", Seq: c.seq, Name: name, Args: args})
+		panic(suspended{})
+	}
+	if asked.Type != "activity_scheduled" || asked.Name != name {
+		panic(NonDeterministic{Seq: c.seq}) // the code changed
+	}
+	done, ok := c.ends[c.seq]
+	if !ok {
+		panic(suspended{}) // asked for, but no answer yet
+	}
+	if done.Type == "activity_failed" {
+		panic(ActivityFailed{Error: done.Error})
+	}
+	return done.Result
+}
+
+// Decide runs the code from the top, against the history.
+func Decide(code Workflow, history []Event) (cmds []Command) {
+	c := NewContext(history)
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(suspended); !ok {
+				panic(r)
+			}
+			cmds = c.commands // stopped at the first new step
+		}
+	}()
+	result := code(c)
+	return append(c.commands, Command{Do: "complete", Result: result})
+}
+```
+
+```ts
+// Has something done by a worker. On a replay, a step that is in the
+// history returns what happened then; the first step that isn't
+// becomes a command for the engine, and the code stops there.
+activity(name: string, ...args: unknown[]): unknown {
+  const seq = ++this.seq
+  const asked = this.steps.get(seq)
+  if (!asked) {
+    this.commands.push({ do: 'activity', seq, name, args })
+    throw SUSPENDED
+  }
+  if (asked.type !== 'activity_scheduled' || asked.name !== name) {
+    throw new NonDeterministic(seq) // the code changed
+  }
+  const done = this.ends.get(seq)
+  if (!done) throw SUSPENDED // asked for, but no answer yet
+  if (done.type === 'activity_failed') {
+    throw new ActivityFailed(done.error)
+  }
+  return done.result
+}
+
+// Runs the code from the top, against the history.
+static decide(code: Workflow, history: Event[]): Command[] {
+  const context = new Context(history)
+  try {
+    const result = code(context)
+    return [...context.commands, { do: 'complete', result }]
+  } catch (e) {
+    if (e === SUSPENDED) return context.commands
+    throw e
+  }
+}
+```
+
+```rust
+/// Has something done by a worker. On a replay, a step that is in the
+/// history returns what happened then; the first step that isn't
+/// becomes a command for the engine, and the code stops there.
+pub fn activity(&mut self, name: &str, args: Value) -> Result<Value, Stop> {
+    self.seq += 1;
+    let Some(asked) = self.steps.get(&self.seq) else {
+        self.commands.push(Command::activity(self.seq, name, args));
+        return Err(Stop::Suspended);
+    };
+    if asked.kind != "activity_scheduled" || asked.name != name {
+        return Err(Stop::NonDeterministic(self.seq)); // the code changed
+    }
+    // Asked for, but no answer yet.
+    let done = self.ends.get(&self.seq).ok_or(Stop::Suspended)?;
+    if done.kind == "activity_failed" {
+        return Err(Stop::Failed(done.error.clone()));
+    }
+    Ok(done.result.clone())
+}
+
+/// Runs the code from the top, against the history.
+pub fn decide(
+    code: Workflow,
+    history: &[Event],
+) -> Result<Vec<Command>, Stop> {
+    let mut context = Context::new(history);
+    match code(&mut context) {
+        Ok(result) => {
+            context.commands.push(Command::complete(result));
+            Ok(context.commands)
+        }
+        Err(Stop::Suspended) => Ok(context.commands),
+        Err(other) => Err(other),
+    }
+}
+```
+
+```ruby
+# Have something done by a worker. On a replay, a step that is in
+# the history returns what happened then; the first step that isn't
+# becomes a command for the engine, and the code stops there.
+def activity(name, *args)
+  seq = (@seq += 1)
+  unless (asked = @steps[seq])
+    @commands << { "do" => "activity", "seq" => seq,
+                   "name" => name, "args" => args }
+    suspend
+  end
+  expect(asked, seq, "activity_scheduled", name) # same code?
+  done, = @ends[seq]
+  suspend unless done # asked for, but no answer yet
+  raise ActivityFailed, done["error"] if done["type"] == "activity_failed"
+
+  done["result"]
+end
+
+def suspend = Fiber.yield(:suspended)
+
+# Run the code from the top, against the history.
+def self.decide(code, id, input, history)
+  context = Context.new(id, history)
+  outcome = Fiber.new { [:done, code.(context, input)] }.resume
+  if outcome.is_a?(Array)
+    context.commands << { "do" => "complete", "result" => outcome[1] }
+  end
+  context.commands
+end
+```
+
+</CodeTabs>
+
+Here's what that looks like when a worker dies in the middle:
+
+```mermaid
+sequenceDiagram
+    participant E as Engine
+    participant A as Worker A
+    participant B as Worker B
+    participant S as Shard
+    E->>A: trip t-5, history: started
+    A-->>E: next: find_driver
+    E->>B: do find_driver
+    B->>S: who is near?
+    B-->>E: driver 8, 0.6 km
+    Note over E: written to the history
+    E->>A: trip t-5, history: started, find_driver
+    Note over A: runs from the top, find_driver returns at once
+    A-->>E: next: offer to driver 8
+    Note over A: killed. Nobody notices
+    E->>B: trip t-5, the whole history
+    B-->>E: next: wait 8 s for an answer
+```
+
+After every decision, the worker throws away everything it was doing. Nothing about the trip lives in its memory. When the activity is done, some worker, maybe a different one, gets the longer history and runs the code from the top again. This time `find_driver` returns its result at once, and so does `offer`, and the code goes one step further.
+
+This is called **replay**, and it's how Temporal and Cadence work. It explains everything else:
+
+- **A worker can die at any moment.** The next one replays to the same spot. There's nothing to recover.
+- **A waiting trip costs nothing.** It's a history on disk and maybe a timer. 600,000 of them don't need 600,000 threads.
+- **"Wait 8 seconds" is a timer the engine keeps**, also on disk. If the engine is down when it should fire, it fires as soon as the engine is back.
+
+The four languages stop the code in four different ways. Ruby has Fibers, which can pause a function in the middle and simply never resume it. Go panics and recovers. TypeScript throws. Rust returns an error with `?`, which passes it up through every step. The idea is the same in all four: stop here, and let the engine come back later.
+
+### The rules this puts on your code
+
+Replay only works if the code takes **the same steps every time**. That rules out a few things you'd normally use without thinking:
+
+- **No clock.** "If it's after 10 pm, charge more" would be true on one run and false on the next.
+- **No random numbers.**
+- **No talking to anybody directly.** A network call would happen again on every replay. Everything that touches the world has to be an activity.
+
+The fare is worked out right in the code, because it only depends on from and to, so it's the same every time. That's allowed.
+
+What if somebody changes the code while trips are running? An old trip's history says "step 3 was a timer", and the new code says step 3 is an activity. The runner checks that every replayed step matches the history, and refuses to go on if it doesn't, rather than doing something random. That's the `NonDeterministic` error in the code above. For real changes, there's `w.version`: trips that already got past that point keep the old path, new trips take the new one.
+
+### A signal and a timer race
+
+"Wait 8 seconds for the driver" is a timer and a signal racing each other. Which one won?
+
+The history says. Whichever is first in the history wins, every time the code is replayed. A driver who said yes a moment after the timer fired has lost, even though their yes is in the history too. By then the trip has already moved on to somebody else, and it would be a disaster if a later replay saw it the other way round.
+
+A signal that arrives before anybody waited for it is kept, and taken when the code gets there.
+
+### At least once, made exactly once
+
+An activity is handed to a worker on a lease of 3 seconds. A worker that doesn't finish in time loses it, and another gets it. So an activity can run twice, and the wallet can be asked to charge twice.
+
+Two things make that safe. First, the engine gives each lease a token, and refuses an answer with an old token. So the history gets exactly one result, even if two workers ran the step. Second, the wallet charges **by the trip's id**. Asking again with the same id returns the first answer and takes nothing. In the demo the wallet threw away a third of its answers on purpose. 22 charges were asked again, and none was taken twice.
+
+If you've read [the payments article](/blog/designing-a-payment-system), this is the same pattern, in a smaller form.
+
+---
+
+## When to give up
+
+This was the bug I liked best, because none of the tests could find it.
+
+Every activity had 12 tries, with about 17 seconds of pauses in between. After that it failed, and the trip ended as failed. That's right for "find a driver": a rider is waiting, and nothing has happened yet.
+
+For "take the fare" it was wrong. A wallet that was away for a minute ended rides as `failed`. The rider had been driven across town and was never charged. And a driver whose home shard was away when the ride ended was never released, so they never got another trip. The demo's outages were all shorter than 17 seconds, so the demo never showed it.
+
+| Step | Tries | Why |
+|---|---|---|
+| `find_driver`, `offer` | 12 | somebody is waiting, and nothing has happened yet |
+| `release` after a no | 12 | the offer ends by itself after 15 s anyway |
+| `assign` after a yes | for ever | only the shard knows whether the driver is ours |
+| `release` after the ride | for ever | nothing else will ever free the driver |
+| `charge` | for ever | the ride has happened |
+
+Every process has a point of no return. Before it, you may give up and tell somebody. After it, giving up means leaving the world in a state nobody wanted, so the only option is to be late.
+
+---
+
+## Who goes to whom
+
+The app gives each rider the nearest free driver, one rider after the other. It's simple, and it isn't the best.
+
+I built a separate, smaller app for this part, and it shows why with a tiny example:
+
+```text
+Driver A is 100 m from Ann and 200 m from Bob.
+Driver B is 300 m from Ann and 2,000 m from Bob.
+
+One after the other: Ann gets A, Bob gets B.    2,100 m
+Both at once:        Ann gets B, Bob gets A.      500 m
+```
+
+Ann asked first and took the nearest driver, which left Bob with a car two kilometres away. So that app collects riders for a second, and solves the assignment for everybody at once with the **Hungarian algorithm**. It finds the pairing with the smallest total distance.
+
+| Average distance to the rider | One by one | All at once |
+|---|---|---|
+| 10 riders, 100 drivers | 352 m | 348 m |
+| 30 riders, 40 drivers | 725 m | 670 m |
+| 40 riders, 30 drivers | 942 m | 658 m |
+
+With plenty of drivers it barely matters. When drivers are short, it matters a lot.
+
+But the last row is a trap, and my first version fell into it. When there are fewer drivers than riders, the cheapest solution leaves out whoever is far away. And it does that every second, again and again, so the same rider never gets a car. The fix was to count each second of waiting as 50 metres of distance. It hardly changes who goes to whom, only who has to wait.
+
+That app also compared two ways to find drivers, a grid and a **quadtree**, which keeps splitting squares that get too full. With 50,000 drivers and a search for the 10 nearest:
+
+| Microseconds | A move | Search, spread out | Search, in a city | At the airport |
+|---|---|---|---|---|
+| look at everybody | 0.1 | 19,800 | 23,000 | 21,000 |
+| grid | 1 | 65 | 500 | **3,500** |
+| quadtree | 7 | 62 | 63 | 77 |
+
+The quadtree wins every search, even with 3,000 cars waiting at the airport. And yet both that app and Uber use a grid. A quadtree lives in the memory of one process, and every update has to get there. A grid cell is just a key: any server can write it, and you can shard by it. The airport is then something to watch, not a reason to give up sharding.
+
+One more idea from that app that I'd steal for any matching system: an open offer counts as a trip, and the database refuses a second one.
+
+```sql
+CREATE UNIQUE INDEX one_trip_for_each_driver ON trips (driver_id)
+  WHERE status IN ('offered', 'accepted', 'riding');
+```
+
+Whatever the matcher, a retry or a bug does, a driver can't be offered to two riders at once. The second insert gets an error.
+
+---
+
+## Every lock and guard
+
+| What could go wrong | What stops it |
+|---|---|
+| two trips get the same driver | the driver's home shard accepts one offer at a time, written to disk before it answers |
+| a yes for an offer the shard has forgotten | `assign` only works while that exact offer still stands |
+| two workers run the same step | leases with tokens: the late answer is refused |
+| a charge is asked for twice | the wallet keys charges by trip |
+| a rider's phone asks twice | starting a workflow with an id that exists does nothing |
+| a late yes after the timer | the history decides who was first, the same on every replay |
+| changed code meets an old history | every replayed step is checked, and a mismatch stops the trip with a message |
+| a driver never freed | `release` after a ride is tried until it works |
+
+---
+
+## The demo in numbers
+
+30 seconds of riders asking for rides, 25 drivers per city, every part a real process talking over TCP. The wallet throws away 30% of its answers. Then, in order: the wallet and the engine are killed with `kill -9`, a worker is killed, another worker is frozen for 4 seconds, one Jakarta shard is killed, and the Bandung shard is frozen for 2 seconds.
+
+| | Run 1 | Run 2 | Run 3 | Run 4 |
+|---|---:|---:|---:|---:|
+| Trips | 55 | 59 | 59 | 59 |
+| Completed / no driver / lost / failed | 52 / 3 / 0 / 0 | 57 / 2 / 0 / 0 | 55 / 4 / 0 / 0 | 55 / 4 / 0 / 0 |
+| Time to a driver, median | 3.1 s | 3.3 s | 4.2 s | 2.7 s |
+| Charges asked again / taken twice | 30 / 0 | 28 / 0 | 16 / 0 | 22 / 0 |
+
+After every run, the check looks at three sources that don't share any code: the drivers' phones, the trip histories and the wallet. Every ride was driven by the driver its workflow names, no driver was on two trips at once, every completed trip was charged exactly once, and every trip ended.
+
+"No driver" isn't a failure. It's a trip that ended properly with "nobody is free near you", which is what happens when a shard is down and a city has 25 drivers.
+
+There's also a simulation that runs everything in one process with a fake clock, which makes it fast and repeatable. Over 20 seeds at its hardest level it ran 2,700 trips while shards crashed 938 times, the engine 779 times and workers 4,175 times. The checks found nothing.
+
+And what replay costs:
+
+| | |
+|---|---:|
+| one decision, 10 steps in the history | 0.03 ms |
+| one decision, 1,000 steps | 1.03 ms |
+| engine writing to disk with fsync | 23 workflows a second |
+| without fsync | 275 a second |
+
+Replay costs grow with the history, on every decision. A trip has 18 events and doesn't care. A workflow that loops for days would, so Temporal lets it start over as a fresh run now and then, carrying only its current state ("continue as new"). And the engine is clearly the bottleneck: one process, one disk, waiting for every write.
+
+---
+
+## When things break
+
+| Broken | Effect |
+|---|---|
+| a worker | its work goes to another after 2 to 3 s |
+| all workers | trips stand still, and go on when one is back |
+| the engine | nothing moves. After a restart, overdue timers fire at once |
+| the shard of a place | no new drivers there for a moment; positions are back in half a second |
+| a driver's home shard | offers, yeses and the end of a ride wait for it |
+| the wallet | rides end, the fare is taken later |
+| the answer to a charge | it's asked again, and the wallet knows the trip |
+| new code that doesn't fit an old trip | that trip stops with a message, until the right code is deployed |
+
+What I'd watch:
+
+| Number | The question behind it |
+|---|---|
+| age of the positions in each shard | are phones getting through? Overload looks like a city without drivers |
+| trips waiting for a decision, and for how long | are there enough workers? |
+| timers that fired late | is the engine keeping up? |
+| trips stopped as non-deterministic | did a deploy break running trips? |
+| leases that ran out | is a worker dying or stuck? |
+
+The first one surprised me in the smaller app. On a machine with too little CPU, phones got through every 5 seconds instead of every half second. Drivers counted as gone, and riders waited, although nearly every driver was free. Nothing was wrong in any record. Only the age of the positions showed it.
+
+---
+
+## Scaling further
+
+1. **The engine is the weak point**: one process, one disk. Temporal keeps histories in Cassandra or a SQL database, and splits workflows over many engines by their id. No trip ever needs to talk to another trip, so this splits cleanly.
+2. **A queue between phones and shards**, such as Kafka, to absorb bursts. Here, pings go straight to the shards.
+3. **Real H3**, on a sphere, with cells that nest.
+4. **Matching everybody at once**, as above, inside each shard.
+5. **Roads**: distances, fares and arrival times are straight lines here. And there's no surge pricing.
+6. **Splitting Jakarta into three.** Positions only live for half a second, so new pings simply go to the new shard and nothing has to move. Home shards are chosen by a hash of the driver, so those need care: move their journals, or keep the old home until each trip is over.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| hexagons | all neighbours equally far | harder to compute than squares |
+| shards by place | a search asks one shard, rarely two | drivers cross lines; downtown is hotter than the suburbs |
+| a driver's promises by driver, not by place | nothing is lost at a line | a trip talks to two shards |
+| a workflow engine | the whole trip on one page, survives anything | one more system, and rules for how code is written |
+| replay from the top | no state to store except the history | long histories get slow |
+| nearest driver, one rider at a time | simple | worse than matching everybody at once |
+
+---
+
+## Questions you might get
+
+**Why not keep trips as rows in a table with a status?** For one short flow, that's simpler and right, and it's what the smaller app does. A workflow engine pays off when flows get long, wait for days, or call many services. Otherwise the table grows a worker, a retry column and a timeout job for every step, and the flow is spread over all of them.
+
+**How is this different from a queue with retries?** A queue repeats one task. Here the whole program survives, with its variables and its place in the code.
+
+**What must never be in workflow code?** The time, random numbers, network calls, anything that could be different the second time. All of that goes in activities.
+
+**What happens when a driver crosses from one shard into another mid-offer?** Nothing, if what the driver is *doing* is kept by driver and not by place. That's the bug this app had first.
+
+**Why not one big database for positions?** 250,000 writes a second, which are all thrown away a few seconds later. Memory is the right place, as long as a restart rebuilds it.
+
+---
+
+## Looking back
+
+The part I expected to be hard was the geography. Hexagons, rings, searching across a line through a city. It turned out to be a few dozen lines of maths I could look up.
+
+The part that taught me the most was the workflow engine, and specifically how *little* it is. A list of events, and a function that runs your code against it and stops at the first new step. Everything else follows: workers that can die, timers that survive restarts, races decided once and the same forever. I had used tools like this without understanding why they put so many rules on how you write code. After building one, the rules feel obvious. Of course you can't read the clock. The code will run fifty times.
+
+The bugs I found were all about the same thing: data that I treated as one kind when it was really two. A driver's position and a driver's promise. A step you can give up on, and a step after which you can't. In each case the fix was not more code, but noticing the difference.
