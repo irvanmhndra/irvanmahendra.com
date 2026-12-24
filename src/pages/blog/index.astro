@@ -1,8 +1,19 @@
 ---
 import Layout from '../../layouts/Layout.astro'
-import { sortedPosts, shortDate } from '../../lib/content'
+import PostList from '../../components/PostList.astro'
+import TagList from '../../components/TagList.astro'
+import { seriesPosts, sortedPosts, tagCounts } from '../../lib/content'
+import { SERIES, seriesKeys } from '../../lib/series'
 
 const posts = await sortedPosts()
+const tags = await tagCounts()
+
+// Series that have at least one post.
+const series = []
+for (const key of seriesKeys) {
+  const count = (await seriesPosts(key)).length
+  if (count > 0) series.push({ key, count, ...SERIES[key] })
+}
 
 // Group by year, newest first.
 const years = new Map<number, typeof posts>()
@@ -24,21 +35,31 @@ for (const post of posts) {
 
     {posts.length === 0 && <p>No posts yet.</p>}
 
-    {[...years].map(([year, items]) => (
-      <section class="year" aria-label={String(year)}>
-        <h2>{year}</h2>
-        <ul class="posts">
-          {items.map((post) => (
+    {series.length > 0 && (
+      <section class="browse" aria-labelledby="series">
+        <h2 id="series">Series</h2>
+        <ul class="series-list">
+          {series.map((s) => (
             <li>
-              <a href={`/blog/${post.slug}`}>
-                <span class="post-title">{post.data.title}</span>
-                <time class="date" datetime={post.data.publishedAt.toISOString()}>
-                  {shortDate(post.data.publishedAt)}
-                </time>
-              </a>
+              <a href={`/blog/series/${s.key}`}>{s.title}</a>
+              <span class="tag-count">{s.count}</span>
             </li>
           ))}
         </ul>
+      </section>
+    )}
+
+    {tags.length > 0 && (
+      <section class="browse" aria-labelledby="topics">
+        <h2 id="topics">Topics</h2>
+        <TagList tags={tags} />
+      </section>
+    )}
+
+    {[...years].map(([year, items]) => (
+      <section class="year" aria-label={String(year)}>
+        <h2>{year}</h2>
+        <PostList posts={items} />
       </section>
     ))}
   </div>

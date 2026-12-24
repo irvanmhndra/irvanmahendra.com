@@ -1,4 +1,5 @@
 import { defineCollection, z } from 'astro:content'
+import { seriesKeys } from '../lib/series'
 
 const blog = defineCollection({
   type: 'content',
@@ -9,6 +10,7 @@ const blog = defineCollection({
     readingTime: z.number(),
     tags: z.array(z.string()).default([]),
     featuredImage: z.string().optional(),
+    series: z.enum(seriesKeys).optional(),
   }),
 })
 

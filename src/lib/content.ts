@@ -1,8 +1,33 @@
-import { getCollection } from 'astro:content'
+import { getCollection, type CollectionEntry } from 'astro:content'
+
+type Post = CollectionEntry<'blog'>
 
 export async function sortedPosts() {
   const posts = await getCollection('blog')
   return posts.sort((a, b) => b.data.publishedAt.getTime() - a.data.publishedAt.getTime())
+}
+
+// Every tag with how many posts use it, most used first.
+export async function tagCounts() {
+  const counts = new Map<string, number>()
+  for (const post of await getCollection('blog')) {
+    for (const tag of post.data.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1)
+  }
+  return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+}
+
+// The posts of a series in reading order: oldest first.
+export async function seriesPosts(series: string) {
+  const posts = await getCollection('blog', (p) => p.data.series === series)
+  return posts.sort((a, b) => a.data.publishedAt.getTime() - b.data.publishedAt.getTime())
+}
+
+// Where a post stands in its series, with its neighbours.
+export async function seriesPlace(post: Post) {
+  if (!post.data.series) return null
+  const posts = await seriesPosts(post.data.series)
+  const i = posts.findIndex((p) => p.slug === post.slug)
+  return { part: i + 1, total: posts.length, prev: posts[i - 1], next: posts[i + 1] }
 }
 
 const statusRank: Record<string, number> = { live: 0, wip: 1, archived: 2 }

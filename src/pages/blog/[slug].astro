@@ -1,7 +1,10 @@
 ---
 import { getCollection } from 'astro:content'
 import Layout from '../../layouts/Layout.astro'
-import { longDate, shortDate } from '../../lib/content'
+import PostList from '../../components/PostList.astro'
+import TagList from '../../components/TagList.astro'
+import { longDate, seriesPlace } from '../../lib/content'
+import { SERIES } from '../../lib/series'
 
 export async function getStaticPaths() {
   const posts = await getCollection('blog')
@@ -28,10 +31,16 @@ const jsonLd = {
   ...(post.data.featuredImage && { image: `${siteUrl}${post.data.featuredImage}` }),
 }
 
-// Three other posts, most shared tags first, then newest.
+// Its place in a series, if it is part of one.
+const place = await seriesPlace(post)
+const series = post.data.series && SERIES[post.data.series]
+
+// Three other posts, most shared tags first, then newest. The series
+// neighbours are already linked above, so they aren't repeated here.
 const tags = new Set(post.data.tags)
+const linked = new Set([post.slug, place?.prev?.slug, place?.next?.slug])
 const related = (await getCollection('blog'))
-  .filter((p) => p.slug !== post.slug)
+  .filter((p) => !linked.has(p.slug))
   .map((p) => ({ p, shared: p.data.tags.filter((t) => tags.has(t)).length }))
   .sort((a, b) => b.shared - a.shared || b.p.data.publishedAt.getTime() - a.p.data.publishedAt.getTime())
   .slice(0, 3)
@@ -53,7 +62,15 @@ const related = (await getCollection('blog'))
         <time datetime={post.data.publishedAt.toISOString()}>{longDate(post.data.publishedAt)}</time>
         <span>{post.data.readingTime} min read</span>
       </div>
+      {post.data.tags.length > 0 && <TagList tags={post.data.tags} />}
     </header>
+
+    {place && series && (
+      <p class="series-note">
+        Part {place.part} of {place.total} in{' '}
+        <a href={`/blog/series/${post.data.series}`}>{series.title}</a>
+      </p>
+    )}
 
     {post.data.featuredImage && (
       <figure class="article-figure">
@@ -76,19 +93,27 @@ const related = (await getCollection('blog'))
       <Content />
     </div>
 
+    {place && series && (place.prev || place.next) && (
+      <nav class="series-nav" aria-label={`${series.title} series`}>
+        {place.prev && (
+          <a href={`/blog/${place.prev.slug}`} rel="prev">
+            <span>← Previous in {series.title}</span>
+            {place.prev.data.title}
+          </a>
+        )}
+        {place.next && (
+          <a href={`/blog/${place.next.slug}`} rel="next" class="next">
+            <span>Next in {series.title} →</span>
+            {place.next.data.title}
+          </a>
+        )}
+      </nav>
+    )}
+
     {related.length > 0 && (
       <aside class="related" aria-labelledby="related">
         <h2 id="related" class="section-title">More posts</h2>
-        <ul class="posts">
-          {related.map((p) => (
-            <li>
-              <a href={`/blog/${p.slug}`}>
-                <span class="post-title">{p.data.title}</span>
-                <time class="date" datetime={p.data.publishedAt.toISOString()}>{shortDate(p.data.publishedAt)}</time>
-              </a>
-            </li>
-          ))}
-        </ul>
+        <PostList posts={related} />
       </aside>
     )}
   </article>

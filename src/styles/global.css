@@ -858,3 +858,145 @@ html {
   flex-wrap: wrap;
   gap: 0 1.5rem;
 }
+
+/* Tags and series --------------------------------------------------- */
+
+.page-head .back {
+  color: var(--fg-3);
+}
+
+.page-head .back + h1 {
+  margin-top: 1.5rem;
+}
+
+.post-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  list-style: none;
+  margin: 1rem 0 0;
+  padding: 0;
+}
+
+.post-tags a {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.375rem;
+  padding: 0.125rem 0.625rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.8125rem;
+  color: var(--fg-2);
+}
+
+.post-tags a:hover {
+  border-color: var(--fg-3);
+  color: var(--fg);
+}
+
+.tag-count {
+  font-size: 0.75rem;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.browse {
+  margin-bottom: 2rem;
+}
+
+.browse h2 {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--fg-3);
+}
+
+.browse .post-tags {
+  margin-top: 0.75rem;
+}
+
+.series-list {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+}
+
+.series-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.series-list a {
+  font-weight: 500;
+}
+
+.series-list a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.series-note {
+  margin: 0 0 2rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.9375rem;
+  color: var(--fg-2);
+}
+
+.series-note a,
+.series-nav a {
+  color: var(--link);
+}
+
+.series-nav {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+  margin-top: 3rem;
+}
+
+.series-nav a {
+  display: block;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-weight: 500;
+}
+
+.series-nav a:hover {
+  border-color: var(--fg-3);
+}
+
+.series-nav a.next {
+  grid-column: 2;
+  text-align: right;
+}
+
+.series-nav span {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-size: 0.8125rem;
+  font-weight: 400;
+  color: var(--fg-3);
+}
+
+.posts.numbered {
+  list-style: decimal;
+  padding-left: 1.5rem;
+}
+
+.posts.numbered li::marker {
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 40rem) {
+  .series-nav {
+    grid-template-columns: 1fr;
+  }
+  .series-nav a.next {
+    grid-column: 1;
+  }
+}

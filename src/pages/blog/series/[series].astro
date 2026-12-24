@@ -1,0 +1,29 @@
+---
+import Layout from '../../../layouts/Layout.astro'
+import PostList from '../../../components/PostList.astro'
+import { seriesPosts } from '../../../lib/content'
+import { SERIES, seriesKeys, type SeriesKey } from '../../../lib/series'
+
+export async function getStaticPaths() {
+  const paths = []
+  for (const series of seriesKeys) {
+    if ((await seriesPosts(series)).length > 0) paths.push({ params: { series } })
+  }
+  return paths
+}
+
+const series = Astro.params.series as SeriesKey
+const { title, description } = SERIES[series]
+const posts = await seriesPosts(series)
+---
+
+<Layout title={`${title} · Blog · Irvan Eksa Mahendra`} description={description}>
+  <div class="wrap">
+    <header class="page-head">
+      <a href="/blog" class="back">← All posts</a>
+      <h1>{title}</h1>
+      <p>{description}</p>
+    </header>
+    <PostList posts={posts} numbered />
+  </div>
+</Layout>

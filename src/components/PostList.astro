@@ -1,0 +1,24 @@
+---
+import type { CollectionEntry } from 'astro:content'
+import { shortDate } from '../lib/content'
+
+interface Props {
+  posts: CollectionEntry<'blog'>[]
+  numbered?: boolean
+}
+const { posts, numbered = false } = Astro.props
+const List = numbered ? 'ol' : 'ul'
+---
+
+<List class:list={['posts', { numbered }]}>
+  {posts.map((post) => (
+    <li>
+      <a href={`/blog/${post.slug}`}>
+        <span class="post-title">{post.data.title}</span>
+        <time class="date" datetime={post.data.publishedAt.toISOString()}>
+          {shortDate(post.data.publishedAt)}
+        </time>
+      </a>
+    </li>
+  ))}
+</List>

@@ -1,0 +1,26 @@
+---
+import Layout from '../../../layouts/Layout.astro'
+import PostList from '../../../components/PostList.astro'
+import { sortedPosts, tagCounts } from '../../../lib/content'
+
+export async function getStaticPaths() {
+  return (await tagCounts()).map(([tag]) => ({ params: { tag } }))
+}
+
+const { tag } = Astro.params
+const posts = (await sortedPosts()).filter((p) => p.data.tags.includes(tag))
+---
+
+<Layout
+  title={`${tag} · Blog · Irvan Eksa Mahendra`}
+  description={`Posts by Irvan Eksa Mahendra tagged ${tag}.`}
+>
+  <div class="wrap">
+    <header class="page-head">
+      <a href="/blog" class="back">← All posts</a>
+      <h1>{tag}</h1>
+      <p>{posts.length} {posts.length === 1 ? 'post' : 'posts'} tagged {tag}.</p>
+    </header>
+    <PostList posts={posts} />
+  </div>
+</Layout>

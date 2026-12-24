@@ -1,0 +1,17 @@
+---
+interface Props {
+  tags: string[] | [string, number][]
+}
+const { tags } = Astro.props
+const items = tags.map((t) => (Array.isArray(t) ? t : [t, null] as const))
+---
+
+<ul class="post-tags">
+  {items.map(([tag, count]) => (
+    <li>
+      <a href={`/blog/tags/${tag}`}>
+        {tag}{count !== null && <span class="tag-count">{count}</span>}
+      </a>
+    </li>
+  ))}
+</ul>
