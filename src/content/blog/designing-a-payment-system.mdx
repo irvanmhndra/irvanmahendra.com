@@ -1,0 +1,989 @@
+---
+title: "A Timeout Is Not a No: Designing a Payment System"
+excerpt: "You ask a payment provider to charge a card, and no answer comes back. Did the customer pay? A full walk through a payment system I built around that question: idempotency keys on both sides, a ledger the database itself protects, refunds and payouts that can't spend the same money, and what happened when I treated a timeout as a failure on purpose."
+publishedAt: 2026-12-24T15:00:00Z
+readingTime: 26
+tags: ["system-design", "distributed-systems", "postgres", "engineering"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A customer presses "pay". Your server asks the payment provider to charge the card, and waits. Five seconds later the connection times out.
+
+Did the customer pay?
+
+You don't know. Maybe the request never arrived. Maybe the provider was busy and gave up. Or maybe the money was taken a moment ago, and only the answer got lost on the way back. From where you stand, all three look exactly the same.
+
+Most of what makes a payment system hard follows from that one moment. If you say "it failed", the customer tries again and may pay twice. If you say "it worked", you may ship something nobody paid for. This article is about building a system that can say "I don't know yet", and then finds out.
+
+I built one to learn how it works: an API that charges, refunds and pays out, a ledger, background workers, and a fake payment provider that takes money and then doesn't answer. For 25 seconds I let customers pay while a tenth of all calls went wrong and I kept killing the servers. Then I compared my books with the provider's.
+
+None of this depends on the language; what makes it hold up is Postgres and the order of a few steps. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
+
+**The short version:** write down what you're about to do, and commit. Then ask the provider. Then write down what came of it. If no answer came, that's a state of its own, and a worker asks again with the same key until there is one. Every movement of money is an entry in a ledger whose lines add up to zero. And once a day, the provider's own report is compared with it, line by line.
+
+---
+
+## What it has to do
+
+- A merchant charges a customer, either at once or in two steps: reserve the money now, take it later.
+- Cancel a reservation, refund a payment, all of it or a part.
+- After 7 days, the money is available to the merchant, less our fee. They can have it paid out.
+- Tell the merchant's server what happened, through webhooks.
+- Compare our books with the provider's reports.
+
+And how well:
+
+- **Never charge twice, never lose a cent, never guess.**
+- Any request can be repeated, by anybody, at any time.
+- Every number can be explained later: what, when, and why.
+- Correct first, then available, then fast. A payment may take five seconds. It may not be wrong.
+
+Left out on purpose: card numbers (the provider keeps those, we only see a token), disputes, fraud checks and currency exchange.
+
+In an interview, ask early which side of this you're on. "Design a payment system" can mean the shop that *uses* a provider, or the provider itself. This is something in between, and the most common version of the question: a platform that takes payments for many merchants, through a provider it doesn't control.
+
+---
+
+## The numbers
+
+Say a million payments a day:
+
+| | |
+|---|---|
+| Payments | 1 million a day, about **12 a second**, perhaps 200 on a big sales day |
+| Waiting for the provider | 200 a second × 2 seconds each = 400 calls in flight |
+| Ledger lines | about 10 per payment over its life: 10 million rows, 1 GB a day |
+| Webhooks to merchants | 2 to 4 per payment, about 40 a second |
+| Kept for | 10 years, which many countries ask for: 3.6 TB |
+
+12 a second. That's the surprise of this system: it's *small*. One Postgres handles it without trying hard.
+
+It matters because of what you then don't have to do. There's no reason to give up transactions, split into ten services, or accept that two databases agree "eventually". When the hard part is being correct, and the load is tiny, take every guarantee a single database gives you.
+
+Two things do grow. Calls that wait for the provider use up threads, not CPU. And the ledger only ever gets longer, so it's split by month sooner or later.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    m["Merchant's server"]
+    api["API server"]
+    db[("PostgreSQL<br/>payments, operations,<br/>ledger, events")]
+    prov["Payment provider<br/>not ours"]
+    w["Workers"]
+
+    m -- "POST /v1/payments, Idempotency-Key" --> api
+    api -- "1. I'm going to do this<br/>3. this came of it" --> db
+    api -- "2. charge, with a key" --> prov
+    prov -- "webhooks" --> api
+    db -- "what has no answer yet?" --> w
+    w -- "ask again, same key" --> prov
+    prov -- "daily report" --> w
+    w -- "signed webhooks" --> m
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| API server | write down the wish, ask, write down the answer | callers try again with the same key |
+| Postgres | remember | no money moves. Nothing happens without a record |
+| Workers | find out what we still don't know | payments stay "processing" until they're back |
+| Provider | move the actual money | new payments wait |
+
+Now the bad case from the beginning, all the way through:
+
+```mermaid
+sequenceDiagram
+    participant C as Merchant
+    participant A as API server
+    participant D as Postgres
+    participant P as Provider
+    participant W as Worker
+    C->>A: pay 10.00, key order-17
+    A->>D: COMMIT: payment (processing), operation (pending)
+    A->>P: charge 10.00, key op_x
+    P->>P: takes the money
+    P--xA: the answer gets lost
+    A-->>C: 202, processing
+    W->>P: charge 10.00, key op_x
+    P-->>W: I did that one already: succeeded
+    W->>D: COMMIT: captured, ledger entry, event
+    W->>C: webhook: payment.captured
+    C->>A: pay 10.00, key order-17 (again)
+    A-->>C: 201, the same payment, captured
+```
+
+There are two rules in this picture that I'd defend in any review:
+
+- **Never call the provider before the wish is saved.** If we die right after the call, there has to be a row that says "somebody was charging this card".
+- **Never call the provider inside a transaction.** It would hold locks for as long as another company likes to take.
+
+So it's always three steps: commit, call, commit. We can die between any two of them, and what's left is a row that says `pending`.
+
+---
+
+## The API
+
+```http
+POST /v1/payments
+Idempotency-Key: order-17
+
+{"amount": 1000, "currency": "USD", "source": "tok_ok"}
+
+201 {"id": "pay_x7…", "status": "captured", "amount": 1000,
+     "captured_amount": 1000, "refunded_amount": 0, "fee": 59}
+```
+
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/payments` | charge, or only reserve with `"capture": false` |
+| `POST /v1/payments/:id/capture` and `/void` | take reserved money, or let it go |
+| `POST /v1/payments/:id/refunds` | give back all or a part |
+| `GET /v1/balance`, `POST /v1/payouts` | what the merchant has, and send it to their bank |
+| `GET /v1/events` | everything the webhooks would have said |
+
+The answers are where the design shows:
+
+| Status | It means | What the caller does |
+|---|---|---|
+| `201` | decided. Look at `status`, it can be `failed` | show the result |
+| `202` | **we don't know yet** | show "processing", wait for the webhook |
+| `409` | not possible: already refunded, not enough balance | tell the user |
+| `422` | a wrong request, or the key belongs to another one | fix the code |
+| `503`, or nothing at all | nobody knows | send the same request with the **same key** |
+
+A declined card is a `201`, not an error. The request worked perfectly, and the answer is no. Mixing up "the bank said no" and "something broke" is how a shop ends up trying a declined card five times.
+
+Amounts are whole numbers in the smallest unit: 1000 is ten dollars. Not `10.00`, because `0.1 + 0.2` isn't `0.3` for a computer. And not every currency has two digits: the yen has none.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    merchants ||--o{ payments : takes
+    payments ||--o{ operations : "charge, capture, refund"
+    merchants ||--o{ operations : "payout"
+    idempotency_keys |o--|| operations : "stands for"
+    entries ||--|{ postings : "add up to zero"
+    accounts ||--o{ postings : ""
+    merchants ||--o{ accounts : "pending, available"
+    merchants ||--o{ events : "is told"
+    payments {
+        text status "only what is certain"
+        bigint amount
+        bigint captured_amount
+        bigint refunded_amount
+    }
+    operations {
+        text uid "also the key at the provider"
+        text kind
+        text status "pending, succeeded, failed"
+        int attempts
+        timestamp next_attempt_at "lease, or when to ask again"
+    }
+    entries {
+        text kind
+        text reference "unique together"
+    }
+    postings {
+        bigint amount "plus or minus"
+    }
+```
+
+The part I'd point at is that a **payment** and an **operation** are two different things.
+
+A payment is what the merchant thinks about: "order 17, ten dollars". An operation is one thing we asked the provider to do: charge, capture, cancel, refund, pay out. A payment's status only ever says what is *certain*. Anything still on its way is an operation, with a status of its own.
+
+That avoids a whole family of statuses. Without it you'd need `capturing`, `voiding`, `refunding`, and then somebody asks for two refunds at once, and what does `refunding` mean if one worked and the other didn't? Here there are just two operations, and the payment is still `captured`:
+
+```mermaid
+stateDiagram-v2
+    [*] --> processing
+    processing --> captured: charged
+    processing --> authorized: only reserved
+    processing --> failed: the bank said no
+    authorized --> captured: capture
+    authorized --> canceled: void
+    captured --> captured: refund, all or a part
+```
+
+A few rules are kept by the database itself, so they hold even when the code is wrong:
+
+| Rule | What it prevents |
+|---|---|
+| `(merchant_id, key)` is a primary key | two payments for one key |
+| at most one pending charge, capture or cancel per payment (a partial unique index) | taking and cancelling at the same time |
+| `(kind, reference)` unique on entries | booking the same thing twice |
+| `refunded_amount BETWEEN 0 AND captured_amount` | giving back more than was taken |
+| two triggers on the ledger | we'll get to those |
+
+---
+
+## Asking twice is always allowed
+
+There are two places where a request can get lost: between the merchant and us, and between us and the provider. So there are two keys.
+
+**The merchant's key.** They send an `Idempotency-Key` with everything that moves money, and send the same one when they try again. If the key is new, we create a payment. If we know it, we return the payment it stands for.
+
+The tempting way to build this is to look the key up first, and create the payment if it isn't there. Two requests at the same moment both look, both find nothing, and both create one. So don't look. Insert, and let the database say who was first:
+
+<CodeTabs>
+
+```go
+// Once creates a payment for a new key, and only then. It returns the
+// operation the key stands for, whoever created it.
+func Once(ctx context.Context, db *sql.DB, merchantID int64,
+	key, fingerprint string, req PaymentRequest) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	// The same key at the same moment: this waits until the other request
+	// commits (then the key is taken) or rolls back (then it's free).
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO idempotency_keys (merchant_id, key, fingerprint)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (merchant_id, key) DO NOTHING`,
+		merchantID, key, fingerprint)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+
+	var operationID int64
+	if n == 0 {
+		var known string
+		err := tx.QueryRowContext(ctx, `
+			SELECT fingerprint, operation_id FROM idempotency_keys
+			WHERE merchant_id = $1 AND key = $2`,
+			merchantID, key).Scan(&known, &operationID)
+		if err != nil {
+			return 0, err
+		}
+		if known != fingerprint {
+			return 0, ErrKeyReused
+		}
+		return operationID, nil
+	}
+
+	// Payment + operation, both "we don't know yet".
+	operationID, err = createPayment(ctx, tx, merchantID, req)
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE idempotency_keys SET operation_id = $3
+		WHERE merchant_id = $1 AND key = $2`,
+		merchantID, key, operationID)
+	if err != nil {
+		return 0, err
+	}
+	return operationID, tx.Commit()
+}
+```
+
+```ts
+// Creates a payment for a new key, and only then. Returns the operation
+// the key stands for, whoever created it.
+export async function once(
+  merchantId: string, key: string, fingerprint: string,
+  request: PaymentRequest,
+): Promise<string> {
+  return transaction(async (tx) => {
+    // The same key at the same moment: this waits until the other request
+    // commits (then the key is taken) or rolls back (then it's free).
+    const { rowCount } = await tx.query(
+      `INSERT INTO idempotency_keys (merchant_id, key, fingerprint)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (merchant_id, key) DO NOTHING`,
+      [merchantId, key, fingerprint],
+    )
+    if (rowCount === 0) {
+      const { rows: [known] } = await tx.query<KnownKey>(
+        `SELECT fingerprint, operation_id FROM idempotency_keys
+         WHERE merchant_id = $1 AND key = $2`,
+        [merchantId, key],
+      )
+      if (known.fingerprint !== fingerprint) throw new KeyReused()
+      return known.operation_id
+    }
+
+    // Payment + operation, both "we don't know yet".
+    const operationId = await createPayment(tx, merchantId, request)
+    await tx.query(
+      `UPDATE idempotency_keys SET operation_id = $3
+       WHERE merchant_id = $1 AND key = $2`,
+      [merchantId, key, operationId],
+    )
+    return operationId
+  })
+}
+```
+
+```rust
+/// Creates a payment for a new key, and only then. Returns the operation
+/// the key stands for, whoever created it.
+pub async fn once(
+    db: &PgPool,
+    merchant_id: i64,
+    key: &str,
+    fingerprint: &str,
+    request: &PaymentRequest,
+) -> Result<i64, PayError> {
+    let mut tx = db.begin().await?;
+
+    // The same key at the same moment: this waits until the other request
+    // commits (then the key is taken) or rolls back (then it's free).
+    let inserted = sqlx::query(
+        "INSERT INTO idempotency_keys (merchant_id, key, fingerprint)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (merchant_id, key) DO NOTHING",
+    )
+    .bind(merchant_id)
+    .bind(key)
+    .bind(fingerprint)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if inserted == 0 {
+        let (known, operation_id): (String, i64) = sqlx::query_as(
+            "SELECT fingerprint, operation_id FROM idempotency_keys
+             WHERE merchant_id = $1 AND key = $2",
+        )
+        .bind(merchant_id)
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if known != fingerprint {
+            return Err(PayError::KeyReused);
+        }
+        return Ok(operation_id);
+    }
+
+    // Payment + operation, both "we don't know yet".
+    let operation_id =
+        create_payment(&mut tx, merchant_id, request).await?;
+    sqlx::query(
+        "UPDATE idempotency_keys SET operation_id = $3
+         WHERE merchant_id = $1 AND key = $2",
+    )
+    .bind(merchant_id)
+    .bind(key)
+    .bind(operation_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(operation_id)
+}
+```
+
+```ruby
+# Runs the block for a new key, and only then. Returns the operation the
+# key stands for, whoever created it.
+def once(merchant, key, fingerprint)
+  created = Operation.transaction do
+    # The same key at the same moment: this waits until the other request
+    # commits (then the key is taken) or rolls back (then it's free).
+    rows = IdempotencyKey.insert_all(
+      [{ merchant_id: merchant.id, key:, fingerprint: }],
+      unique_by: %i[merchant_id key]
+    ).rows
+    next if rows.empty?
+
+    operation = yield # payment + operation, both "we don't know yet"
+    IdempotencyKey.where(merchant_id: merchant.id, key:)
+                  .update_all(operation_id: operation.id)
+    operation
+  end
+  return created if created
+
+  known = IdempotencyKey.find_by!(merchant_id: merchant.id, key:)
+  raise KeyReused if known.fingerprint != fingerprint
+
+  known.operation
+end
+```
+
+</CodeTabs>
+
+What happens to the second request while the first is still busy? Its insert **waits**. Postgres sees that somebody else is inserting the same key and holds the second one until the first commits or gives up. I sent 20 requests with one key at the same moment, to the Go version and to the Rust version. Each time, one payment was created, and all 20 got the same one back.
+
+Three details that are easy to get wrong:
+
+- **The key is saved in the same transaction as the payment.** Save it before, and a crash leaves a key that stands for nothing, blocking the customer forever. Save it after, and a crash leaves a payment without its key, and the next try makes a second one.
+- **Remember which *request* the key was for.** The fingerprint is a hash of the amount, the currency and so on. If "order-17" comes back with a different amount, something is wrong on their side, and quietly returning the old payment would hide it.
+- **Store which operation, not a copy of the answer.** The first request may have ended in "I don't know yet". If you saved *that* as the answer, every retry would get it forever. By pointing at the operation, a retry sees how it ended.
+
+**Our key.** When we ask the provider, we send the operation's own id. If we ask again, it's the same id, and the provider says "I did that one already".
+
+Why do you need both? Because the two can fail separately. The merchant's key protects the customer from the merchant's retries. Ours protects them from *our* retries, which the merchant doesn't even know about.
+
+If you've read [the article on notifications](/blog/designing-a-notification-system), you know this pattern. There, the worst case was an SMS sent twice.
+
+---
+
+## Three answers, not two
+
+Here's the heart of the whole thing. When you ask the provider, there are three possible outcomes:
+
+<CodeTabs>
+
+```go
+// Ask asks the provider. The operation's id is the key, so asking again
+// is safe. Three answers: yes, no, and "we don't know".
+func Ask(ctx context.Context, op Operation) Outcome {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	body, err := json.Marshal(op)
+	if err != nil {
+		return Unknown
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		providerURL+"/v1/operations", bytes.NewReader(body))
+	if err != nil {
+		return Unknown
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return Unknown // no answer isn't a no
+	}
+	defer res.Body.Close()
+
+	switch res.StatusCode {
+	case http.StatusOK:
+		var answer struct{ Status string }
+		if json.NewDecoder(res.Body).Decode(&answer) != nil {
+			return Unknown
+		}
+		switch answer.Status {
+		case "succeeded":
+			return Succeeded
+		case "declined":
+			return Failed
+		}
+	case http.StatusUnprocessableEntity:
+		return Failed // it was read, and refused
+	}
+	return Unknown // 500, 503, 429: says nothing about the money
+}
+```
+
+```ts
+// Asks the provider. The operation's id is the key, so asking again is
+// safe. Three answers: yes, no, and "we don't know".
+export async function ask(operation: Operation): Promise<Outcome> {
+  try {
+    const res = await fetch(`${PROVIDER_URL}/v1/operations`, {
+      method: 'POST',
+      body: JSON.stringify(operation),
+      signal: AbortSignal.timeout(5_000),
+    })
+    if (res.status === 422) return 'failed' // it was read, and refused
+    if (res.status === 200) {
+      const { status } = (await res.json()) as { status?: string }
+      if (status === 'succeeded') return 'succeeded'
+      if (status === 'declined') return 'failed'
+    }
+    return 'unknown' // 500, 503, 429: says nothing about the money
+  } catch {
+    return 'unknown' // no answer isn't a no
+  }
+}
+```
+
+```rust
+/// Asks the provider. The operation's id is the key, so asking again is
+/// safe. Three answers: yes, no, and "we don't know".
+pub async fn ask(http: &reqwest::Client, operation: &Operation) -> Outcome {
+    let sent = http
+        .post(format!("{PROVIDER_URL}/v1/operations"))
+        .json(operation)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    let Ok(response) = sent else {
+        return Outcome::Unknown; // no answer isn't a no
+    };
+
+    match response.status().as_u16() {
+        200 => match response.json::<Answer>().await {
+            Ok(answer) if answer.status == "succeeded" => Outcome::Succeeded,
+            Ok(answer) if answer.status == "declined" => Outcome::Failed,
+            _ => Outcome::Unknown,
+        },
+        422 => Outcome::Failed, // it was read, and refused
+        // 500, 503, 429: says nothing about the money
+        _ => Outcome::Unknown,
+    }
+}
+```
+
+```ruby
+# Asks the provider. The operation's id is the key, so asking again is
+# safe. Three answers: yes, no, and "we don't know".
+def ask(operation)
+  response = http_post("/v1/operations", {
+    key: operation.uid, kind: operation.kind,
+    amount: operation.amount, currency: operation.currency
+  })
+  case response.code.to_i
+  when 200
+    case JSON.parse(response.body)["status"]
+    when "succeeded" then :succeeded
+    when "declined" then :failed
+    else :unknown
+    end
+  when 422 then :failed # it was read, and refused
+  else :unknown         # 500, 503, 429: says nothing about the money
+  end
+rescue Timeout::Error, SystemCallError, IOError, JSON::ParserError
+  :unknown # no answer isn't a no
+end
+```
+
+</CodeTabs>
+
+Look at how little counts as a no. Only two things: the provider clearly said "declined", or it read our request and refused it. Everything else is `unknown`. A timeout, a broken connection, a 500, a 503, an answer that isn't even JSON.
+
+A 500 is the one people argue about. Isn't that an error? It is, but it's an error in *their* program, and you don't know at which line. It may well have crashed right after taking the money.
+
+And `unknown` never turns into `failed` by itself, no matter how long it lasts. It gets asked again, first after a moment, then less and less often. After 12 tries the system stops and calls a person. That person still doesn't see "failed". They see "nobody knows, please find out".
+
+### What if you treat a timeout as a failure?
+
+I wanted to know how bad it really is, so I made a copy of the app and changed that one line: no clear answer means failed. Then I ran the same 25 seconds, with a tenth of the calls going wrong.
+
+| | Right | Timeout = failed |
+|---|---|---|
+| Payments | 2,929 | 2,922 |
+| Ended as "failed" only because no clear answer came | 0 | 276 |
+| Payments and refunds that we called failed, **and the money had moved** | 0 | **107** |
+| Do the books add up? | yes | **yes** |
+
+107 times in 25 seconds, money moved and we said it hadn't. Most of those were charges: customers who see "payment failed", and the amount on their card statement. Many would press the button again. The rest were refunds that had been paid while we told the merchant they hadn't.
+
+But the last line is what stayed with me. The internal check, the one that adds up every account and compares it with every payment, **passed**. The books were perfectly consistent. They consistently described something that hadn't happened.
+
+No check that only looks at your own data can find this. What did notice was everything that came from the other side: the provider's webhooks contradicted us 232 times, and its daily report listed the 107. We'll get to both.
+
+### Who asks again?
+
+The row itself says when. `next_attempt_at` has two meanings that turn out to be the same one: "don't touch this before". While somebody is asking, it's a few seconds in the future, a lease. After a failed try, it's when to try again.
+
+```mermaid
+stateDiagram-v2
+    [*] --> leased: saved, and we're asking right now
+    leased --> done: a clear yes or no
+    leased --> waiting: no answer
+    leased --> waiting: whoever had it died
+    waiting --> leased: it's time, a worker takes it
+    waiting --> person: 12 tries
+    person --> done: a webhook or a report still tells
+```
+
+The worker looks for pending operations whose time has come, with `FOR UPDATE SKIP LOCKED`, so many workers can look at once. It's the same queue-in-a-table as in the notifications article.
+
+Can two still ask at the same time, because the first was only slow and not dead? Yes, and it's harmless. Both send the same key, and the provider does it once. The lease saves work. The key is what makes it right.
+
+---
+
+## The answer can come from anywhere
+
+There are three ways to learn how an operation ended: the answer to our call, a webhook from the provider, and the provider's daily report. They come in any order. A webhook can arrive while we're still waiting for the answer to the very call that caused it. And webhooks come twice, because the provider has the same problem with us that we have with them.
+
+If each of the three updated the payment in its own way, you'd have three chances to book it twice. So all of them go through one door:
+
+```ruby
+Operation.transaction do
+  payment = Payment.lock.find(payment_id)   # always the payment first
+  operation = Operation.lock.find(id)
+  next contradiction unless operation.pending?
+
+  operation.update!(status: result)
+  # ledger entry, new payment status, event for the merchant
+end
+```
+
+Whoever comes first finds `pending` and books it. Everybody after that finds it done, and changes nothing.
+
+Unless they disagree. If we've booked a yes, and now somebody says no, then one of the two companies has a bug. The code doesn't pick a side. It writes down a **discrepancy** and leaves it to a person. I like that this case exists in the code at all. It's tempting to write "this can't happen" there.
+
+The order of the locks is fixed too: payment, operation, accounts. If two code paths lock the same rows in a different order, sooner or later they'll each hold what the other one is waiting for.
+
+---
+
+## A ledger that can't lie
+
+How much does a merchant have? The obvious answer is a column called `balance`. Add when they earn, subtract when they're paid out.
+
+It works until the day it's wrong. Then a merchant says "I should have 40 dollars more", and all you have is a number. It doesn't say when it went wrong, or why.
+
+Accountants solved this about 500 years ago with **double entry**. Money is never changed, it *moves*, from one account to another. Every event is a set of lines, and the lines add up to zero. A balance is just the sum of its lines, so every balance comes with its own explanation.
+
+Here's one payment of 10.00 with a fee of 0.59. The customer gets 4.00 back, and later the provider pays us:
+
+| What happened | Provider owes us | Our bank | Merchant, pending | Merchant, available | Refunds under way | Our fees | Provider's costs |
+|---|---|---|---|---|---|---|---|
+| captured | +10.00 | | −9.41 | | | −0.59 | |
+| refund asked for | | | +4.00 | | −4.00 | | |
+| refund done | −4.00 | | | | +4.00 | | |
+| 7 days later | | | +5.41 | −5.41 | | | |
+| provider pays | −10.00 | +9.90 | | | | | +0.10 |
+| provider takes the refund | +4.00 | −4.00 | | | | | |
+
+Read it one row at a time. In the first row the provider owes us ten dollars (plus is what we have or are owed). We owe the merchant 9.41 of it (minus is what we owe others), and 0.59 is what we earned. Plus ten, minus 9.41, minus 0.59: zero.
+
+Then read it by column. "Provider owes us" ends at zero: they've paid everything. "Refunds under way" ends at zero: nothing is stuck. If a column that should empty itself doesn't, you know *where* to look, before anybody complains.
+
+In code, booking something is short:
+
+<CodeTabs>
+
+```go
+// Post books one event. Debit is positive, credit negative. False when it
+// was booked before.
+func Post(ctx context.Context, tx *sql.Tx, kind, reference string,
+	lines []Line) (bool, error) {
+	var id int64
+	err := tx.QueryRowContext(ctx, `
+		INSERT INTO entries (kind, reference) VALUES ($1, $2)
+		ON CONFLICT (kind, reference) DO NOTHING
+		RETURNING id`, kind, reference).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	// Always in the same order, so two entries can't wait for each other.
+	slices.SortFunc(lines, func(a, b Line) int {
+		return cmp.Compare(a.AccountID, b.AccountID)
+	})
+	for _, l := range lines {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO postings (entry_id, account_id, amount)
+			VALUES ($1, $2, $3)`, id, l.AccountID, l.Amount); err != nil {
+			return false, err
+		}
+		// Only merchants' accounts keep a running balance.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE accounts SET balance = balance + $2
+			WHERE id = $1 AND merchant_id IS NOT NULL`,
+			l.AccountID, l.Amount); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+```
+
+```ts
+// Books one event. Debit is positive, credit negative. False when it was
+// booked before.
+export async function post(
+  tx: Db, kind: string, reference: string, lines: Line[],
+): Promise<boolean> {
+  const { rows } = await tx.query<{ id: string }>(
+    `INSERT INTO entries (kind, reference) VALUES ($1, $2)
+     ON CONFLICT (kind, reference) DO NOTHING
+     RETURNING id`,
+    [kind, reference],
+  )
+  if (rows.length === 0) return false
+
+  // Always in the same order, so two entries can't wait for each other.
+  const sorted = lines.toSorted((a, b) => a.accountId - b.accountId)
+  for (const { accountId, amount } of sorted) {
+    await tx.query(
+      `INSERT INTO postings (entry_id, account_id, amount)
+       VALUES ($1, $2, $3)`,
+      [rows[0].id, accountId, amount],
+    )
+    // Only merchants' accounts keep a running balance.
+    await tx.query(
+      `UPDATE accounts SET balance = balance + $2
+       WHERE id = $1 AND merchant_id IS NOT NULL`,
+      [accountId, amount],
+    )
+  }
+  return true
+}
+```
+
+```rust
+/// Books one event. Debit is positive, credit negative. False when it was
+/// booked before.
+pub async fn post(
+    tx: &mut PgConnection,
+    kind: &str,
+    reference: &str,
+    lines: &mut [Line],
+) -> sqlx::Result<bool> {
+    let id: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO entries (kind, reference) VALUES ($1, $2)
+         ON CONFLICT (kind, reference) DO NOTHING
+         RETURNING id",
+    )
+    .bind(kind)
+    .bind(reference)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = id else { return Ok(false) };
+
+    // Always in the same order, so two entries can't wait for each other.
+    lines.sort_by_key(|line| line.account_id);
+    for line in lines {
+        sqlx::query(
+            "INSERT INTO postings (entry_id, account_id, amount)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(id)
+        .bind(line.account_id)
+        .bind(line.amount)
+        .execute(&mut *tx)
+        .await?;
+        // Only merchants' accounts keep a running balance.
+        sqlx::query(
+            "UPDATE accounts SET balance = balance + $2
+             WHERE id = $1 AND merchant_id IS NOT NULL",
+        )
+        .bind(line.account_id)
+        .bind(line.amount)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(true)
+}
+```
+
+```ruby
+# Books one event. lines: { account => amount }, debit positive, credit
+# negative. False when it was booked before.
+def post(kind, reference, lines)
+  Entry.transaction do
+    id = Entry.insert_all([{ kind:, reference: }],
+                          unique_by: %i[kind reference],
+                          returning: :id).rows.dig(0, 0)
+    next false unless id
+
+    Posting.insert_all!(lines.map do |account, amount|
+      { entry_id: id, account_id: account.id, amount: }
+    end)
+
+    # Always in the same order, so two entries can't wait for each other.
+    lines.select { |account, _| account.merchant_id }
+         .sort_by { |account, _| account.id }
+         .each do |account, amount|
+      Account.where(id: account.id)
+             .update_all(["balance = balance + ?", amount])
+    end
+    true
+  end
+end
+```
+
+</CodeTabs>
+
+The unique `(kind, reference)` is one more line of defence: "capture, operation op_x" can be booked once in the life of the system. Whatever got past all the other checks stops here.
+
+### Let the database say no
+
+Two promises make a ledger worth having: every entry adds up to zero, and nobody changes the past. I could make sure of both in the code. But code has bugs, and there's always somebody with a database console and good intentions. So Postgres checks:
+
+```sql
+CREATE FUNCTION entry_must_balance() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM postings p JOIN accounts a ON a.id = p.account_id
+    WHERE p.entry_id = NEW.entry_id
+    GROUP BY a.currency HAVING sum(p.amount) <> 0
+  ) THEN
+    RAISE EXCEPTION 'entry % does not balance', NEW.entry_id;
+  END IF;
+  RETURN NULL;
+END $$;
+
+-- Checked at COMMIT, when all lines of the entry are there.
+CREATE CONSTRAINT TRIGGER postings_balance AFTER INSERT ON postings
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION entry_must_balance();
+```
+
+The word that matters is `DEFERRED`. After the first line, an entry *can't* add up to zero yet, so the check has to wait until the end of the transaction. I tried to book an entry with a missing line. Every insert went through, and then the commit was refused.
+
+A second trigger refuses every `UPDATE` and `DELETE`. If something was booked wrong, you book a correction, and both stay visible. An auditor will ask about the mistake, and "here it is, and here's when we fixed it" is a good answer.
+
+### Whose balance is a number?
+
+Adding up all lines each time is slow for a busy merchant. And before a payout, we need the exact balance, and need to lock it. So merchants' accounts do keep a running total, updated in the same transaction as the lines.
+
+Our *own* accounts don't, and that's on purpose. "Provider owes us" is part of every single payment. If it were one row with a running total, every payment in the system would have to wait for that row. So ours are added up when somebody asks. It's slower, but only our own accountants are waiting.
+
+---
+
+## Two people, one balance
+
+A merchant has 100.00. In the same second, they ask for a payout of 100.00 and a customer gets a refund of 30.00. There's enough for either. There isn't enough for both.
+
+If you take the money when the provider *confirms*, both look fine at first. Both are sent. Seconds later both are confirmed, and you've paid out 130.
+
+So the money is taken **when it's asked for**. That's the row "refund asked for" in the table above: it leaves the merchant's balance at once and waits in "under way". If the provider refuses, it goes back. The second request sees what the first one left.
+
+The cases I went through:
+
+| At the same time | What happens |
+|---|---|
+| capture and cancel | the payment is locked, and a unique index allows only one of them to be pending |
+| two refunds, together more than was paid | a refund under way counts as given. The second is refused |
+| two payouts, each for everything | the balance is locked. The second sees zero |
+| a payout and a refund | whoever comes first takes the money. The other sees the rest |
+| a refund fails, but the 7 days are over by now | the money goes back to where the payment's money is *now* |
+
+The last one is the kind you only find by writing a table like this. The refund was taken from "pending". By the time it fails, the rest of the payment has moved on to "available". Put it back into "pending", and it would sit there forever, because nothing will ever move that payment again.
+
+One thing is allowed to go below zero. A customer's refund goes through even if the merchant's balance is empty, and the next payments make up for it. The customer shouldn't suffer because the merchant cashed out yesterday. A payout never may.
+
+---
+
+## Webhooks, in both directions
+
+**Coming in,** from the provider. They're signed, they come twice, and they come in any order. The event's id goes into a table with a unique index, in the same transaction as whatever it changes. If we crash halfway, both are gone, and the provider sends it again.
+
+**Going out,** to the merchant. Here we're the ones who have to be reliable. The message is a row, written in the same transaction as the change it tells about, and sent afterwards by a worker. If the change is rolled back, so is the message. If it's committed, the message can't be forgotten. This is called an **outbox**.
+
+What we promise merchants is modest: at least once, in no particular order. Every message has an id, so they can ignore repeats, and a version, so they can tell which of two is newer.
+
+Two security details:
+
+- **The time is part of the signature.** Otherwise somebody who caught one old message, "order 17 is paid", could send it again next week.
+- **A merchant tells us where to send webhooks. What if they say `http://10.0.0.5/admin`?** Then our own server knocks on a door inside our own network, for a stranger. So private addresses are refused. The check has to happen after looking up the name, and then exactly that address must be used, because a second lookup could give a different answer.
+
+---
+
+## The other side's version
+
+Remember the experiment: 107 wrong answers, and books that added up. Everything so far makes us consistent with *ourselves*. The last piece compares us with reality.
+
+Every day, the provider sends a report: these are the payments and refunds in the money we just sent to your bank. Each line is compared with our records:
+
+| What we find | What it means | What happens |
+|---|---|---|
+| it matches | the normal case | they owe us less, the bank has more |
+| we were still waiting for this one | even the longest "I don't know" ends here | it's booked now |
+| the amount is different | somebody has a bug | a person looks at it |
+| we've never heard of it | a charge we have no record of | a person, quickly |
+| we said it failed | the 107 from the experiment | a person, quickly |
+| it's in there twice | they pay us twice, and will want it back | a person |
+| ours isn't in the report | they owe us money | a person, unless a later report has it |
+
+This is called **reconciliation**, and it's the part people forget in interviews. It's not exciting. But it's the only check that catches bugs nobody thought of, in your code or in theirs.
+
+What do you book when a line is wrong? The bank account has to show what's really in the bank, or it's useless. So the bank gets what arrived, and the difference goes to an account called **suspense**: money we have and can't explain, or the other way round. If suspense isn't zero, somebody has work to do.
+
+In the demo I had the provider make five mistakes in its report: one line missing, one wrong amount, one unknown payment, one line twice, and a total that didn't add up. All five were found, and nothing else.
+
+---
+
+## The demo in numbers
+
+10 customers and 3 merchants, for 25 seconds. One in ten provider calls times out after taking the money, gets lost before arriving, or fails after taking it. Customers lose patience and ask again while the first request is still running. The API is killed twice, workers three times, and one worker is frozen for 5 seconds and wakes up again.
+
+| | |
+|---|---|
+| Payments, refunds, payouts | 2,929, 525 and 44 |
+| Times a client asked again | 373 |
+| Payments per customer wish | exactly one |
+| Times the provider took money, by its own records | 2,501 |
+| Times we say it did | 2,501, and the sums are equal to the cent |
+| Webhooks to merchants | 4,022, all of them arrived |
+| Still undecided at the end | none |
+
+The provider's own records are the judge here. That's on purpose. A test that only asks my database whether my database is right would have passed in the experiment, too.
+
+---
+
+## When things break
+
+| Broken | Effect |
+|---|---|
+| we die before the first commit | nothing happened. The merchant asks again |
+| we die between the commit and the call | the operation is pending, and a worker asks after the lease |
+| the provider took the money, the answer got lost | the same. Asking again gives the first result |
+| the provider is down for an hour | payments answer `202` and are decided later |
+| a webhook comes twice, or before the answer | the first one books it, the rest change nothing |
+| the merchant's server is down | we keep trying for hours. They can also read the events themselves |
+| Postgres is down | `503`. No money moves without a record |
+| our code booked something wrong | the next report shows it. The fix is a new entry |
+
+What I'd watch:
+
+| Number | The question behind it |
+|---|---|
+| age of the oldest pending operation | is there somebody we can't give an answer? |
+| operations waiting for a person | is anybody looking? |
+| the balance of suspense | is there money we can't explain? |
+| share of declined payments | if it jumps, it's rarely the customers. Something in our request changed |
+
+The first three should be close to zero every day. That makes them good alarms: you don't have to work out what's normal.
+
+---
+
+## Scaling further
+
+1. **Several providers**, chosen by price and by who's healthy. The trap: a payment without an answer must *never* be tried at the second one. The second has never seen our key, so it's a new charge. It's the same trap as the payment gateway in [the article on feature flags](/blog/tbd-and-backward-compatibility).
+2. **A circuit breaker.** When the provider hangs, every request here waits five seconds and holds a thread. After a few of those, stop asking for a while and answer `202` right away.
+3. **Payments where the customer has to do something**: a bank transfer, a QR code, a code from the bank's app. They need one more status, `requires_action`, and can take days.
+4. **Keys that expire.** Providers forget idempotency keys after a while, often a day. After that, "the same again" is a new charge. So automatic retries have to end well before.
+5. **Splitting by merchant**, when one database isn't enough. A payment belongs to one merchant, so nothing has to cross the line between two databases.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| save the wish before the call | nothing is ever forgotten | two transactions and a worker, for what could be one method |
+| "I don't know" is a real status | never a wrong answer | every client has to handle `202` |
+| the key points to the operation | a retry sees how it ended | it may get a different answer than the first time |
+| a ledger nobody can change | every number has its reasons | more rows, and corrections are extra entries |
+| take a refund's money when it's asked for | nothing is spent twice | the merchant sees less money while it's under way |
+| running totals only for merchants | payments don't queue for one row | our own totals are slower to read |
+
+---
+
+## Questions you might get
+
+**Why not mark it as failed after a timeout, and refund if it turns out to have worked?** Because until you find out, the customer has been told to pay again. And a refund isn't "undo". It takes days to reach their card, and you've usually lost the fee.
+
+**What if the provider has no idempotency keys?** Then after a timeout you may only *ask*, not repeat: "is there a charge with my reference?" If it can't tell you that either, never repeat automatically, and wait for the report.
+
+**Would you use two-phase commit or a saga?** The provider doesn't offer two-phase commit. What's here is close to a saga with one step, that retries instead of undoing. The undo would be a refund, and that's an operation of its own, with all the same problems.
+
+**Why isn't one `balance` column enough?** It says how much, not why. The day it's wrong, you have nothing to compare it with.
+
+**Can this ever charge twice?** If the provider honours the key, no. If it forgets the key while we're still retrying, yes. That's why retries stop, and why there's a report to compare with.
+
+---
+
+## Looking back
+
+Idempotency is the part everybody writes about, and it's the easy part: a unique index, and some care about what goes into which transaction.
+
+The interesting part is how hard it is to leave a question open. Everything pushes you to close it. The function has to return something. The page has to show something. The column wants a value, and `failed` is right there. Each time, the honest answer is one more state, `we don't know yet`, and then making every other part of the system able to live with it.
+
+And I keep thinking about that experiment. One line was changed, and the system was wrong about money 107 times while every internal check was green. The code wasn't broken in a way that any of my own data could show. It only became visible when I asked somebody else what they had written down.
+
+Reconciliation sounds like paperwork, something the finance team does. I think it's the most honest test in the whole system. All the others ask "do I agree with myself?".
