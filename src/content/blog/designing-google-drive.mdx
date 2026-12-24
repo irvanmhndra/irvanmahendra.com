@@ -1,0 +1,848 @@
+---
+title: "Designing Google Drive: Name Every Chunk After Its Hash"
+excerpt: "Storing files is the easy part. How does a 5 GB upload survive a dropped connection? How does your phone find out what your laptop changed? What if both edited the same file? Chunks, a sync journal that can't skip a change, conflicts that lose nobody's work, and garbage collection that doesn't delete what you're about to use. With an experiment where the obvious way to number changes lost 8% of them."
+publishedAt: 2026-12-25T15:00:00Z
+readingTime: 17
+tags: ["system-design", "storage", "postgres", "sync"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Everybody knows how to store a file: write it to a disk. Google Drive and Dropbox are interesting because of everything around that. How does a 5 GB upload survive a dropped connection? How does your phone find out what your laptop changed? What happens when both edited the same file on a plane? And how do you store a popular file only once, without telling strangers who has it?
+
+I built the backend for it with Rails and Postgres, plus a small client that plays two devices. This article walks through the design, the parts that surprised me, and three experiments.
+
+**The short version:** a file is a list of chunks, and a chunk is named after its own hash. The client asks which chunks are missing, sends only those straight to an object store, and then says "make it a version". A database holds the folders, the versions, and a numbered journal of changes for each user. A device that was away asks "what happened after number 40?". Whoever saves over a version they haven't seen gets a copy next to it, so nothing is overwritten.
+
+The code samples are trimmed to what matters, with a tab per language. For the first two, the Ruby tab follows the app's own code, and the SQL tab shows the statements behind it. The third, cutting files by their content, isn't in the app: I wrote it for this article. I ran the Go, Rust, Ruby and SQL versions; for TypeScript, the third one ran, and the two that talk to Postgres were only type-checked.
+
+---
+
+## What it has to do
+
+- Files and folders: create, rename, move, trash, restore.
+- Uploads of up to 10 GB that can be resumed, and that send only what changed.
+- Every device of a user ends up with the same files.
+- Two devices edit the same file: **nobody's work is silently lost**.
+- Old versions can be read and restored.
+- Share a file, or a folder with everything in it.
+- A storage quota for each user.
+
+Left out: previews, searching inside files, and editing together live. The last one is a different problem, with [an article of its own](/blog/designing-google-docs).
+
+---
+
+## The numbers
+
+50 million users, 10 million of them active each day, 200 files each at 500 KB on average:
+
+| | Calculation | Result |
+|---|---|---:|
+| Files | 50M × 200 | 10 billion |
+| Content | 10 billion × 500 KB | 5 PB |
+| Uploads | 10M × 2 a day | ~230/s, ~1,000/s at peak |
+| Upload traffic | 230/s × 500 KB | ~115 MB/s, ~500 MB/s at peak |
+| Sync checks | 10M devices, every 60 s | ~170,000/s |
+
+What follows:
+
+- **Content and metadata are two different systems.** Petabytes go to an object store like S3. Names, folders and versions go to a database. The bytes of a file should never pass through the application.
+- **"Anything new?" is the busiest request by far,** and the answer is almost always no. It has to be one cheap index lookup.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    C["client<br/>(laptop, phone)"] -- "1. which chunks do you need?<br/>3. done, make it a version" --> A["API<br/>(metadata only)"]
+    C == "2. the bytes, directly" ==> S[("object store")]
+    A --> P[("Postgres")]
+    A -- "signed URLs,<br/>staging to chunks" --> S
+    J["cleanup jobs"] --> P
+    J --> S
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| API | decides who may do what, hands out signed URLs | nothing new; files already on a device still open |
+| Postgres | folders, versions, the journal | the same |
+| Object store | keeps chunks, checks their hash on arrival | browsing, renaming and sharing work; content doesn't |
+| Cleanup jobs | expire uploads, empty the trash, delete unused chunks | files work as always; space is freed later |
+| The client | cuts, hashes, keeps its own cursor | — |
+
+A signed URL is a permission slip: this one chunk, this size, this hash, for one hour. The client uses it to talk to the store directly.
+
+---
+
+## The API
+
+| Request | What it does |
+|---|---|
+| `POST /v1/uploads` | start: send the hashes, get back what's missing |
+| `GET /v1/uploads/:id` | resume: what's still missing? |
+| `POST /v1/uploads/:id/complete` | make it a version; safe to repeat |
+| `GET /v1/nodes/:id/content` | download: the list of chunks, with a URL for each |
+| `GET /v1/changes?cursor=` | sync |
+| `PATCH /v1/nodes/:id` | rename or move |
+| `PUT /v1/nodes/:id/shares` | share |
+
+```text
+POST /v1/uploads
+{"parent_id": "root", "name": "report.pdf",
+ "chunks": [{"sha256": "a1f…", "size": 4194304},
+            {"sha256": "5b2…", "size": 91022}]}
+
+201 {"id": "0f3c…", "status": "pending",
+     "missing": [{"sha256": "5b2…", "url": "https://…"}]}
+```
+
+| Status | Means | What the client does |
+|---|---|---|
+| 409 `version_conflict` | someone saved a newer version | asks the user, or sends with `on_conflict: copy` |
+| 409 `chunks_missing` | "complete" came too early | sends the rest, then tries again |
+| 410 `upload_expired` | open for more than 24 hours | starts a new one |
+| 422 `bad_object` | the bytes don't match their hash | reads the file again |
+| 507 `quota_exceeded` | the drive is full | tells the user |
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    USERS ||--o{ NODES : owns
+    NODES ||--o{ NODES : "is in"
+    NODES ||--o{ FILE_VERSIONS : "has history"
+    FILE_VERSIONS ||--o{ VERSION_CHUNKS : "ordered list"
+    CHUNKS ||--o{ VERSION_CHUNKS : "used by"
+    USERS ||--o{ CHANGES : "journal"
+    NODES {
+        bigint parent_id
+        text kind "folder or file"
+        int version "content"
+        int lock_version "name and place"
+    }
+    CHUNKS {
+        text sha256 PK
+        int size
+        timestamp condemned_at
+    }
+    CHANGES {
+        bigint user_id PK
+        bigint seq PK
+        bigint node_id
+    }
+```
+
+The database guards the important rules itself:
+
+| Constraint | What it prevents |
+|---|---|
+| unique `(parent_id, lower(name))`, where not trashed | two items with one name in a folder |
+| foreign key `(parent_id, owner_id)` | a file inside someone else's drive |
+| unique `(node_id, number)` | two "version 3"s |
+| foreign key from `version_chunks` to `chunks`, no cascade | deleting a chunk that a file still needs |
+| unique `(user_id, idempotency_key)` | a retried request starting a second upload |
+
+A folder is one row with a `parent_id`. The alternative is to store the full path on every row, which makes "who can open this?" quicker to answer. But then renaming a folder with a million files changes a million rows. With `parent_id` it's one.
+
+---
+
+## A file is a list of chunks
+
+One `PUT` of 5 GB that fails at 99% starts again from zero. And after changing one letter, all 5 GB travel again. So the client cuts the file into chunks of 4 MiB and names each one after its own SHA-256.
+
+```mermaid
+flowchart TB
+    F["report.pdf"] --> V1["version 1"]
+    F --> V2["version 2"]
+    V1 --> A["a1f…"]
+    V1 --> B["77c…"]
+    V1 --> C["e09…"]
+    V2 --> A
+    V2 --> D["5b2… (new)"]
+    V2 --> C
+```
+
+That one naming decision gives a lot for free. A chunk never changes, so it can be cached forever. Sending it twice is harmless. Damage is detectable, because the content no longer matches the name. And equal content gets an equal name, so it's stored once.
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant A as API
+    participant S as object store
+    C->>C: cut, and hash each chunk
+    C->>A: start an upload: 10 hashes
+    A-->>C: 2 are missing, a URL for each
+    C->>S: chunk 4
+    C->>S: chunk 7
+    Note over C,S: Connection lost? Ask the API what's still missing.
+    C->>A: complete
+    A->>A: one transaction: version, journal, quota
+    A-->>C: the file, version 2
+```
+
+The app's demo plays two devices with a 10-chunk file (64 KB each, to keep it quick). My run:
+
+| Step | Chunks sent |
+|---|---:|
+| the laptop uploads a new file | 10 of 10 |
+| it changes 5 bytes and saves again | 1 of 10 |
+| the phone, which hasn't synced, adds a line to the old version | 1 of 11 |
+
+Afterwards there were three versions that refer to 31 chunks, and 12 chunks in the store.
+
+### Measured: one byte at the start
+
+Fixed-size chunks have a weak spot. Insert a single byte at the *start* of a file, and everything after it shifts by one. Every chunk is different from before, and the whole file travels again.
+
+The way out is to let the *content* decide where to cut. Slide over the file with a rolling hash of the last 32 bytes, and cut wherever that hash happens to begin with 16 zero bits. Insert a byte, and the cuts move along with the content:
+
+<CodeTabs>
+
+```go
+const (
+	minSize = 16 * 1024
+	maxSize = 256 * 1024
+)
+
+// Cut cuts where the content says so. gear: 256 fixed random numbers, the
+// same ones in every client. Returns the sizes of the chunks.
+func Cut(data []byte, gear *[256]uint32) []int {
+	var sizes []int
+	var hash uint32
+	start := 0
+	for i, b := range data {
+		// Each step pushes older bytes out to the left, so the hash
+		// depends on the last 32 bytes only.
+		hash = hash<<1 + gear[b]
+		size := i + 1 - start
+		if size < minSize {
+			continue
+		}
+		// 16 zero bits: true for one place in 65,536.
+		if hash>>16 == 0 || size == maxSize {
+			sizes = append(sizes, size)
+			start = i + 1
+		}
+	}
+	if start < len(data) {
+		sizes = append(sizes, len(data)-start)
+	}
+	return sizes
+}
+```
+
+```ts
+const MIN = 16 * 1024
+const MAX = 256 * 1024
+
+// Cuts where the content says so. gear: 256 fixed random 32-bit numbers,
+// the same ones in every client. Returns the sizes of the chunks.
+export function cut(data: Uint8Array, gear: Uint32Array): number[] {
+  const sizes: number[] = []
+  let start = 0
+  let hash = 0
+  for (let i = 0; i < data.length; i++) {
+    // Each step pushes older bytes out to the left, so the hash depends
+    // on the last 32 bytes only.
+    hash = ((hash << 1) + gear[data[i]]) >>> 0
+    const size = i + 1 - start
+    if (size < MIN) continue
+    // 16 zero bits: true for one place in 65,536.
+    if (hash >>> 16 === 0 || size === MAX) {
+      sizes.push(size)
+      start = i + 1
+    }
+  }
+  if (start < data.length) sizes.push(data.length - start)
+  return sizes
+}
+```
+
+```rust
+const MIN: usize = 16 * 1024;
+const MAX: usize = 256 * 1024;
+
+/// Cuts where the content says so. `gear`: 256 fixed random numbers, the
+/// same ones in every client. Returns the sizes of the chunks.
+pub fn cut(data: &[u8], gear: &[u32; 256]) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    let mut start = 0;
+    let mut hash: u32 = 0;
+    for (i, byte) in data.iter().enumerate() {
+        // Each step pushes older bytes out to the left, so the hash
+        // depends on the last 32 bytes only.
+        hash = (hash << 1).wrapping_add(gear[*byte as usize]);
+        let size = i + 1 - start;
+        if size < MIN {
+            continue;
+        }
+        // 16 zero bits: true for one place in 65,536.
+        if hash >> 16 == 0 || size == MAX {
+            sizes.push(size);
+            start = i + 1;
+        }
+    }
+    if start < data.len() {
+        sizes.push(data.len() - start);
+    }
+    sizes
+}
+```
+
+```ruby
+MIN = 16 * 1024
+MAX = 256 * 1024
+
+# Cuts where the content says so. gear: 256 fixed random 32-bit numbers,
+# the same ones in every client. Returns the sizes of the chunks.
+def cut(data, gear)
+  sizes = []
+  start = hash = 0
+  data.each_byte.with_index(1) do |byte, at|
+    # Each step pushes older bytes out to the left, so the hash depends on
+    # the last 32 bytes only.
+    hash = ((hash << 1) + gear[byte]) & 0xFFFFFFFF
+    size = at - start
+    next if size < MIN
+    # 16 zero bits: true for one place in 65,536.
+    next unless hash >> 16 == 0 || size == MAX
+
+    sizes << size
+    start = at
+  end
+  sizes << data.bytesize - start if start < data.bytesize
+  sizes
+end
+```
+
+</CodeTabs>
+
+I tried both on 10 MB of random data. Fixed chunks were 64 KB. The content-defined ones came out at 80 KB on average, between 16 and 256:
+
+| Edit | Fixed size: sent again | By content: sent again |
+|---|---:|---:|
+| change 5 bytes in the middle | 1 of 160 chunks | 1 of 132 |
+| insert 1 byte at the start | **161 of 161 (10 MB)** | **1 of 132 (151 KB)** |
+| insert 1 byte in the middle | 85 of 161 (5 MB) | 1 of 132 (41 KB) |
+| append 100 bytes | 1 of 161 (100 bytes) | 1 of 132 (167 KB) |
+
+All four versions cut the same file in the same 132 places. They have to: two clients that cut differently would never find each other's chunks.
+
+Is it worth it? For photos and videos, no: they're replaced as a whole. For text, code and disk images, yes. The app uses fixed chunks, because they're simpler. And since the server takes chunks of any size up to 4 MiB, changing this later only means changing the client.
+
+---
+
+## Storing it once, without telling anybody
+
+If a thousand people store the same file, one copy is enough. The obvious version: the client sends a hash, and if *anyone* has uploaded that chunk, the server says "skip it, we have it". Now a hash is as good as the file:
+
+| Step | Eko | The naive server |
+|---|---|---|
+| 1 | gets the *hash* of Ana's contract from somewhere | |
+| 2 | "I'm uploading a file with the hash `9f2c…`" | "We have that, no need to send it" |
+| 3 | "Complete" | creates the file in Eko's drive |
+| 4 | downloads it | sends **Ana's contract** |
+
+This isn't a thought experiment. In 2011, a tool called Dropship did it with Dropbox. And even without step 3, "we have it" already tells Eko that somebody owns that exact document.
+
+So "skip it" only applies to chunks that *this user* has sent before, or can already read in the file they're replacing. Everybody else sends the bytes, and gets the same answer whether the chunk exists or not. Behind the scenes, the server notices that it has the content, and doesn't store it again.
+
+We save the storage and give up some of the bandwidth. That's the price of not leaking.
+
+---
+
+## Keeping devices in sync
+
+Every change adds a row to the journal of **each person who can see the file**: user, number, which file. A device remembers the last number it has seen, and asks for what came after.
+
+```mermaid
+sequenceDiagram
+    participant L as laptop
+    participant A as API
+    participant F as phone
+    F->>A: what's the latest number?
+    A-->>F: 40
+    F->>A: list all my folders
+    L->>A: report.pdf, version 2
+    Note over A: change 41
+    F->>A: what came after 40?
+    A-->>F: 41: report.pdf is now version 2
+    F->>A: its chunks?
+    F->>F: has 9 of 10 already, fetches 1
+```
+
+A row says only *which* file to look at. The answer shows that file as it is **now**. So a phone that was off for a week doesn't replay 50 edits, and applying a change twice does no harm. Note that the phone asks for the number *before* it lists the folders. The other way round, a change made during the listing would be missed.
+
+### Measured: the change that was never seen
+
+The number looks like a job for a database sequence. I think most people would reach for one. It loses changes:
+
+| Time | Transaction A | Transaction B | Phone |
+|---|---|---|---|
+| t1 | takes number 10 | | |
+| t2 | | takes 11, commits | |
+| t3 | | | asks "after 9", gets 11, remembers **11** |
+| t4 | commits | | |
+| t5 | | | asks "after 11": nothing |
+
+A sequence hands out numbers in order, but transactions *commit* in any order. The phone never hears about change 10, and there's no error anywhere.
+
+I tried it with Postgres: 8 writers with 250 changes each, all for the same user, up to 2 ms of other work before each commit, and a device that asks every 5 ms. Three runs each:
+
+| Numbers from | Changes never seen, of 2,000 | Time |
+|---|---:|---:|
+| a sequence | 158, 177, 165 | 0.3 s |
+| a counter on the user's row | 0, 0, 0 | 4.1 s |
+
+The fix is to take the number from a counter on the user's own row. Updating it locks the row until COMMIT, so nobody can take 11 before 10 is visible:
+
+<CodeTabs>
+
+```go
+const lockReaders = `SELECT id FROM users WHERE id = ANY($1)
+	ORDER BY id FOR NO KEY UPDATE`
+
+const addChange = `
+	WITH bumped AS (
+	  UPDATE users SET change_seq = change_seq + 1
+	   WHERE id = ANY($1)
+	  RETURNING id, change_seq
+	)
+	INSERT INTO changes (user_id, seq, node_id, created_at)
+	SELECT id, change_seq, $2, now() FROM bumped`
+
+// Record must run in the transaction that makes the change. userIDs is
+// everyone who can see the node.
+func Record(ctx context.Context, tx *sql.Tx,
+	nodeID int64, userIDs []int64) error {
+	// Ordered by id, so two writers can't wait for each other. The locks
+	// are held until COMMIT: that puts the numbers in commit order.
+	ids := pq.Array(userIDs)
+	if _, err := tx.ExecContext(ctx, lockReaders, ids); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, addChange, ids, nodeID)
+	return err
+}
+```
+
+```ts
+const LOCK_READERS = `SELECT id FROM users WHERE id = ANY($1)
+  ORDER BY id FOR NO KEY UPDATE`
+
+const ADD_CHANGE = `
+  WITH bumped AS (
+    UPDATE users SET change_seq = change_seq + 1
+     WHERE id = ANY($1)
+    RETURNING id, change_seq
+  )
+  INSERT INTO changes (user_id, seq, node_id, created_at)
+  SELECT id, change_seq, $2, now() FROM bumped`
+
+// Runs in the transaction that makes the change. userIds is everyone who
+// can see the node.
+export async function record(
+  tx: Client, nodeId: string, userIds: string[],
+): Promise<void> {
+  // Ordered by id, so two writers can't wait for each other. The locks
+  // are held until COMMIT: that puts the numbers in commit order.
+  await tx.query(LOCK_READERS, [userIds])
+  await tx.query(ADD_CHANGE, [userIds, nodeId])
+}
+```
+
+```rust
+const LOCK_READERS: &str = "SELECT id FROM users WHERE id = ANY($1)
+    ORDER BY id FOR NO KEY UPDATE";
+
+const ADD_CHANGE: &str = "
+    WITH bumped AS (
+      UPDATE users SET change_seq = change_seq + 1
+       WHERE id = ANY($1)
+      RETURNING id, change_seq
+    )
+    INSERT INTO changes (user_id, seq, node_id, created_at)
+    SELECT id, change_seq, $2, now() FROM bumped";
+
+/// Runs in the transaction that makes the change. `user_ids` is everyone
+/// who can see the node.
+pub async fn record(tx: &mut PgConnection, node_id: i64,
+                    user_ids: &[i64]) -> sqlx::Result<()> {
+    // Ordered by id, so two writers can't wait for each other. The locks
+    // are held until COMMIT: that puts the numbers in commit order.
+    sqlx::query(LOCK_READERS).bind(user_ids).execute(&mut *tx).await?;
+    sqlx::query(ADD_CHANGE).bind(user_ids).bind(node_id)
+        .execute(&mut *tx).await?;
+    Ok(())
+}
+```
+
+```ruby
+# Call inside the transaction that makes the change.
+def self.record(node_id, user_ids = Access.audience(node_id))
+  # Ordered by id, so two writers can't wait for each other. The locks are
+  # held until COMMIT: that's what puts the numbers in commit order.
+  users = User.where(id: user_ids).order(:id)
+              .lock("FOR NO KEY UPDATE").pluck(:id, :change_seq)
+  User.where(id: user_ids).update_all("change_seq = change_seq + 1")
+  now = Time.current
+  Change.insert_all!(users.map do |id, seq|
+    { user_id: id, seq: seq + 1, node_id:, created_at: now }
+  end)
+end
+```
+
+```sql
+CREATE TABLE changes (
+  user_id    bigint NOT NULL REFERENCES users,
+  seq        bigint NOT NULL,
+  node_id    bigint NOT NULL,   -- no foreign key: "it's gone" must
+  created_at timestamp NOT NULL, -- outlive the node
+  PRIMARY KEY (user_id, seq)
+);
+
+-- In the transaction that changes the node. $1: everyone who can see it.
+SELECT id FROM users WHERE id = ANY($1)
+ ORDER BY id FOR NO KEY UPDATE;
+
+WITH bumped AS (
+  UPDATE users SET change_seq = change_seq + 1
+   WHERE id = ANY($1)
+  RETURNING id, change_seq
+)
+INSERT INTO changes (user_id, seq, node_id, created_at)
+SELECT id, change_seq, $2, now() FROM bumped;
+
+-- A device asks what it missed.
+SELECT seq, node_id FROM changes
+ WHERE user_id = $1 AND seq > $2 ORDER BY seq LIMIT 100;
+```
+
+</CodeTabs>
+
+The table shows the price, too: changes for *one* user now happen one after the other. That's about 500 a second here, far more than one person makes. And users don't wait for each other.
+
+Two details in the lock matter. **Ordered by id**, because two writers that share two readers would otherwise lock them in opposite order and deadlock. And **`FOR NO KEY UPDATE`**, not `FOR UPDATE`: inserting a row that points at a user already holds a light lock on that user. Two transactions that hold it and both ask for the full lock wait for each other forever. That was a real bug while building this.
+
+---
+
+## Two devices, one file
+
+There are three tools here that are easy to mix up:
+
+| | The question it answers | Example |
+|---|---|---|
+| `base_version` | did the **content** change since you opened it? | laptop and phone both edit version 1 |
+| `lock_version` | did the **name or folder** change? | two people rename it |
+| the upload's id | is this the **same request again**? | the answer got lost, the client retries |
+
+The first two find different people doing different things. The third finds one client doing one thing twice. With version numbers alone, a harmless retry would look like a conflict: the first try already made version 2.
+
+```mermaid
+flowchart TB
+    A["complete this upload:<br/>is it completed already?"]
+    A -- yes --> C["return the same<br/>version again"]
+    A -- no --> D["is the file still at the version<br/>this device started from?"]
+    D -- yes --> E["save as the<br/>next version"]
+    D -- "no, on_conflict: fail" --> G["409: ask the user"]
+    D -- "no, on_conflict: copy" --> H["save next to it:<br/>'ana's conflicted copy'"]
+```
+
+<CodeTabs>
+
+```go
+// commit runs in a transaction that holds the lock on the drive. It
+// returns the id of the saved version.
+func commit(ctx context.Context, tx *sql.Tx,
+	uploadID string) (int64, error) {
+	var up Upload
+	var saved sql.NullInt64
+	err := tx.QueryRowContext(ctx, `
+		SELECT status, file_version_id, node_id, base_version, on_conflict
+		  FROM uploads WHERE id = $1 FOR UPDATE`, uploadID).
+		Scan(&up.Status, &saved, &up.NodeID, &up.BaseVersion, &up.OnConflict)
+	if err != nil {
+		return 0, err
+	}
+	if up.Status == "completed" {
+		return saved.Int64, nil // the same request again
+	}
+
+	var current int
+	err = tx.QueryRowContext(ctx,
+		`SELECT version FROM nodes WHERE id = $1`, up.NodeID).Scan(&current)
+	if err != nil {
+		return 0, err
+	}
+	target := up.NodeID
+	if current != up.BaseVersion {
+		// Someone saved a newer version after this device last synced.
+		// Overwriting it would silently throw their work away.
+		if up.OnConflict != "copy" {
+			return 0, ErrVersionConflict
+		}
+		target, err = conflictedCopy(ctx, tx, up.NodeID)
+		if err != nil {
+			return 0, err
+		}
+	}
+	versionID, err := appendVersion(ctx, tx, target, uploadID)
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE uploads SET status = 'completed', file_version_id = $2
+		 WHERE id = $1`, uploadID, versionID)
+	return versionID, err
+}
+```
+
+```ts
+interface Upload {
+  status: string; file_version_id: string | null
+  node_id: string; base_version: number; on_conflict: 'fail' | 'copy'
+}
+
+// Runs in a transaction that holds the lock on the drive. Returns the id
+// of the saved version.
+export async function commit(tx: Client, uploadId: string): Promise<string> {
+  const { rows: [upload] } = await tx.query<Upload>(
+    `SELECT status, file_version_id, node_id, base_version, on_conflict
+       FROM uploads WHERE id = $1 FOR UPDATE`, [uploadId])
+  if (upload.status === 'completed') {
+    return upload.file_version_id! // the same request again
+  }
+
+  const { rows: [node] } = await tx.query<{ version: number }>(
+    'SELECT version FROM nodes WHERE id = $1', [upload.node_id])
+  let target = upload.node_id
+  if (node.version !== upload.base_version) {
+    // Someone saved a newer version after this device last synced.
+    // Overwriting it would silently throw their work away.
+    if (upload.on_conflict !== 'copy') throw new VersionConflict()
+    target = await conflictedCopy(tx, upload.node_id)
+  }
+  const versionId = await appendVersion(tx, target, uploadId)
+  await tx.query(
+    `UPDATE uploads SET status = 'completed', file_version_id = $2
+      WHERE id = $1`, [uploadId, versionId])
+  return versionId
+}
+```
+
+```rust
+type UploadRow = (String, Option<i64>, i64, i32, String);
+
+/// Runs in a transaction that holds the lock on the drive. Returns the
+/// id of the saved version.
+pub async fn commit(tx: &mut PgConnection, upload_id: &str)
+    -> Result<i64, Error> {
+    let (status, saved, node_id, base_version, on_conflict): UploadRow =
+        sqlx::query_as(
+            "SELECT status, file_version_id, node_id, base_version,
+                    on_conflict
+               FROM uploads WHERE id = $1::uuid FOR UPDATE")
+        .bind(upload_id).fetch_one(&mut *tx).await?;
+    if let ("completed", Some(version_id)) = (status.as_str(), saved) {
+        return Ok(version_id); // the same request again
+    }
+
+    let current: i32 = sqlx::query_scalar(
+            "SELECT version FROM nodes WHERE id = $1")
+        .bind(node_id).fetch_one(&mut *tx).await?;
+    let target = if current == base_version {
+        node_id
+    } else if on_conflict == "copy" {
+        // Someone saved a newer version after this device last synced.
+        // Overwriting it would silently throw their work away.
+        conflicted_copy(&mut *tx, node_id).await?
+    } else {
+        return Err(Error::VersionConflict);
+    };
+    let version_id = append_version(&mut *tx, target, upload_id).await?;
+    sqlx::query(
+            "UPDATE uploads SET status = 'completed', file_version_id = $2
+              WHERE id = $1::uuid")
+        .bind(upload_id).bind(version_id).execute(&mut *tx).await?;
+    Ok(version_id)
+}
+```
+
+```ruby
+# Inside DriveLock.write, so nobody else changes this drive meanwhile.
+def commit
+  upload.lock!
+  return false if upload.completed? # the same request again
+
+  chunks = pin_chunks # FOR SHARE: the garbage collector has to wait
+  node = target_node
+  version = AppendVersion.call(node:, author: user, chunks:)
+  upload.update!(status: "completed", file_version: version)
+  true
+end
+
+def target_node
+  node = Access.node!(user, upload.node_id, needs: "editor")
+  return node if node.version == upload.base_version
+
+  # Someone saved a newer version after this device last synced.
+  # Overwriting it would silently throw their work away.
+  unless upload.on_conflict == "copy"
+    raise AppError.new("version_conflict", "the file has changed", :conflict)
+  end
+  new_file(node.parent, node.name, copy: true)
+end
+```
+
+```sql
+BEGIN;
+-- One writer per drive: lock its root folder.
+SELECT id FROM nodes
+ WHERE owner_id = $1 AND parent_id IS NULL FOR NO KEY UPDATE;
+
+SELECT status, file_version_id, node_id, base_version, on_conflict
+  FROM uploads WHERE id = $2 FOR UPDATE;
+-- status 'completed'? Then return file_version_id, and stop here.
+
+SELECT version, parent_id, name FROM nodes WHERE id = $3;
+-- version <> base_version? Then it's a conflict: refuse, or save it as
+INSERT INTO nodes (owner_id, parent_id, kind, name, created_at, updated_at)
+VALUES ($1, $4, 'file', $5, now(), now()) RETURNING id;
+
+-- The new version, and its chunks in the order of the manifest.
+INSERT INTO file_versions (node_id, number, size, author_id, created_at)
+SELECT n.id, n.version + 1, $6, $7, now() FROM nodes n WHERE n.id = $3
+RETURNING id;
+
+INSERT INTO version_chunks (file_version_id, position, chunk_sha)
+SELECT $8, c.position - 1, c.chunk->>'sha256'
+  FROM uploads, jsonb_array_elements(manifest)
+       WITH ORDINALITY AS c(chunk, position)
+ WHERE uploads.id = $2;
+
+UPDATE nodes SET version = version + 1, size = $6 WHERE id = $3;
+UPDATE uploads SET status = 'completed', file_version_id = $8 WHERE id = $2;
+COMMIT;
+```
+
+</CodeTabs>
+
+We can't merge a PDF. So both are kept, and a person decides. I ran it against Postgres, 50 rounds:
+
+| Race | Result |
+|---|---|
+| the same upload completed 10 times at once | one version, and all 10 got the same answer, 50 of 50 |
+| two devices save over version 1 at once | one saved, one copy next to it, 50 of 50 |
+| the same with `on_conflict: fail`, too late | refused, 50 of 50 |
+
+Content and metadata have separate numbers on purpose. Renaming a file on the laptop while editing it on the phone is no conflict at all.
+
+---
+
+## Deleting without breaking anything
+
+A chunk can go when no version uses it. The danger is the gap between "nobody uses it" and "delete it": an upload may start using it at exactly that moment. There are four layers of defence:
+
+```mermaid
+stateDiagram-v2
+    [*] --> staged : bytes sent
+    staged --> live : upload completed
+    staged --> [*] : upload expired
+    live --> live : used by another version
+    live --> condemned : unused for 48 hours
+    condemned --> live : someone sends it again
+    condemned --> [*] : row deleted, then the bytes
+```
+
+1. **A grace period.** Chunks touched in the last 48 hours are left alone. That's twice as long as an upload can stay open.
+2. **Condemn first, delete later.** A condemned chunk counts as not there. An upload that needs it is told to send it again.
+3. **Locks.** Saving a version holds a shared lock on its chunks. Any number of uploads can hold it at once, but the collector skips those chunks.
+4. **The foreign key.** The row is deleted before the bytes. If everything else failed, the database refuses while the content is still there.
+
+The order in the last one was a bug at first: the collector deleted the bytes, and *then* the foreign key complained.
+
+Why not simply count how many versions use each chunk? Because the counter would have to be exactly right through every crash and every retry, and one mistake deletes somebody's file. Asking "does any version use this?" can't drift.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Two people move folder A into B and B into A | one writer per drive: a lock on its root folder |
+| Changes that commit out of order | a counter on the user's row, locked until COMMIT |
+| "Complete" sent twice, even at once | a lock on the upload, and its status |
+| Two devices save over the same version | `base_version`, checked under the drive's lock |
+| Two uploads for the last free megabyte | one `UPDATE … WHERE used + n <= quota` |
+| The collector deletes what an upload is about to use | shared locks, grace period, foreign key |
+| Damaged bytes | the store compares them with the chunk's name |
+| Using a hash to get at a file | "skip it" only for chunks this user has sent or can read |
+
+One writer per drive sounds coarse, but the first line is why. Each of the two moves looks fine by itself, and together they cut a loop out of the tree that no longer hangs on the root. One person's drive never sees enough writes for the lock to matter. The bytes were uploaded before it's taken.
+
+---
+
+## When things break
+
+| Broken | What happens |
+|---|---|
+| The connection drops at 90% | the client asks what's missing, and sends the last 10% |
+| The answer to "complete" gets lost | it asks again, and gets the same version |
+| The app dies between storing chunks and saving the version | the file is unchanged; the chunks are collected later |
+| A device was away for a month | it reads the journal from its last number |
+| Someone deletes everything by mistake | 30 days in the trash |
+| The object store is down | browsing, renaming and sharing work; content doesn't |
+
+The app's 71 specs cover these, including the races. What I'd watch in production: how long after a change other devices have it, uploads that expire without completing, conflicted copies per day, and the space used by chunks that nothing refers to.
+
+---
+
+## Scaling further
+
+1. **Push instead of asking.** Keep an open connection that says only "something changed". The journal stays the source of truth, so a lost message costs a delay and not a file.
+2. **170,000 checks a second.** Keep each user's latest number in Redis. "Still 41?" then never reaches Postgres.
+3. **Sharding by user.** A drive and its journal live together. Sharing crosses shards, so those journal rows go through an outbox. The chunks table is sharded by the first characters of the hash, which spread evenly.
+4. **Short journals.** Drop rows older than 90 days. A device with an older number lists everything again.
+5. **Big shared drives.** One writer per drive is too coarse for a company with 5,000 editors. Lock only the folders involved.
+6. **Encryption.** With a key per user, equal content no longer looks equal, and storing it once stops working. That's a real choice, not a detail.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Chunks of fixed size | simple, resumable, small edits are cheap | one byte at the start sends everything again |
+| Not saying "we have that already" | hashes can't be used to get files | uploads that could have been skipped |
+| A journal for each user | syncing is one index lookup | sharing with 100 people means 100 rows per change |
+| `parent_id` only | moving a folder is one row | every access check walks up the tree |
+| One writer per drive | the tree can't get a loop | too slow for thousands of editors |
+| Conflicts become copies | nothing is lost | the user has to clean up |
+
+---
+
+## Questions you might get
+
+**Who computes the hashes, and can we trust them?** The client does, and the store checks each one while the bytes come in. A wrong hash is refused, so a chunk's name is always true.
+
+**What if two different chunks have the same SHA-256?** Nobody has ever found two. A disk that returns wrong data is a far bigger risk.
+
+**A file was renamed on the laptop and edited on the phone, both offline?** No conflict: name and content have separate version numbers.
+
+**A folder was deleted on one device, and a file in it edited on the other?** The upload gets a 404, because the folder is in the trash. The client should keep the file and ask.
+
+**How would you search inside files?** A job per new version takes out the text and writes it to a search index. It's a copy that may be late, never the truth.
+
+**How do you know that no chunk was damaged on the disk?** A slow job reads chunks again and compares them with their names. The name is the checksum, so nothing else is needed. (I haven't built that one.)
+
+---
+
+## Looking back
+
+Naming a chunk after its content was the decision that paid for itself again and again: resuming, versions, storing things once, caching, and checking for damage all come out of it.
+
+The part I'd warn others about is the journal. Taking the number from a sequence looks right, passes every test with one writer, and in my experiment it lost about 8% of the changes under load, without a single error. The user would see a file that never shows up on their phone. If anything in your system says "give me everything after number N", it's worth asking whether the numbers become visible in order.
