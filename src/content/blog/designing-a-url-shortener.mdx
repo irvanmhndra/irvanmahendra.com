@@ -1,0 +1,787 @@
+---
+title: "Designing a URL Shortener: The Hash Table Is the Easy Part"
+excerpt: "\"Design bit.ly\" sounds like a hash table with a web page in front. The interesting parts are around it: choosing codes when many servers make them at once, answering thousands of redirects a second, counting clicks without slowing anything down, and staying up when the cache goes away. With two races measured on a real database."
+publishedAt: 2026-12-24T21:00:00Z
+readingTime: 19
+tags: ["system-design", "postgres", "redis", "concurrency"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A long link goes in, a short one comes out. Somebody opens the short one, and lands on the long one.
+
+That's the whole product, and it's why "design a URL shortener" is often the first system design question people meet. It looks like a hash table with a web page in front. Most people can sketch the table in a minute.
+
+The interesting parts are around the table. Many servers create codes at the same time, so how do two of them not hand out the same one? How do you answer thousands of redirects a second? How do you count every click without slowing the redirects down? And what happens when the cache is gone?
+
+I built one to find out, and then measured two of the mistakes that are easiest to make. Both are races. Both look fine in every test you'd normally write. One of them gave the same short link to two different people, five times out of five.
+
+None of this depends on the language: it's Postgres, Redis, and the order of a few steps. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the tests. The Go, TypeScript and Rust tabs are translations. The Go and Rust ones ran against a real Postgres and Redis, the TypeScript one is type-checked. The SQL tab shows the tables and the statements the code sends, also run against Postgres.
+
+**The short version:** links live in Postgres, and a unique index decides who gets a code. Redirects are answered from Redis, which also remembers which codes *don't* exist. Clicks are counted in Redis and written to Postgres once a minute. If Redis is down, redirects still work, only slower.
+
+---
+
+## What it has to do
+
+- Shorten a URL, with an optional alias of your own (`promo-2026`) and an optional expiry date.
+- Redirect from the short link to the long one.
+- Show how often a link was opened, per day.
+
+And how well:
+
+- **Redirects are fast and always up.** A link gets printed on a poster. If it stops working, the poster is worthless, and you can't reprint it. Creating new links may fail for a few minutes. Redirecting may not.
+- **A code belongs to one URL**, and is never given to another.
+- **Codes can't be guessed** one after another, or anybody could read everybody's links by counting.
+- **Click counts may be a minute late**, and a few lost clicks in a crash are acceptable. They aren't money.
+
+Left out on purpose: user accounts, editing links, and statistics per country or device.
+
+That third line, about how well each part has to work, is where the design comes from. It's worth saying out loud in an interview, because it tells you where to spend your effort: on the redirect.
+
+---
+
+## The numbers
+
+Say 100 million new links a month:
+
+| | Calculation | Result |
+|---|---|---:|
+| New links | 100 million ÷ 2.6 million seconds | ~40 a second |
+| Redirects | 100 for each new link | ~4,000 a second, peaks of 40,000 |
+| Possible codes | 62⁷ (7 characters of a–z, A–Z, 0–9) | 3.5 trillion |
+| Links after 5 years | 1.2 billion a year × 5 | 6 billion |
+| Chance a random code is taken by then | 6 billion ÷ 3.5 trillion | 0.17%, 1 in 590 |
+| Storage | 1.2 billion a year × ~500 bytes | ~600 GB a year |
+| Cache for a day's popular links | 1 million × ~600 bytes | ~600 MB |
+
+What follows from this:
+
+- **Reads win 100 to 1.** So the redirect gets the attention, and creating links can stay simple.
+- **40 writes a second is nothing.** One Postgres handles it. There's no reason to start with shards.
+- **Seven characters are plenty.** Even with 6 billion links, a random code is free 998 times in 1,000. So "pick one at random, try again if it's taken" isn't a hack. It's the right algorithm.
+- **A few links get most of the clicks.** So a small cache answers most requests.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart LR
+    B["Browser"] -- "GET /abc1234" --> W["Web servers<br/>any number"]
+    A["API client"] -- "POST /v1/links" --> W
+    W -- "1. where does it go?<br/>count a click" --> R[("Redis<br/>cache, counters,<br/>rate limits")]
+    W -- "2. only on a miss<br/>and to create" --> P[("Postgres<br/>links, daily clicks")]
+    J["Flush job<br/>every minute"] -- "take the counts" --> R
+    J -- "one upsert" --> P
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Web servers | answer redirects, create links | the others go on. They keep nothing in memory |
+| Postgres | everything that may not be lost | cached links still work, others fail |
+| Redis | what can be rebuilt, or may be lost | redirects still work, slower; new links fail |
+| Flush job | move click counts into Postgres | counts wait in Redis for up to 3 days |
+
+The split between the two stores is the first design decision, and it follows from one question: *if this is lost, what happens?* Links may never be lost, so they're in Postgres. Cached URLs can be read again from Postgres. Rate limit counters expire by themselves anyway. A minute of click counts is a small, acceptable loss. All of those are in Redis.
+
+Here's a redirect:
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant W as Web server
+    participant R as Redis
+    participant P as Postgres
+    B->>W: GET /abc1234
+    W->>R: GET link:abc1234
+    alt cached, most requests
+        R-->>W: https://example.com/landing
+    else not cached
+        R-->>W: nothing
+        W->>P: SELECT ... WHERE code = 'abc1234'
+        P-->>W: the link
+        W->>R: SET link:abc1234, for a day at most
+    end
+    W->>R: HINCRBY clicks:2026-12-24 abc1234 1
+    W-->>B: 302, Location: https://example.com/landing
+```
+
+For a cached link, that's two quick trips to Redis and none to Postgres.
+
+---
+
+## The API
+
+| Method | Path | Answers |
+|---|---|---|
+| POST | `/v1/links` | `201` the link, `409` alias taken, `422` bad URL, alias or expiry, `429` too many |
+| GET | `/:code` | `302` to the long URL, `404` unknown or expired |
+| GET | `/v1/links/:code/stats` | total clicks and clicks per day |
+
+```http
+POST /v1/links
+{"url": "https://example.com/a/long/path", "alias": "promo-2026"}
+
+201
+{"code": "promo-2026",
+ "short_url": "https://sho.rt/promo-2026",
+ "long_url": "https://example.com/a/long/path"}
+```
+
+Every error looks the same: `{"error": {"code": "alias_taken", "message": "that alias is already taken"}}`. Programs read `code`, people read `message`.
+
+One detail that's easy to miss: short codes and the API's own paths share one namespace. `/abc1234` is a code, and `/v1/links` is not. So words like `v1`, `up` and `admin` are reserved, and nobody can take them as an alias.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    links {
+        bigint id PK
+        string code UK "7 random characters, or an alias"
+        text long_url
+        datetime expires_at "empty means never"
+    }
+    daily_clicks {
+        string code "unique together with day"
+        date day
+        bigint clicks
+    }
+    links ||--o{ daily_clicks : "same code"
+```
+
+| Index | What it's for |
+|---|---|
+| `links.code` unique | find a link in one lookup, **and** make sure no two servers hand out the same code |
+| `daily_clicks (code, day)` unique | the flush can add to a row, or create it the first time; the statistics page reads one code's days |
+
+Two decisions in here are worth a sentence each.
+
+**One row per link per day, not per click.** 4,000 clicks a second would be 350 million rows a day. The price is that you can't later ask which country a click came from. If you need that, you need a different system for clicks, and I'll come back to it.
+
+**No foreign key between the tables.** The flush writes thousands of links in one statement, and one link deleted in the meantime shouldn't make all of it fail.
+
+And in Redis:
+
+| Key | Holds | Lives |
+|---|---|---|
+| `link:<code>` | the long URL, or `__missing__` | a day, or as long as the link; a miss for 60 s |
+| `clicks:<day>` | code → clicks not in Postgres yet | until flushed |
+| `clicks:<day>:flushing:<random>` | a snapshot being written | until written |
+| `rl:create:<ip>:<minute>` | links created by this address | one minute |
+
+---
+
+## Choosing a code
+
+There are four common ways to make a code, and each has a catch:
+
+| Way | Good | Bad |
+|---|---|---|
+| count up, write the number in base 62 | shortest codes, never a collision | `abc1` tells you `abc2` exists; one counter for all servers |
+| hash the URL, keep 7 characters | the same URL gives the same code | collisions still need handling; two people with the same URL share statistics and expiry |
+| make codes in advance, hand them out | fast, no collisions | one more service to run and keep alive |
+| **random, try again if taken** | no coordination, can't be guessed | a rare second insert |
+
+This app uses the last one. The numbers above say why it's fine: a random code is taken 1 time in 590, even after 6 billion links.
+
+The tempting way to write it is: pick a code, check whether it's free, then insert. Here's what that does with two servers:
+
+```mermaid
+sequenceDiagram
+    participant S1 as Server 1
+    participant P as Postgres
+    participant S2 as Server 2
+    S1->>P: is launch free?
+    S2->>P: is launch free?
+    P-->>S1: yes
+    P-->>S2: yes
+    S1->>P: INSERT launch
+    S2->>P: INSERT launch
+```
+
+I wanted to see how likely this really is, so I sent 50 requests for the same alias at the same moment, against a table without a unique index, using exactly that "check, then insert" code. I did it five times:
+
+| Run | Told "the alias is yours" | Rows in the table |
+|---|---|---|
+| 1 | 2 of 50 | 2 |
+| 2 | 2 of 50 | 2 |
+| 3 | 2 of 50 | 2 |
+| 4 | 2 of 50 | 2 |
+| 5 | 2 of 50 | 2 |
+
+Not once in a while. Every time. Two customers print the same short link on two posters, and one of them leads to the other's page.
+
+The same 50 requests against a unique index, with the check left out: **1 of 50** got it, and 49 got an error. That's the whole fix. Don't ask whether it's free. Insert, and let the database say no:
+
+<CodeTabs>
+
+```go
+const alphabet = "0123456789" +
+	"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+// randomCode uses crypto/rand: from an ordinary generator, somebody
+// who sees enough codes can work out the next ones.
+func randomCode() string {
+	b := make([]byte, 7)
+	for i := range b {
+		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+		b[i] = alphabet[n.Int64()]
+	}
+	return string(b)
+}
+
+// Create inserts first, and lets the unique index say whether the
+// code was free. No "is it taken?" before: two servers could both
+// hear no.
+func Create(ctx context.Context, db *sql.DB, url string) (string, error) {
+	for attempt := 1; ; attempt++ {
+		code := randomCode()
+		_, err := db.ExecContext(ctx,
+			`INSERT INTO links (code, long_url) VALUES ($1, $2)`,
+			code, url)
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" && attempt < 5 {
+			continue // taken: 1 in 590, after 6 billion links
+		}
+		return code, err
+	}
+}
+```
+
+```ts
+const ALPHABET =
+  '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+
+function randomCode(): string {
+  return Array.from({ length: 7 },
+    () => ALPHABET[randomInt(ALPHABET.length)]).join('') // node:crypto
+}
+
+// Inserts first, and lets the unique index say whether the code was
+// free. No "is it taken?" before: two servers could both hear no.
+export async function create(url: string): Promise<string> {
+  for (let attempt = 1; ; attempt++) {
+    const code = randomCode()
+    try {
+      await db.query(
+        'INSERT INTO links (code, long_url) VALUES ($1, $2)',
+        [code, url])
+      return code
+    } catch (e) {
+      const taken = (e as { code?: string }).code === '23505'
+      if (!taken || attempt === 5) throw e
+      // taken: 1 in 590, after 6 billion links
+    }
+  }
+}
+```
+
+```rust
+const ALPHABET: &[u8] =
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+fn random_code() -> String {
+    // rand 0.9: thread_rng is a cryptographically secure generator.
+    (0..7)
+        .map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
+/// Inserts first, and lets the unique index say whether the code was
+/// free. No "is it taken?" before: two servers could both hear no.
+pub async fn create(db: &PgPool, url: &str) -> sqlx::Result<String> {
+    let mut attempt = 1;
+    loop {
+        let code = random_code();
+        let inserted =
+            sqlx::query("INSERT INTO links (code, long_url) VALUES ($1, $2)")
+                .bind(&code)
+                .bind(url)
+                .execute(db)
+                .await;
+        match inserted {
+            Ok(_) => return Ok(code),
+            // Taken: 1 in 590, after 6 billion links.
+            Err(e) if is_unique_violation(&e) && attempt < 5 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+```
+
+```ruby
+ALPHABET = [*"0".."9", *"a".."z", *"A".."Z"].freeze
+
+def self.random_code
+  Array.new(7) { ALPHABET[SecureRandom.random_number(62)] }.join
+end
+
+# Insert first, and let the unique index say whether the code was
+# free. No "is it taken?" before: two servers could both hear no.
+def call
+  return insert!(@alias) if @alias # a taken alias is a 409
+
+  attempts = 0
+  begin
+    attempts += 1
+    insert!(self.class.random_code)
+  rescue ActiveRecord::RecordNotUnique
+    retry if attempts < 5 # 1 in 590 is taken, after 6 billion links
+    raise
+  end
+end
+```
+
+```sql
+CREATE TABLE links (
+  id         bigserial PRIMARY KEY,
+  code       text NOT NULL,
+  long_url   text NOT NULL,
+  expires_at timestamptz,  -- empty means never
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- The one rule no single server can keep: a code is taken once.
+CREATE UNIQUE INDEX links_code ON links (code);
+
+-- Insert straight away. A taken code fails with
+-- 23505 unique_violation, and the app tries another one.
+INSERT INTO links (code, long_url)
+VALUES ('x7Kp2Qa', 'https://example.com/a/long/path');
+```
+
+</CodeTabs>
+
+The unique index is a promise no single server can make, because no single server can see what the others are doing. The database sees all of them. That's a pattern you'll meet in almost every system: when two parties race, the rule belongs in the one place both of them have to go through.
+
+For an alias, a refusal isn't retried. It's a `409`, because the person asked for that exact name.
+
+### Random, but from the right generator
+
+The characters come from a secure random generator, not the ordinary one. An ordinary generator is predictable: somebody who sees enough of its output can work out what comes next, and then read other people's links. In Go that's `crypto/rand` instead of `math/rand`. In Rust, `rand`'s default generator is already a secure one. Ruby's is `SecureRandom`, and Node's is `node:crypto`.
+
+---
+
+## The redirect and its cache
+
+This is called **cache-aside**: ask Redis; if it doesn't know, ask Postgres, and tell Redis. That's the easy part. Three details make it right:
+
+<CodeTabs>
+
+```go
+func Resolve(ctx context.Context, code string) (string, bool, error) {
+	key := "link:" + code
+	// Redis away is not an error here: ask Postgres instead.
+	if cached, err := rdb.Get(ctx, key).Result(); err == nil {
+		return cached, cached != missing, nil
+	}
+
+	var url string
+	err := db.QueryRowContext(ctx, `
+		SELECT long_url FROM links WHERE code = $1
+		AND (expires_at IS NULL OR expires_at > now())`,
+		code).Scan(&url)
+	if errors.Is(err, sql.ErrNoRows) {
+		// NX: if the link was created since we looked, its URL is
+		// in the cache already, and "missing" must not replace it.
+		rdb.SetNX(ctx, key, missing, time.Minute)
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	rdb.Set(ctx, key, url, 24*time.Hour)
+	return url, true, nil
+}
+```
+
+```ts
+export async function resolve(code: string): Promise<string | null> {
+  const key = `link:${code}`
+  // Redis away is not an error here: ask Postgres instead.
+  const cached = await redis.get(key).catch(() => null)
+  if (cached) return cached === MISSING ? null : cached
+
+  const { rows } = await db.query<{ long_url: string }>(
+    `SELECT long_url FROM links WHERE code = $1
+     AND (expires_at IS NULL OR expires_at > now())`, [code])
+  if (rows.length === 0) {
+    // NX: if the link was created since we looked, its URL is in the
+    // cache already, and "missing" must not replace it.
+    await redis.set(key, MISSING, 'EX', 60, 'NX').catch(() => null)
+    return null
+  }
+  await redis.set(key, rows[0].long_url, 'EX', 86_400)
+    .catch(() => null)
+  return rows[0].long_url
+}
+```
+
+```rust
+pub async fn resolve(
+    db: &PgPool,
+    redis: &mut MultiplexedConnection,
+    code: &str,
+) -> sqlx::Result<Option<String>> {
+    let key = format!("link:{code}");
+    // Redis away is not an error here: ask Postgres instead.
+    if let Ok(Some(cached)) = redis.get::<_, Option<String>>(&key).await {
+        return Ok((cached != MISSING).then_some(cached));
+    }
+
+    let url: Option<String> = sqlx::query_scalar(
+        "SELECT long_url FROM links WHERE code = $1
+         AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(code)
+    .fetch_optional(db)
+    .await?;
+
+    let _: RedisResult<()> = match &url {
+        // NX: if the link was created since we looked, its URL is in
+        // the cache already, and "missing" must not replace it.
+        None => redis.set_options(&key, MISSING, missing_opts()).await,
+        Some(url) => redis.set_ex(&key, url, 86_400).await,
+    };
+    Ok(url)
+}
+```
+
+```ruby
+def call(code)
+  cached = RedisStore.optional { redis.get("link:#{code}") }
+  return (cached == MISSING ? nil : cached) if cached
+
+  link = Link.find_by(code:)
+  if link.nil? || link.expired?
+    # nx: if the link was created since we looked, its URL is in
+    # the cache already, and "missing" must not replace it.
+    RedisStore.optional do
+      redis.set("link:#{code}", MISSING, ex: 60, nx: true)
+    end
+    return nil
+  end
+
+  remember(link) # for a day, or less if the link expires sooner
+  link.long_url
+end
+```
+
+```sql
+-- Only on a cache miss. The unique index makes this one lookup.
+SELECT long_url
+FROM links
+WHERE code = 'x7Kp2Qa'
+  AND (expires_at IS NULL OR expires_at > now());
+```
+
+</CodeTabs>
+
+**A cached link must not outlive the link.** The cache keeps a URL for a day, or for whatever is left of the link's life, if that's shorter. Otherwise a link that expires in 30 seconds would keep working for a day.
+
+**Remember what doesn't exist.** Bots try random codes all day. None of them are in the cache, so each one would reach Postgres. So a miss is cached too, as `__missing__`, for 60 seconds. 10,000 requests for the same made-up code become one database query a minute. This is called **negative caching**.
+
+**A remembered miss can be wrong.** This app had that bug. Somebody opens `/launch-day` a moment before the alias is created, maybe the marketing person checking whether it's free yet. "Missing" is cached. Then the link is created, the announcement goes out, and for up to a minute the link answers `404` to everybody. Exactly at the worst time.
+
+The fix has two halves:
+
+1. Creating a link writes its URL into the cache, over any remembered miss.
+2. A miss is written with `NX`, "only if there is nothing yet". Otherwise a slow request that looked in Postgres *before* the link existed could arrive afterwards and put "missing" back over the URL.
+
+I tried that exact order in the Go version: a miss cached, the link created, its URL written, then a late `SET NX "missing"`. The late one changed nothing, and the next redirect found the link.
+
+### Redis is optional
+
+The redirect has to stay up, so the cache has to be optional. My first version didn't handle Redis errors on the redirect path, and with Redis gone *every* redirect answered `500`. A cache that takes the whole system down when it's gone isn't a cache, it's a dependency.
+
+Now every Redis call on the redirect path returns "nothing" instead of an error, and Redis gets 250 ms to answer. A Redis that hangs is worse than one that refuses: a refusal comes back at once, a hang makes every redirect wait.
+
+Postgres then gets all the traffic, so it has to be able to take it. At 4,000 redirects a second that's fine. At 40,000 it isn't, and you'd add replicas, or a small cache in each server's own memory.
+
+### 301 or 302?
+
+`301` means "moved for good". The browser remembers it and never asks again: less traffic for you. But you'd never see another click from that browser, and an expired link would keep working there forever.
+
+`302` means "for now", so every click comes back to you. Counting and expiry are requirements here, so it's `302`. If neither mattered, `301` would be the better answer. This is a classic interview question, and "it depends on whether you need analytics" is the answer they're looking for.
+
+---
+
+## Counting clicks without slowing down
+
+Writing to Postgres on every click would put the slowest operation on the busiest path. And all the clicks on one popular link would queue for the lock on the same row.
+
+So clicks are counted in Redis, with `HINCRBY` on a hash per day. That takes microseconds. Once a minute, a job moves the counts into Postgres in one statement. This is called **write-behind**.
+
+The hard moment is the move itself: read the counts, write them to Postgres, delete them. Meanwhile, clicks keep arriving. A click that lands between "read" and "delete" gets deleted without ever being counted.
+
+How many is that, really? I measured it. Eight writers incremented one counter as fast as they could for a second, while a flusher ran every 10 ms:
+
+| Way to flush | Clicks sent | Clicks counted | Lost |
+|---|---:|---:|---:|
+| read, then delete | 102,888 | 102,111 | **777** |
+| rename, then read | 112,356 | 112,356 | **0** |
+
+Under normal traffic the loss would be much smaller, because nobody clicks a link 100,000 times a second. But it's never zero, and it's always the busiest links that lose the most.
+
+`RENAME` fixes it, because it's atomic. Every click lands either in the renamed snapshot, or in a brand new hash that the next run will find. There's no moment in between:
+
+<CodeTabs>
+
+```go
+// Flush moves click counts from Redis into Postgres. RENAME is atomic:
+// every click lands either in the snapshot or in a fresh hash.
+func Flush(ctx context.Context, day string) error {
+	snap := "clicks:" + day + ":flushing:" + rand.Text()
+	err := rdb.Rename(ctx, "clicks:"+day, snap).Err()
+	if err != nil && err.Error() != "ERR no such key" {
+		return err
+	}
+
+	counts, err := rdb.HGetAll(ctx, snap).Result()
+	if err != nil {
+		return err
+	}
+	for code, n := range counts {
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO daily_clicks (code, day, clicks)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (code, day)
+			DO UPDATE SET clicks = daily_clicks.clicks + EXCLUDED.clicks`,
+			code, day, n)
+		if err != nil {
+			return err // the snapshot stays, the next run finds it
+		}
+	}
+	return rdb.Del(ctx, snap).Err()
+}
+```
+
+```ts
+// Moves click counts from Redis into Postgres. RENAME is atomic:
+// every click lands either in the snapshot or in a fresh hash.
+export async function flush(day: string): Promise<void> {
+  const snap = `clicks:${day}:flushing:${randomUUID()}`
+  try {
+    await redis.rename(`clicks:${day}`, snap)
+  } catch {
+    return // no clicks since the last run
+  }
+
+  const counts = await redis.hgetall(snap)
+  for (const [code, n] of Object.entries(counts)) {
+    await db.query(
+      `INSERT INTO daily_clicks (code, day, clicks) VALUES ($1, $2, $3)
+       ON CONFLICT (code, day)
+       DO UPDATE SET clicks = daily_clicks.clicks + EXCLUDED.clicks`,
+      [code, day, Number(n)]) // if this fails, the snapshot stays
+  }
+  await redis.del(snap)
+}
+```
+
+```rust
+/// Moves click counts from Redis into Postgres. RENAME is atomic:
+/// every click lands either in the snapshot or in a fresh hash.
+pub async fn flush(
+    db: &PgPool,
+    redis: &mut MultiplexedConnection,
+    day: &str,
+) -> Result<(), FlushError> {
+    let snap = format!("clicks:{day}:flushing:{}", rand::random::<u32>());
+    let renamed: RedisResult<()> =
+        redis.rename(format!("clicks:{day}"), &snap).await;
+    if renamed.is_err() {
+        return Ok(()); // no clicks since the last run
+    }
+
+    let counts: HashMap<String, i64> = redis.hgetall(&snap).await?;
+    for (code, n) in counts {
+        // If this fails, the snapshot stays and the next run finds it.
+        sqlx::query(
+            "INSERT INTO daily_clicks (code, day, clicks)
+             VALUES ($1, $2::date, $3)
+             ON CONFLICT (code, day)
+             DO UPDATE SET clicks = daily_clicks.clicks + EXCLUDED.clicks",
+        )
+        .bind(code)
+        .bind(day)
+        .bind(n)
+        .execute(db)
+        .await?;
+    }
+    let _: () = redis.del(&snap).await?;
+    Ok(())
+}
+```
+
+```ruby
+def perform
+  # RENAME is atomic: every click lands either in the snapshot or in
+  # a fresh hash that the next run will find.
+  redis.scan_each(match: "clicks:????-??-??").to_a.each do |key|
+    redis.rename(key, "#{key}:flushing:#{SecureRandom.hex(4)}")
+  end
+
+  # Also snapshots left behind by a run that died halfway.
+  redis.scan_each(match: "clicks:*:flushing:*").to_a.each do |snap|
+    day = snap.split(":")[1]
+    rows = redis.hgetall(snap).map do |code, n|
+      { code:, day:, clicks: n.to_i }
+    end
+    DailyClick.upsert_all(
+      rows, unique_by: %i[code day],
+      on_duplicate: Arel.sql(
+        "clicks = daily_clicks.clicks + EXCLUDED.clicks"
+      )
+    )
+    redis.del(snap)
+  end
+end
+```
+
+```sql
+CREATE TABLE daily_clicks (
+  code   text   NOT NULL,
+  day    date   NOT NULL,
+  clicks bigint NOT NULL,
+  PRIMARY KEY (code, day)  -- one row per link per day
+);
+
+-- The whole snapshot in one statement: insert the first time,
+-- add to the row after that.
+INSERT INTO daily_clicks (code, day, clicks)
+VALUES ('x7Kp2Qa', '2026-12-24', 1234),
+       ('promo-2026', '2026-12-24', 87)
+ON CONFLICT (code, day)
+DO UPDATE SET clicks = daily_clicks.clicks + EXCLUDED.clicks;
+```
+
+</CodeTabs>
+
+```mermaid
+sequenceDiagram
+    participant W as Web servers
+    participant R as Redis
+    participant J as Flush job
+    participant P as Postgres
+    W->>R: HINCRBY clicks:today x7Kp2Qa 1
+    J->>R: RENAME clicks:today to ...:flushing:9f3a
+    W->>R: HINCRBY clicks:today x7Kp2Qa 1 (a new hash)
+    J->>R: HGETALL ...:flushing:9f3a
+    J->>P: INSERT ... ON CONFLICT DO UPDATE clicks + new
+    J->>R: DEL ...:flushing:9f3a
+```
+
+What if the job dies halfway?
+
+- **After the rename:** the snapshot is still there, and the next run finds it, because it looks for every `flushing` key.
+- **Between writing to Postgres and deleting the snapshot:** that minute is counted twice.
+
+That second case means this is **at least once**. Fine for clicks, not for money. To count exactly once, you'd write the snapshot's name into Postgres in the same transaction as the counts, and skip names you've already seen. My ad-click aggregator does exactly that, and it'll get its own article.
+
+The statistics page adds what's still in Redis to what's in Postgres, so it's never a minute behind, even though Postgres is.
+
+---
+
+## Abuse
+
+A public service that turns any URL into a short, trustworthy-looking link will be abused. Three guards:
+
+- **20 new links per address per minute**, with one counter per minute in Redis. That's the simplest rate limit there is, a fixed window, and it has a well-known hole: 20 links at 12:00:59 and 20 more at 12:01:00. Better algorithms are a whole topic, and a later article.
+- **No links into private networks.** `localhost`, `10.…`, `172.16.…`, `192.168.…`, `[::1]`. A short link hides where it leads, and `http://192.168.1.1/reboot` opened inside an office reaches that office's router. This check looks at the address as written. A public name can still point to a private address, so a service that opens the URL itself, for a preview, must check the address it actually connects to.
+- **An expiry it can't read is refused.** The web framework turned `"next week"` into empty, and empty means "never expires". A typo would have made a permanent link.
+
+A real service would also check every URL against lists of phishing sites, when it's created and again later. The link that was harmless last week may not be today.
+
+---
+
+## Every lock and guard
+
+| What could go wrong | What stops it |
+|---|---|
+| two servers hand out the same code | the unique index on `code` |
+| an alias given twice | the same index; the second gets `409` |
+| codes guessed one after another | random codes from a secure generator |
+| a cached link outlives its expiry | the cache time is never longer than the link's life |
+| bots flood the database with made-up codes | misses are cached for 60 s |
+| a new link stuck as "missing" | creating writes the URL; a miss only with `NX` |
+| clicks lost while flushing | `RENAME` before reading |
+| a flush that died halfway | it looks for leftover snapshots |
+| Redis away breaks redirects | Redis calls on that path are optional, with a 250 ms timeout |
+| a short link into somebody's office network | private addresses refused |
+
+---
+
+## When things break
+
+| Broken | Redirects | New links | Clicks |
+|---|---|---|---|
+| Redis | **work**, slower: all go to Postgres | fail: the rate limit can't be checked | lost while it's away |
+| Redis loses its memory | work; the cache fills up again | work | up to a minute is lost |
+| Postgres | cached links work, others fail | fail | wait in Redis |
+| the flush job | work | work | wait in Redis; the page still shows them |
+| one web server | the others go on | the same | nothing was in its memory |
+
+Look at the Redis row, and notice that new links *fail* without it while redirects don't. That's a choice. Without Redis the rate limit can't be checked, and I'd rather refuse new links for a few minutes than let anybody create a million of them. Redirects get the opposite choice, because the poster is already printed.
+
+What I'd watch:
+
+| Number | The question behind it |
+|---|---|
+| cache hit rate | is the cache doing its job? A drop means Postgres is about to get busy |
+| redirect latency, slowest 1% | are people waiting? |
+| size of the oldest `flushing` snapshot | is the flush job stuck? |
+| links created per address | is somebody abusing it? |
+
+---
+
+## Scaling further
+
+1. **More web servers.** Nothing to change: they hold nothing.
+2. **Postgres replicas** for redirects that miss the cache. A brand new link may not have reached the replica yet, so before answering "missing", ask the primary.
+3. **A CDN** answering `302` near the user for the hottest links. Clicks are then counted from the CDN's logs instead.
+4. **Shards by a hash of the code**, once one Postgres can't hold all the links. It fits this system well: every query names exactly one code, so it goes to exactly one shard. No query ever needs all links.
+5. **A click log instead of counters**: every click as an event into a queue like Kafka, and from there into a column store like ClickHouse. That's when somebody wants clicks per country, device and hour.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| random codes | no coordination, can't be guessed | 7 characters where a counter would start with 4 |
+| `302` | click counts, expiry | every click comes to us |
+| clicks through Redis | redirects never write to Postgres | up to a minute lost if Redis loses its memory |
+| totals per day | a tiny table | no detail afterwards |
+| the same URL twice gives two links | each with its own statistics and expiry | a few more rows |
+
+---
+
+## Questions you might get
+
+**Why not hash the URL?** You still need to handle collisions, so it isn't simpler. And two people who shorten the same URL would share one link, its expiry and its numbers.
+
+**Two people ask for the same alias at the same moment?** The unique index lets one insert succeed. The other gets `409`.
+
+**One link gets a million clicks a minute?** Reading it is one Redis key, and a small in-memory cache in each web server takes most of that away. Counting it is one field in a hash; if that becomes too hot, split it into ten fields and add them up.
+
+**How do you delete expired links?** Not urgently. They already answer `404`, because every read checks the expiry. A nightly job can delete them in batches.
+
+**Can a code be reused after its link expires?** It shouldn't be. It may still be printed somewhere, and would now lead to a stranger's page. If you delete expired links, keep their codes.
+
+**Why Postgres and not a key-value store?** The access pattern does suit one. But at 40 writes a second, Postgres is simpler, has the unique index, and holds the statistics too. Beyond one machine, DynamoDB or Cassandra are good answers.
+
+---
+
+## Looking back
+
+When I started, I thought the hard question would be the one about codes: base 62, hashing, counters. That turned out to be arithmetic. 62 to the power of 7 is a big number, and random is fine.
+
+What I didn't expect is how much of this small system is about *time*. The moment between checking and inserting. The moment between reading the counts and deleting them. The moment between a miss being cached and the link being created. None of these show up in a test that does one thing after another. They only show up when two things happen at once, and in production, two things always happen at once.
+
+Both races I measured looked completely fine on their own. 2 out of 50 isn't a rare accident, it's every time. 777 lost clicks isn't a rounding error. The fix for both was one word: a unique index in one case, `RENAME` instead of `DEL` in the other. Small fixes are only easy once you know where the moment is.
