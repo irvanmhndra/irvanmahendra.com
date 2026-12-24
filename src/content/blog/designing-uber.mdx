@@ -2,7 +2,7 @@
 title: "Designing Uber: Hexagons, City Shards and Trips That Survive Anything"
 excerpt: "A ride-hailing system for three Indonesian cities, built to learn how the big ones work: a hexagon grid for \"who is near\", a shard per city (and two for Jakarta), and every trip as a durable workflow that carries on while workers, the engine, shards and the wallet are killed under it."
 publishedAt: 2026-12-24T18:00:00Z
-readingTime: 27
+readingTime: 33
 tags: ["system-design", "distributed-systems", "concurrency", "engineering"]
 series: system-design
 ---
@@ -97,6 +97,85 @@ flowchart LR
 | Phones | tell where they are, answer offers | that driver is simply not offered anything |
 
 The phones talk straight to the shards for positions, because that's the heavy traffic, and to the engine for everything a trip is waiting for.
+
+---
+
+## The API
+
+Every part talks over plain TCP, one JSON object each way. There are three kinds of servers, and each has a small set of requests:
+
+| Who is asked | Request | What for |
+|---|---|---|
+| **Shard** | `ping`, `leave` | a phone: I'm here; I drove out of your area |
+| | `nearest` | a place, how many rings, which drivers to skip |
+| | `poll` | a driver's phone: is there an offer for me? |
+| | `offer`, `assign`, `release` | hold a driver for a trip; it's theirs; let them go |
+| **Engine** | start | a trip id, a type, the input. The same id twice does nothing |
+| | signal | "driver 8 said yes", "driver 8 dropped the rider off" |
+| | take a decision, decide | a worker: give me a history; here is what comes next |
+| | take an activity, finish it | a worker: give me something to do; here's the result |
+| **Wallet** | `charge` | a key (the trip), the rider, the amount |
+
+Notice what's missing: the phones never talk to the workers, and the workers never talk to each other. Everything that has to survive goes through the engine.
+
+The trip code itself sees an even smaller API. These five calls are all a workflow may use to touch the world:
+
+| Call | What it does |
+|---|---|
+| `w.activity(name, ...)` | have it done by a worker, with up to 12 tries |
+| `w.activity(name, ..., forever: true)` | the same, but never give up |
+| `w.wait_signal(name, timeout:)` | wait for somebody, or until the time is over |
+| `w.sleep(seconds)` | wait |
+| `w.version(change, n)` | old trips take the old path, new trips the new one |
+
+---
+
+## The data model
+
+There's no database here. Every server keeps a **journal**: a file it only ever appends to, one line per record, each line with a checksum. On a restart it reads the journal from the top and applies every record again, and ends up exactly where it was. A half-written line at the end is a write that never finished, so nobody was told about it, and it's cut off.
+
+What matters is *who* keeps *what*, and whether it's written down at all:
+
+| Who | Written to its journal | Only in memory |
+|---|---|---|
+| shard of a place | | where drivers are. Back half a second after a restart |
+| home shard of a driver | the offer, the trip | when the phone was last heard from |
+| engine | every history, every timer | which worker holds which work right now |
+| wallet | every charge, by trip | |
+
+The row that took me two bugs to get right is the second one, and I'll come to both.
+
+A driver, as their home shard sees them:
+
+```mermaid
+stateDiagram-v2
+    [*] --> free
+    free --> offered: offer, held 15 s at most
+    offered --> on_trip: assign, after a yes
+    offered --> free: release, or the 15 s are over
+    on_trip --> free: release, after the ride
+```
+
+The 15 seconds are a safety net. If the trip that made the offer is stuck, or its release never arrives, the driver is free again by themselves. An offer is something that can expire. A trip can't: once a driver is on one, only a release ends it.
+
+And a trip, as its code goes through it:
+
+```mermaid
+stateDiagram-v2
+    [*] --> searching
+    searching --> searching: nobody near, look wider
+    searching --> offered: found someone, offer
+    offered --> searching: no, or 8 s of silence
+    offered --> riding: yes, and assigned
+    searching --> no_driver: 8 tries
+    riding --> charged: dropped off, released
+    riding --> driver_lost: 40 s, no drop-off
+    charged --> [*]
+    no_driver --> [*]
+    driver_lost --> [*]
+```
+
+There's no table with this state in it. It only exists as "where the code has got to", and that is written down as the history.
 
 ---
 
@@ -283,6 +362,20 @@ How do you split the traffic? By place, because a search only cares about one pl
 
 Jakarta has too many drivers for one shard, so its big hexagons are split in two, west and east of the middle. That creates a line through the city. Drivers cross it all day. And a rider standing near it may have their nearest driver on the other side.
 
+```mermaid
+flowchart TB
+    subgraph JKT["Jakarta, too big for one shard"]
+        JW["jakarta-west<br/>big cells west of the middle"]
+        JE["jakarta-east<br/>big cells east of the middle"]
+    end
+    BDG["bandung"]
+    SBY["surabaya"]
+    R(("a rider<br/>near the line")) -. "nearest?" .-> JW
+    R -. "nearest?" .-> JE
+```
+
+Which shard owns a place is decided by the big 8 km cells: each belongs to one city, and in Jakarta to one side of the middle. Since the small cells sit inside the big ones, every small cell has exactly one owner too.
+
 So a search asks **every shard that owns some of the cells within its rings**, at the same time, and takes the nearest driver from all the answers. This is called **scatter-gather**:
 
 <CodeTabs>
@@ -397,6 +490,18 @@ end
 
 </CodeTabs>
 
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant JW as jakarta-west
+    participant JE as jakarta-east
+    W->>JW: nearest, 4 rings around the rider
+    W->>JE: nearest, 4 rings around the rider
+    JW-->>W: driver 12, 1.2 km
+    JE-->>W: driver 31, 0.6 km
+    Note over W: driver 31 is nearer, take that one
+```
+
 The decision that matters is in the error handling. One shard that doesn't answer doesn't fail the search. It makes the choice smaller: the rider gets the nearest driver among the shards that did answer. Only if *nobody* answers is it an error, and then the step is tried again later.
 
 In the demo runs, between 3 and 12 trips a run asked both Jakarta shards, and drivers crossed the line 10 to 13 times.
@@ -406,6 +511,22 @@ In the demo runs, between 3 and 12 trips a run asked both Jakarta shards, and dr
 My first version kept everything about a driver in the shard of the place they were in: their position, and the offer they'd just received.
 
 Then a driver with an offer crossed the line. The new shard had never heard of the offer. The old one had forgotten the driver, because the driver had left. The driver said yes, and nobody knew what to. The trip was lost.
+
+```mermaid
+sequenceDiagram
+    participant D as Driver 8's phone
+    participant W as jakarta-west
+    participant E as jakarta-east
+    participant T as Trip
+    T->>W: offer driver 8
+    W-->>T: held
+    D->>E: ping, I'm east of the line now
+    D->>W: leave
+    Note over W: forgets driver 8, and the offer with them
+    D->>E: poll: anything for me?
+    E-->>D: nothing
+    Note over T: waits 8 s for a yes that never comes
+```
 
 The simulation found this without any chaos at all, just by letting drivers drive. The fix was to see that these are two different kinds of data, and they need different keys:
 
@@ -429,6 +550,19 @@ My first version treated offers the same way, and the simulation found the cost:
 3. The shard restarts, and forgets.
 4. The worker asks again. The shard has never heard of this, and says no.
 5. The trip takes another driver. Now two drivers are on their way to one rider.
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant S as Home shard
+    W->>S: assign driver 8 to trip t-5
+    S-->>W: yes
+    Note over W,S: the answer is lost
+    Note over S: restarts, and forgets
+    W->>S: assign driver 8 to trip t-5 (again)
+    S-->>W: no, there's no offer
+    Note over W: the trip takes driver 9 as well
+```
 
 Offers and assignments are a **promise**, and a promise may not be forgotten. They're now written to the shard's journal on disk *before* it answers, and asking again gets the same yes. Positions can still be forgotten as much as they like.
 
@@ -670,6 +804,37 @@ This is called **replay**, and it's how Temporal and Cadence work. It explains e
 
 The four languages stop the code in four different ways. Ruby has Fibers, which can pause a function in the middle and simply never resume it. Go panics and recovers. TypeScript throws. Rust returns an error with `?`, which passes it up through every step. The idea is the same in all four: stop here, and let the engine come back later.
 
+### Inside the engine
+
+The engine never runs trip code. It keeps histories, and hands out two kinds of work:
+
+```mermaid
+flowchart TB
+    subgraph Engine
+        N["workflows with<br/>something new"]
+        A["activities<br/>waiting to run"]
+        T["timers"]
+    end
+    N -- "take a decision:<br/>the whole history" --> W1["Worker"]
+    W1 -- "decide: run find_driver,<br/>start a timer, complete" --> Engine
+    A -- "take an activity" --> W2["Worker"]
+    W2 -- "finish: the result" --> Engine
+    T -- "fires: something new" --> N
+```
+
+- A **decision** is "here's a history, run the code and tell me what comes next". The answer is a list of commands: schedule this activity, start that timer, cancel this one, the trip is complete.
+- An **activity** is one step that touches the world: ask the shards, charge the wallet.
+
+Anything that adds to a history, a finished activity, a fired timer, a signal from a phone, puts the trip back on the list for a decision.
+
+Both kinds of work are handed out on a **lease**: 2 seconds for a decision, 3 for an activity. A worker that dies or freezes simply doesn't come back, the lease runs out, and the work goes to the next worker who asks. Nobody has to notice that a worker died. That's the same idea as the leases in [the notifications article](/blog/designing-a-notification-system).
+
+A failed activity is tried again after 0.2 seconds, then 0.4, 0.8, and so on up to 2 seconds between tries. After 12 tries it goes into the history as failed, and the trip code gets an error it can handle, unless the code said `forever`.
+
+A decision can fail too, if the code no longer matches its history. That one is tried again every 2 seconds, forever. It sounds wrong, but it's what Temporal does, and the reason is good: the fix is usually a deploy. Once the right code is out, the stuck trips continue on their own.
+
+And timers are records in the journal, like everything else. When the engine restarts, it reads the journal, finds the timers, and fires the ones that are overdue at once. "Wait 8 seconds" survives a crash, it's just late.
+
 ### The rules this puts on your code
 
 Replay only works if the code takes **the same steps every time**. That rules out a few things you'd normally use without thinking:
@@ -682,11 +847,42 @@ The fare is worked out right in the code, because it only depends on from and to
 
 What if somebody changes the code while trips are running? An old trip's history says "step 3 was a timer", and the new code says step 3 is an activity. The runner checks that every replayed step matches the history, and refuses to go on if it doesn't, rather than doing something random. That's the `NonDeterministic` error in the code above. For real changes, there's `w.version`: trips that already got past that point keep the old path, new trips take the new one.
 
+```ruby
+# Added while trips were running: check the rider's balance first.
+if w.version("check-balance", 1) >= 1
+  w.activity("check_balance", rider)
+end
+found = w.activity("find_driver", from, tried, rings)
+```
+
+A new trip writes a marker into its history: "check-balance, version 1". An old trip that already went past this point has no marker there, so `w.version` returns 0 for it, and it skips the new step. Its history still matches. Once no old trips are left, the `if` can go.
+
 ### A signal and a timer race
 
 "Wait 8 seconds for the driver" is a timer and a signal racing each other. Which one won?
 
 The history says. Whichever is first in the history wins, every time the code is replayed. A driver who said yes a moment after the timer fired has lost, even though their yes is in the history too. By then the trip has already moved on to somebody else, and it would be a disaster if a later replay saw it the other way round.
+
+```mermaid
+sequenceDiagram
+    participant D as Driver
+    participant E as Engine
+    participant W as Worker
+    E->>E: timer_started, 8 s
+    Note over E: 8 seconds pass
+    E->>E: timer_fired
+    D->>E: signal: yes!
+    E->>W: history with both
+    Note over W: replays: the timer is first, so the answer is "no answer"
+    W-->>E: release driver, find the next one
+```
+
+| In the history | What `wait_signal` returns |
+|---|---|
+| the signal, before the timer fired | the driver's answer, and the timer is cancelled |
+| the timer fired, then the signal | nothing: too late |
+| the signal, before anybody started waiting | the answer at once, no timer at all |
+| neither yet | the code stops here, and waits |
 
 A signal that arrives before anybody waited for it is kept, and taken when the code gets there.
 
@@ -697,6 +893,37 @@ An activity is handed to a worker on a lease of 3 seconds. A worker that doesn't
 Two things make that safe. First, the engine gives each lease a token, and refuses an answer with an old token. So the history gets exactly one result, even if two workers ran the step. Second, the wallet charges **by the trip's id**. Asking again with the same id returns the first answer and takes nothing. In the demo the wallet threw away a third of its answers on purpose. 22 charges were asked again, and none was taken twice.
 
 If you've read [the payments article](/blog/designing-a-payment-system), this is the same pattern, in a smaller form.
+
+---
+
+## The phones
+
+The phones are the most neglected part in most designs, and two bugs lived there.
+
+**A rider's phone asks again.** Starting a trip is idempotent by its id: the phone makes the id, and the same id twice does nothing. So a phone that got no answer, because the engine was down, simply sends the same request again. Without that, the rider either loses the ride, or gets two.
+
+**A frozen shard makes every phone wait.** If Bandung's shard hangs, every Bandung phone waits its whole timeout on every ping, and then pings again. So the phones have a small circuit breaker: after a failure, leave that shard alone for a second, then try again.
+
+My first version of that breaker had a bug that's worth showing, because it's so easy to write:
+
+```ruby
+def call
+  raise IOError, "resting after a failure" if @clock.() < @until
+
+  begin
+    yield
+  rescue *Connection::FAILURES # IOError among them
+    # The first version caught its own "resting" error here too,
+    # so every rest started a new rest.
+    @until = @clock.() + @rest
+    raise
+  end
+end
+```
+
+The breaker's own refusal, "I'm resting", was the same kind of error as a real failure. So the breaker counted its own refusals as failures, and every rest started a new rest. A shard that failed once was never asked again. After the demo froze Bandung for 2 seconds, no Bandung driver was ever seen again, and 17 of 55 trips found nobody. With the fix, 2 to 4 do.
+
+**A process that wouldn't stop.** The shard stopped on `TERM` by calling `exit` from the thread that handled the signal. In Ruby, `exit` in a thread other than the main one ends only that thread. The process lived on, and kept its port. Now the handler only puts a note in a queue, and the main thread, which waits on that queue, closes the server. A test sends `TERM` to every process now.
 
 ---
 
