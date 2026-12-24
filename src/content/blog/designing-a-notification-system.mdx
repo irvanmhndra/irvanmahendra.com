@@ -2,7 +2,7 @@
 title: "Never Lost, Never Twice: Designing a Notification System"
 excerpt: "Calling an email API is one line. Not losing a message when a worker dies, not sending it twice when the network lies, keeping login codes fast during a campaign to millions, and surviving a provider that goes quiet: a full walk through a notification system I built."
 publishedAt: 2026-12-24
-readingTime: 25
+readingTime: 27
 tags: ["system-design", "distributed-systems", "postgres", "redis", "engineering"]
 series: system-design
 ---
@@ -19,6 +19,8 @@ Calling an email API is one line of code. Building a notification system is ever
 I built a small notification service to find out: an API server, Postgres, Redis, a pool of background workers, and fake email, SMS and push providers that can be told to fail in every way a real one does. This article walks through all of it, including three ways it managed to send a message twice, or not at all, before I fixed them.
 
 None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
+
+**The short version:** an accepted notification is a row in Postgres, one per channel, with a time at which it's due. A dispatcher moves what's due into Redis, and workers check the rules, call the provider and write down the result. A worker that dies is noticed because its lease runs out. A message isn't sent twice, because the provider gets the same key on every try, and after a timeout only that same provider is asked again.
 
 ---
 
@@ -832,6 +834,22 @@ If I used SQS or RabbitMQ instead, the design would barely change: a visibility 
 | rules checked just before sending | an opt-out works at once | work for messages that are then thrown away |
 | pinned to one provider after a timeout | no doubles | may be late, or never arrive |
 | one row per channel | clear state per channel | three rows for one notification |
+
+---
+
+## Questions you might get
+
+**Can you guarantee exactly once?** No. Between "the provider took it" and "we know that", a line can break. You send at least once and give the provider a key to recognise repeats. If it ignores keys, you have to choose per kind of message: maybe twice, or maybe never.
+
+**How do you choose?** Ask what each one costs. A login code twice: nothing. "Your card was charged" twice: a call to support. So the choice belongs in the template, next to the priority.
+
+**Isn't Postgres as a queue an anti-pattern?** It had a bad name before `SKIP LOCKED`. Up to some thousands a second, it's one system less to run, and the message and its state change in one transaction. With a separate queue you get more speed, and the job of keeping two systems in agreement.
+
+**How do you stop a campaign that was a mistake?** It goes out in batches from one row, so it can be stopped between two of them. This app has no stop button yet, and it should. Real teams also send to 1% first.
+
+**How do you send at 9:00 in each user's time zone?** Work out `due_at` per user when the campaign is spread out. Nothing else changes.
+
+**A user gets ten notifications in a minute. How would you improve that?** Hold the first one for a few minutes, add the others to it, and send one. That's a `due_at` in the future, and a key like "comments on post 7".
 
 ---
 

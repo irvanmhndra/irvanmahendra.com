@@ -22,6 +22,8 @@ I built a working version to find out. It plays, searches, keeps playlists, down
 
 None of this depends on the language. What makes it hold up is a database, a few unique indexes and the order of a few statements. The code samples are trimmed to what matters, with a tab per language where it helps. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
 
+**The short version:** the app gives every play an id, so a batch sent twice is stored once. Once a month, one transaction decides for every unpaid play whether it counts, and ties it to that month's statement, so a play can be late but can't be paid twice. Once a week, a query finds out which songs the same people like, and a job turns that into 30 songs per listener, in batches, invisible until everybody has theirs. The music itself comes from a CDN, through links that expire.
+
 ---
 
 ## What it has to do
@@ -40,7 +42,7 @@ And how well:
 - Pressing play is fast and doesn't wait for a batch job, a report, or anything else that's slow.
 - The weekly build may crash. Listeners never see half a week.
 
-Left out on purpose: the free tier with ads, podcasts, lyrics, the social parts, and the encryption inside the app that protects downloaded files. The server's side of downloads is here.
+Left out on purpose: the free tier with ads, podcasts, lyrics, the social parts, controlling one device from another, how new music gets into the catalog, and the encryption inside the app that protects downloaded files. The server's side of downloads is here.
 
 If you're preparing for an interview, this list is worth saying out loud before drawing anything. "Design Spotify" can mean the player, the recommendations, or the royalties, and those are three different systems. Ask which one they care about.
 
@@ -370,7 +372,7 @@ Say 2,000 subscribers pay Rp 54,990 each, and 70% of that goes to rights holders
 
 Then the rounding starts. Split Rp 100 three ways and everybody gets 33.33. There's no such thing as a third of a rupiah, so round down: 33 + 33 + 33 = 99. One rupiah is gone. Round up and you've paid out money you don't have.
 
-The fix is an old one, from elections, where seats in a parliament have the same problem. It's called the **largest remainder**: round everybody down, then hand out what's left, one by one, to those who lost the most in the rounding.
+The fix is an old one, from elections, where seats in a parliament have the same problem. It's called the **largest remainder**: round everybody down, then hand out what's left, one by one, to those who lost the most in the rounding. Here are Rp 10, split over 6 streams:
 
 | | Exact | Rounded down | Remainder | Gets |
 |---|---|---|---|---|
@@ -941,7 +943,7 @@ Edits to one playlist take turns, with a lock on the playlist. That sounds slow 
 
 ### The bug that only existed inside requests
 
-That "fresh ranks in one `UPDATE`" gave me the strangest bug of the project. In a console it worked. In a request, it never came back.
+That "fresh ranks in one `UPDATE`" gave me the strangest bug of the project. In a console it worked. In a request, it went round in circles.
 
 The code reads the two neighbours, sees there's no room, spaces everything out, and tries again. On the second try it should find plenty of room. But the framework remembers the results of queries during a request, and gives you the remembered answer if you ask the same thing twice. Normally it forgets them as soon as you write something. I had used a low-level method for the `UPDATE` that skips that step.
 
