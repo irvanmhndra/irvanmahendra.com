@@ -1,0 +1,830 @@
+---
+title: "Designing Jira: Issue Numbers, Board Order and a Query Language"
+excerpt: "An issue tracker looks like plain CRUD until you ask the details. How do two people get different issue numbers at the same moment, with no gaps? How do you reorder a board without rewriting every card? How do you run a query language written by users without SQL injection, or showing one company another's issues? A small Jira on one Postgres, measured."
+publishedAt: 2026-12-26T07:00:00Z
+readingTime: 19
+tags: ["system-design", "postgres", "concurrency", "multi-tenancy"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+"Design Jira" sounds like the easy question of the bunch. Projects, issues, a board, some comments: it's CRUD, and every web framework does CRUD in an afternoon.
+
+Then you ask the details. Two people press "Create" in the same project at the same moment: who gets `ENG-42`, and does anybody get `ENG-44` while `ENG-43` doesn't exist? Somebody drags a card to the top of a 300-card backlog: how many rows change? A user types `assignee = currentUser() OR 1=1` into the search box: what happens? And company A must never, under any query, see company B's issues.
+
+I built a small version to find out what the answers look like in code: organizations, projects with their own workflows, sprints, a board, JQL search, comments with mentions, history and notifications. One Rails app and one Postgres. This article goes through the questions that make it interesting, and measures the answers.
+
+**The short version:** the issue number comes from a counter on the project row, bumped inside the same transaction as the insert, so numbers never repeat and never skip. The place of a card on the board is a string that sorts between its neighbours, so a drag writes one row. An edit carries the version it was based on, and a stale one gets `409` instead of overwriting someone's work. A search is parsed into a tree and compiled to SQL from a fixed list of fields, inside a tenant scope it can't escape. And every change writes a history row, which is also the outbox that notifications are made from.
+
+The code samples are trimmed to what matters, with a tab per language. The rank function ran in all four languages on the same sequence of moves, with identical results. The database code ran against Postgres in Go and Rust; in TypeScript it's only type-checked, against a minimal database client. The Ruby tab is the app's own code, trimmed. The SQL tabs show the same statements as plain SQL.
+
+---
+
+## What it has to do
+
+- Organizations have projects; projects have members with a role: admin, member or viewer.
+- Issues get readable keys per project, `ENG-42`, with no duplicates and no gaps.
+- Each project has its own workflow: its statuses, and the moves allowed between them.
+- A board shows the active sprint by status, and cards can be dragged into a new order.
+- Sprints can be planned, started (one active at a time) and completed.
+- Search with a query language: `assignee = currentUser() AND status != Done`.
+- Comments, `@mentions`, watchers and notifications.
+- Every change is in the issue's history.
+
+And two rules above everything: **never show one tenant's data to another,** and **two people editing at once must not silently lose work.**
+
+Left out: login, a web UI, attachments and live updates. The last two come back under scaling.
+
+---
+
+## The numbers
+
+| | Calculation | Result |
+|---|---|---:|
+| Writes | 10,000 organizations × 50 people × 50 actions a day | 25M a day, ~300/s, ~1,000/s at peak |
+| Reads | about 10 × the writes | ~3,000/s, ~10,000/s at peak |
+| Issues | 1 in 25 actions creates one, ~1 KB each | 1M a day, 365 GB a year |
+| History | one row per write, ~200 bytes | 5 GB a day: **the table that grows** |
+| One board | 100 cards × 500 bytes | 50 KB, read far more often than written |
+
+One Postgres goes a long way here. The traffic is per tenant and bursty, not global. The hard part isn't throughput, it's correctness when several people touch the *same few rows*: one project's counter, one board, one issue. That shapes everything below.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+  C[Client] -->|JSON + token| API[Rails API]
+  API -->|one transaction:<br/>change + history row| PG[(Postgres)]
+  API -.->|after commit:<br/>wake the relay| Q[(Redis: job queue)]
+  Q --> W[Workers: relay,<br/>notifications, rank tidy-up]
+  W -->|claim unsent history<br/>SKIP LOCKED| PG
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| API | check who you are, scope to your projects, apply the rules | nothing works |
+| Postgres | every issue, rule and history row | nothing works; a replica that takes over is the next thing to add |
+| Redis | the job queue | everything can still be read and changed; notifications wait |
+| Workers | turn history into notifications, tidy up ranks | the same: unsent history piles up and goes out later |
+
+Two rules apply to every request. **Not yours means not found:** a project you aren't in, or another organization's, returns `404`, exactly like one that doesn't exist, so nobody can probe for names. And **one error shape:** every error is `{"error": {"code", "message"}}`.
+
+---
+
+## The API
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/v1/projects/:key/issues` + `Idempotency-Key` | `201` with the next key · `200` the same request again |
+| PATCH | `/v1/issues/:key` | needs the `version` you read · `409` if it's stale |
+| POST | `/v1/issues/:key/transitions` | `{to: "In Review"}` · `409` if the workflow doesn't allow it |
+| POST | `/v1/issues/:key/rank` | drag and drop: `{before: "ENG-3"}` or `{after: "ENG-3"}` |
+| GET | `/v1/issues/:key/history` | the append-only change log |
+| GET | `/v1/projects/:key/board` | columns with cards, the active sprint by default |
+| GET | `/v1/search?jql=&cursor=` | keyset pages |
+| GET | `/v1/notifications?unread=true` | |
+
+```
+POST /v1/projects/ENG/issues          Idempotency-Key: 5d1c…
+{"title": "Login fails on Safari", "issue_type": "bug",
+ "priority": "high", "assignee": "budi"}
+
+201
+{"key": "ENG-42", "title": "Login fails on Safari",
+ "status": {"name": "To Do", "category": "todo"},
+ "rank": "00160000", "version": 0}
+```
+
+| Status | When | What the client does |
+|---|---|---|
+| `403` | you can see the project, but a viewer can't change it | hide the button |
+| `404` | it doesn't exist, **or it isn't yours**; both look the same on purpose | |
+| `409` | somebody was faster, or the workflow doesn't allow it | reload, show what changed |
+| `422` | the request is wrong, including a query with a typo | show the message |
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+  direction LR
+  projects ||--o{ issues : contains
+  projects ||--o{ statuses : defines
+  issues ||--o{ issue_events : history
+  projects {
+    string key
+    int issue_counter
+  }
+  issues {
+    int number
+    bigint status_id FK
+    string rank
+    int lock_version
+  }
+  issue_events {
+    string kind
+    jsonb data
+    timestamptz published_at
+  }
+```
+
+The real schema has more tables (organizations, members, sprints, workflow transitions, comments, watchers, notifications), but these three carry the interesting ideas. The constraints do more work than the code:
+
+| Constraint | What it guarantees |
+|---|---|
+| unique `(project_id, number)` | no two `ENG-42`s |
+| unique `(project_id, rank)`, deferrable | no two cards in one slot, while a tidy-up can still swap ranks |
+| foreign key `(project_id, status_id)` → `statuses (project_id, id)` | an issue can't use another project's status (the same for sprint and parent) |
+| unique `(project_id)` where `state = 'active'` | one active sprint per project |
+| unique `(user_id, issue_event_id)` on notifications | a retried job can't notify twice |
+| unique `(organization_id, key)` on projects | two companies can both have `ENG` |
+
+The composite foreign keys deserve a second look. A plain foreign key on `status_id` only says "some status exists". Making it `(project_id, status_id)` says "a status *of this project* exists", and the database refuses an issue that points into another project, even if the code has a bug.
+
+`ENG-42` itself is never stored. The issue stores 42; the key is derived from the project, so a project could be renamed.
+
+---
+
+## Issue numbers: no doubles, no gaps
+
+The wrong answer comes first to everyone: `SELECT max(number) + 1`. Two requests both read 41, and both write 42. With a unique index, one of them gets an error; without one, you have two `ENG-42`s.
+
+The right one is one statement on a counter:
+
+```sql
+UPDATE projects SET issue_counter = issue_counter + 1
+ WHERE id = 1 RETURNING issue_counter;
+```
+
+The `UPDATE` locks the project's row until the transaction commits. A second create in the same project waits right there, and then gets the next number:
+
+```mermaid
+sequenceDiagram
+  participant A as Request A
+  participant P as projects row (ENG)
+  participant B as Request B
+  A->>P: counter + 1, RETURNING
+  B->>P: counter + 1, RETURNING
+  Note over B: waits for A's lock
+  P-->>A: 42
+  A->>P: INSERT ENG-42, COMMIT
+  P-->>B: 43
+  B->>P: INSERT ENG-43, COMMIT
+```
+
+Because the bump is inside the transaction, a rollback undoes it. If the insert fails, the number goes back, and the next issue gets it: no gaps.
+
+<CodeTabs>
+
+```go
+// CreateIssue takes the project's next number and inserts the issue in
+// one transaction. The UPDATE locks the project row until COMMIT, so two
+// creates in one project take turns, and a rollback undoes the bump: no
+// duplicates, and no gaps.
+func CreateIssue(ctx context.Context, db *sql.DB, project int64,
+	title, rank string) (number int, err error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx, `
+		UPDATE projects SET issue_counter = issue_counter + 1
+		 WHERE id = $1 RETURNING issue_counter`, project).Scan(&number)
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO issues (project_id, number, title, rank)
+		VALUES ($1, $2, $3, $4)`, project, number, title, rank)
+	if err != nil {
+		return 0, err
+	}
+	return number, tx.Commit()
+}
+```
+
+```ts
+// Takes the project's next number and inserts the issue in one
+// transaction. The UPDATE locks the project row until COMMIT, so two
+// creates in one project take turns, and a rollback undoes the bump: no
+// duplicates, and no gaps.
+export async function createIssue(
+  db: Pool, project: number, title: string, rank: string,
+): Promise<number> {
+  return inTransaction(db, async (tx) => {
+    const { rows } = await tx.query<{ issue_counter: number }>(`
+      UPDATE projects SET issue_counter = issue_counter + 1
+       WHERE id = $1 RETURNING issue_counter`, [project])
+    const number = rows[0].issue_counter
+    await tx.query(`
+      INSERT INTO issues (project_id, number, title, rank)
+      VALUES ($1, $2, $3, $4)`, [project, number, title, rank])
+    return number
+  })
+}
+```
+
+```rust
+/// Takes the project's next number and inserts the issue in one
+/// transaction. The UPDATE locks the project row until COMMIT, so two
+/// creates in one project take turns, and a rollback undoes the bump: no
+/// duplicates, and no gaps.
+pub async fn create_issue(db: &PgPool, project: i64, title: &str,
+                          rank: &str) -> Result<i32, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let number: i32 = sqlx::query_scalar(
+        "UPDATE projects SET issue_counter = issue_counter + 1
+          WHERE id = $1 RETURNING issue_counter")
+        .bind(project)
+        .fetch_one(&mut *tx).await?;
+    sqlx::query("INSERT INTO issues (project_id, number, title, rank)
+                 VALUES ($1, $2, $3, $4)")
+        .bind(project).bind(number).bind(title).bind(rank)
+        .execute(&mut *tx).await?;
+    tx.commit().await?; // dropping tx before this rolls back
+    Ok(number)
+}
+```
+
+```ruby
+# In Issues::Create, inside one transaction with the insert. The row lock
+# from the UPDATE lasts until COMMIT, so creates in one project take
+# turns, and a rollback gives the number back: no duplicates, no gaps.
+def next_number!
+  sql = self.class.sanitize_sql_array([<<~SQL, id])
+    UPDATE projects SET issue_counter = issue_counter + 1
+     WHERE id = ? RETURNING issue_counter
+  SQL
+  self.class.returning_values(sql).first
+end
+# Not select_value: that goes through the query cache, and a second bump
+# in the same request could get the first number back.
+```
+
+```sql
+CREATE TABLE projects (
+  id            bigserial PRIMARY KEY,
+  key           text NOT NULL,  -- ENG
+  issue_counter int NOT NULL DEFAULT 0 -- where issue numbers come from
+);
+
+CREATE TABLE issues (
+  id           bigserial PRIMARY KEY,
+  project_id   bigint NOT NULL REFERENCES projects,
+  number       int NOT NULL,   -- ENG-42 means 42; the key isn't stored
+  title        text NOT NULL,
+  rank         text COLLATE "C" NOT NULL, -- byte order, like the code
+  lock_version int NOT NULL DEFAULT 0,
+  UNIQUE (project_id, number),
+  UNIQUE (project_id, rank) DEFERRABLE -- checked per statement
+);
+
+-- A new issue. The UPDATE locks the project row until COMMIT: a second
+-- create in ENG waits here, then gets the next number. A rollback undoes
+-- the bump, so numbers have no gaps.
+BEGIN;
+UPDATE projects SET issue_counter = issue_counter + 1
+ WHERE id = 1 RETURNING issue_counter; -- 42
+INSERT INTO issues (project_id, number, title, rank)
+VALUES (1, 42, 'Login fails on Safari', '00160000');
+COMMIT;
+```
+
+</CodeTabs>
+
+**Why not a Postgres sequence?** It's faster, because it never waits. But it never gives a number back either: every rolled-back transaction leaves a hole. And it would be one sequence per project, thousands of them. If gaps are fine for you, a sequence is the better choice.
+
+### Measured: three ways to number
+
+Thirty-two clients each creating 50 issues in the same project, at the same time:
+
+| | Issues saved | Problem |
+|---|---:|---|
+| `SELECT max + 1` | 116 of 1,600 | 1,484 refused by the unique index |
+| Counter row | 1,600 of 1,600 | numbers 1 to 1,600, each once |
+| Sequence | 6 of 10 (4 rolled back) | the 6 kept used numbers up to 10: 4 gaps |
+
+`max + 1` didn't merely produce the occasional duplicate. Under real concurrency, 93% of the creates collided. A rollback after the counter bump gave its number to the next issue, as intended.
+
+The price of the counter is that creates in **one** project take turns. Sixteen clients managed 4,998 creates a second in one project, and 14,719 a second spread over 16 projects. Nobody creates 5,000 issues a second in one project, except a bulk import, and an import can reserve a block of numbers in one bump.
+
+### Twice the same request
+
+A double click, or a phone that retries after a timeout, must not create two issues. The client sends an `Idempotency-Key`, unique per reporter. The same key again returns the first issue with `200`. The same key with a *different* body is `409`, because a hash of the body is stored with the key.
+
+When both copies arrive at the same moment, both find no issue with that key, and both go ahead. The second one waits for the counter's lock, then hits the unique index on the key. Its transaction rolls back, *including its counter bump*, and it returns the first one's issue. So even a double click can't leave a gap. The [hotel reservation](/blog/designing-a-hotel-reservation-system) article in this series has the same pattern, with one more twist.
+
+---
+
+## Board order: one row per drag
+
+The obvious way to store order is a position: 1, 2, 3. Then somebody drags card 300 to the top, and 299 rows change. Two people doing that at once fight over 299 rows.
+
+Instead, each card has a **rank**: a string, and the board is sorted by it. To put a card between two others, give it a string that sorts between theirs. There's always one, because strings can get longer: between `0.12` and `0.13` there's `0.125`. This is the idea behind Jira's own LexoRank.
+
+```mermaid
+flowchart TB
+  subgraph before[Before]
+    direction LR
+    b1[ENG-1<br/>0001] --- b2[ENG-2<br/>0002] --- b3[ENG-3<br/>0003]
+  end
+  subgraph after[ENG-3 dragged between them]
+    direction LR
+    a1[ENG-1<br/>0001] --- a3[ENG-3<br/>0001i] --- a2[ENG-2<br/>0002]
+  end
+  before --> after
+```
+
+Only `ENG-3` was written. The ranks use the 36 characters `0-9a-z`, and are compared byte by byte: the column has `COLLATE "C"`, so Postgres sorts exactly like the code does. Without that, a database collation could sort two ranks differently from the function that made them.
+
+<CodeTabs>
+
+```go
+const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// Between returns a rank that sorts strictly between low and high, digit
+// by digit, like finding a decimal between 0.12 and 0.13 (0.125). An
+// empty string means "no neighbour on this side". It assumes low < high.
+func Between(low, high string) string {
+	const base = len(digits)
+	bounded := high != "" // false once we're sure to stay below high
+	prefix := []byte{}
+	for i := 0; ; i++ {
+		lo := 0
+		if i < len(low) {
+			lo = strings.IndexByte(digits, low[i])
+		}
+		hi := base
+		if bounded {
+			hi = strings.IndexByte(digits, high[i])
+		}
+		if hi-lo > 1 {
+			// The midpoint is above lo, so the result never ends in "0":
+			// there is always room left below it.
+			return string(append(prefix, digits[(lo+hi)/2]))
+		}
+		prefix = append(prefix, digits[lo])
+		if hi-lo == 1 {
+			bounded = false
+		}
+	}
+}
+```
+
+```ts
+const DIGITS = '0123456789abcdefghijklmnopqrstuvwxyz'
+
+// A rank that sorts strictly between low and high, digit by digit, like
+// finding a decimal between 0.12 and 0.13 (0.125). An empty string means
+// "no neighbour on this side". Assumes low < high.
+export function between(low: string, high: string): string {
+  const base = DIGITS.length
+  let bounded = high !== '' // false once we're sure to stay below high
+  let prefix = ''
+  for (let i = 0; ; i++) {
+    const lo = i < low.length ? DIGITS.indexOf(low[i]) : 0
+    const hi = bounded ? DIGITS.indexOf(high[i]) : base
+    if (hi - lo > 1) {
+      // The midpoint is above lo, so the result never ends in "0": there
+      // is always room left below it.
+      return prefix + DIGITS[Math.floor((lo + hi) / 2)]
+    }
+    prefix += DIGITS[lo]
+    if (hi - lo === 1) bounded = false
+  }
+}
+```
+
+```rust
+const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// A rank that sorts strictly between `low` and `high`, digit by digit,
+/// like finding a decimal between 0.12 and 0.13 (0.125). An empty string
+/// means "no neighbour on this side". Assumes low < high.
+pub fn between(low: &str, high: &str) -> String {
+    let digit = |s: &str, i: usize| {
+        s.as_bytes().get(i).and_then(|c| DIGITS.iter().position(|d| d == c))
+    };
+    let mut bounded = !high.is_empty(); // false once we stay below high
+    let mut prefix = String::new();
+    for i in 0.. {
+        let lo = digit(low, i).unwrap_or(0);
+        let hi = if bounded { digit(high, i).expect("low < high") }
+                 else { DIGITS.len() };
+        if hi - lo > 1 {
+            // The midpoint is above lo, so the result never ends in "0":
+            // there is always room left below it.
+            prefix.push(DIGITS[(lo + hi) / 2] as char);
+            return prefix;
+        }
+        prefix.push(DIGITS[lo] as char);
+        if hi - lo == 1 {
+            bounded = false;
+        }
+    }
+    unreachable!()
+}
+```
+
+```ruby
+DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz".freeze
+BASE = DIGITS.length
+
+# A rank strictly between two others. nil means "no neighbour on this
+# side". Works digit by digit, like finding a decimal between 0.12 and
+# 0.13 (0.125).
+def between(low, high)
+  low = low.to_s
+  prefix = +""
+  bounded = !high.nil? # false once we're certain to stay below `high`
+  position = 0
+
+  loop do
+    low_digit = digit(low, position) || 0
+    high_digit = bounded ? digit(high, position) : BASE
+    if high_digit - low_digit > 1
+      # The midpoint is above low_digit, so the result never ends in "0"
+      # and there is always room to go below it later.
+      return prefix << DIGITS[(low_digit + high_digit) / 2]
+    end
+
+    prefix << DIGITS[low_digit]
+    bounded = false if high_digit - low_digit == 1
+    position += 1
+  end
+end
+
+def digit(rank, position)
+  char = rank[position] or return nil
+  DIGITS.index(char)
+end
+```
+
+</CodeTabs>
+
+Two details make it work in practice:
+
+- **Appends use a fixed step,** not the midpoint. Most new issues go to the bottom, and taking the midpoint to "nothing" every time would add a character every few appends. A step of 36⁴ between appended issues leaves room for about 1.7 million appends in 8 characters.
+- **Two drops into the same gap take turns.** The move locks the project row while it reads the neighbours and writes. People move a few cards a minute, so serializing per project costs nothing, and two people can't compute the same rank for different cards.
+
+### Measured: how ranks grow
+
+The rank function in all four languages, on the same 120 moves (splitting one gap 40 times, zig-zagging into another, and adding at both ends): the same 120 ranks, byte for byte. Splitting the same gap over and over adds one character every five splits, so after 40 splits a rank has 12 characters.
+
+That growth is the cost. When a rank passes 32 characters, a background job spaces out the whole project again, in one `UPDATE`. That's why the unique constraint on ranks is `DEFERRABLE`: checked at the end of the statement, not per row, so two cards can swap ranks within it.
+
+**Why not a decimal number for the rank?** I tried it: between 1 and 2 is 1.5, then 1.25, and so on. After 52 splits of one gap, a double has no number left in between, and two cards get the same rank without any error. A string just gets one character longer.
+
+---
+
+## Lost updates: the version you read
+
+Ana and Budi both open `ENG-7`. Ana fixes the title and saves. Budi, who has had the form open for five minutes, adds a description and saves. Without care, Budi's save writes the old title back, and Ana's fix silently disappears.
+
+A lock won't do: people hold a form open for minutes, and a database lock held that long would block everybody. So the client sends back the **version** it read, and the save only happens if that's still the current one:
+
+```mermaid
+sequenceDiagram
+  actor Ana
+  actor Budi
+  participant DB as ENG-7 (version 0)
+  Ana->>DB: GET (version 0)
+  Budi->>DB: GET (version 0)
+  Ana->>DB: save, based on version 0
+  DB-->>Ana: 200, now version 1
+  Budi->>DB: save, based on version 0
+  DB-->>Budi: 409: changed since you read it
+  Note over Budi: reload, see Ana's change, save again
+```
+
+<CodeTabs>
+
+```go
+var ErrStale = errors.New("stale: the issue changed since you read it")
+
+// Rename saves a change only if nobody saved since the client read the
+// issue. People keep a form open for minutes, far too long to hold a
+// lock, so the client sends back the version it read instead.
+func Rename(ctx context.Context, db *sql.DB, issue int64, version int,
+	title string) (int, error) {
+	res, err := db.ExecContext(ctx, `
+		UPDATE issues SET title = $1, lock_version = lock_version + 1
+		 WHERE id = $2 AND lock_version = $3`, title, issue, version)
+	if err != nil {
+		return 0, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return 0, ErrStale // 409: reload, show what changed, try again
+	}
+	return version + 1, nil
+}
+```
+
+```ts
+export class Stale extends Error {}
+
+// Saves a change only if nobody saved since the client read the issue.
+// People keep a form open for minutes, far too long to hold a lock, so
+// the client sends back the version it read instead.
+export async function rename(
+  db: Pool, issue: number, version: number, title: string,
+): Promise<number> {
+  const { rowCount } = await db.query(`
+    UPDATE issues SET title = $1, lock_version = lock_version + 1
+     WHERE id = $2 AND lock_version = $3`, [title, issue, version])
+  if (rowCount === 0) throw new Stale() // 409: reload and try again
+  return version + 1
+}
+```
+
+```rust
+#[derive(Debug)]
+pub enum SaveError { Stale, Db(sqlx::Error) }
+
+/// Saves a change only if nobody saved since the client read the issue.
+/// People keep a form open for minutes, far too long to hold a lock, so
+/// the client sends back the version it read instead.
+pub async fn rename(db: &PgPool, issue: i64, version: i32, title: &str)
+    -> Result<i32, SaveError> {
+    let saved = sqlx::query(
+        "UPDATE issues SET title = $1, lock_version = lock_version + 1
+          WHERE id = $2 AND lock_version = $3")
+        .bind(title).bind(issue).bind(version)
+        .execute(db).await.map_err(SaveError::Db)?
+        .rows_affected();
+    if saved == 0 {
+        return Err(SaveError::Stale); // 409: reload and try again
+    }
+    Ok(version + 1)
+}
+```
+
+```ruby
+# The client sends back the `version` it read. A short row lock makes
+# "check, then write" one step; a stale save gets 409 instead of quietly
+# overwriting someone else's change.
+def self.call(issue:, actor:, version:, attrs:)
+  issue.with_lock do
+    if version.to_i != issue.lock_version
+      raise AppError.new("stale_issue",
+                         "changed since you read it; reload and retry",
+                         :conflict)
+    end
+
+    issue.assign_attributes(attrs.slice(*FIELDS))
+    changes = issue.changes.except("updated_at", "lock_version")
+    next if changes.empty?
+
+    issue.save! # bumps lock_version
+    Events.record(issue, actor, "updated", { changes: })
+  end
+  issue
+end
+```
+
+```sql
+-- Ana and Budi both opened ENG-7 at version 0. Ana saves first:
+UPDATE issues SET title = 'Login fails on Safari 17',
+                  lock_version = lock_version + 1
+ WHERE id = 7 AND lock_version = 0;   -- 1 row: now version 1
+
+-- Budi saves with what he read:
+UPDATE issues SET description = 'Only with private browsing',
+                  lock_version = lock_version + 1
+ WHERE id = 7 AND lock_version = 0;   -- 0 rows: 409, reload and retry
+```
+
+</CodeTabs>
+
+The Go, TypeScript and Rust tabs do it in one conditional `UPDATE`: the version check is in the `WHERE`, and zero rows changed means stale. The app takes a short row lock, compares, and writes, which comes to the same thing. Both ran the scenario above: Ana's save went through as version 1, Budi's was refused, and after reloading, Budi's save went through as version 2.
+
+This is optimistic locking, and it fits wherever conflicts are rare and the "transaction" is a person thinking. Where conflicts aren't rare, the app uses the other kind: a status transition takes `SELECT … FOR UPDATE` on the issue, checks the workflow, and writes, because two transitions racing would make the history lie.
+
+---
+
+## JQL: letting users write queries, safely
+
+The search box takes a small language:
+
+```
+assignee = currentUser() AND status != Done ORDER BY priority DESC
+```
+
+Passing that to SQL in any form would be a disaster. So it goes through a real pipeline: text, tokens, a tree, and only then SQL:
+
+```mermaid
+flowchart TB
+  T[assignee = currentUser<br/>AND status != Done] -->|lexer| K[tokens]
+  K -->|parser| A[tree: And of two clauses]
+  A -->|compiler| S[SQL condition from<br/>an allow-list of fields]
+  S -->|search| Q[WHERE my projects<br/>AND the condition]
+```
+
+The compiler is the security boundary:
+
+- **Field names never reach SQL.** Each field is a method in the compiler that writes its own SQL, and an unknown field is an error with a helpful message. The user's text decides *which* of our SQL pieces are used, never what they say.
+- **Values are always bound,** never pasted in.
+- **Names are looked up inside the caller's organization.** `assignee = budi` becomes a subquery for the user `budi` *in my organization*, so naming someone from another company matches nothing.
+- **Limits:** query length, nesting depth and list sizes are capped, and every search runs with a 3-second `statement_timeout`, so a terrible query stops quietly instead of holding a connection.
+
+And the tenant scope is applied *outside* the user's condition, as its own `WHERE`, with the user's part in parentheses:
+
+```sql
+SELECT … FROM issues
+ WHERE project_id IN (SELECT project_id FROM project_members
+                       WHERE user_id = $1)
+   AND ( (assignee_id IN (…) AND status_id NOT IN (…)) )
+ ORDER BY created_at DESC, id DESC
+ LIMIT 51;
+```
+
+Whatever the user writes, `x OR y` included, it lands inside the parentheses, and can't widen the first condition. The `LIMIT 51` for a page of 50 answers one question: is there a next page?
+
+One subtle bug in the compiler is worth knowing. `NOT (assignee = ana)` should include unassigned issues. But in SQL, `assignee_id IN (…)` is NULL when `assignee_id` is NULL, and `NOT NULL` is still NULL, which a `WHERE` treats as false. So the compiler writes `NOT COALESCE(…, FALSE)`. Without it, "everything not assigned to Ana" silently leaves out everything not assigned to anyone.
+
+### Measured: keyset pages
+
+Results are paged by a **cursor**, the sort value and id of the last row, instead of `OFFSET`. On a project with a million issues, 50 per page:
+
+| Page | `OFFSET` | Keyset |
+|---|---:|---:|
+| 1 | 0.11 ms | 0.08 ms |
+| 100 | 0.38 ms | 0.07 ms |
+| 10,000 | 40.80 ms | 0.09 ms |
+
+`OFFSET 500000` reads and throws away half a million rows to give you 50. A cursor starts right where the last page ended, so every page costs the same. It's also more correct: with `OFFSET`, an issue created while you're paging shifts everything by one, and you see one row twice.
+
+---
+
+## History, and notifications without losing any
+
+Every change writes a row to `issue_events`: who did what, and what changed, in the same transaction as the change. That row is the history. It's also what notifications are made from.
+
+The tricky part is the job queue. It lives in Redis, and Redis isn't part of the Postgres transaction. Pushing a job *inside* the transaction means it can run for an issue that was rolled back, or before the row is even visible. Pushing it *after* the commit means a crash or a Redis outage in between loses the notification forever.
+
+The answer is a **transactional outbox**. The history row has a `published_at`, empty at first. After the commit, the request wakes a relay job. The relay claims unsent rows with `FOR UPDATE SKIP LOCKED`, pushes one notification job per row, and marks them sent. A scheduled run every 10 seconds catches anything the wake-up missed:
+
+```mermaid
+sequenceDiagram
+  participant API as Request
+  participant DB as Postgres
+  participant Q as Redis
+  participant R as Relay
+  API->>DB: change + history row (unsent), COMMIT
+  API-xQ: wake the relay, but Redis is down
+  Note over DB: the event is safe, still unsent
+  R->>DB: 10 s later: claim unsent, SKIP LOCKED
+  R->>Q: push notification jobs
+  R->>DB: mark them sent
+```
+
+<CodeTabs>
+
+```ruby
+# The history row is the outbox: it commits with the change, and this
+# job pushes it to the queue afterwards. Several relays can run at once;
+# SKIP LOCKED lets each take rows nobody else holds.
+def perform
+  loop do
+    pushed = IssueEvent.transaction do
+      ids = IssueEvent.where(published_at: nil).order(:id).limit(100)
+                      .lock("FOR UPDATE SKIP LOCKED").pluck(:id)
+      next 0 if ids.empty?
+
+      Sidekiq::Client.push_bulk("class" => FanOutNotificationsJob,
+                                "args" => ids.map { |id| [id] })
+      # A crash here pushes them again next time: at least once. So the
+      # fan-out job is idempotent, by a unique (user, event) index.
+      IssueEvent.where(id: ids).update_all(published_at: Time.current)
+      ids.size
+    end
+    break if pushed < 100
+  end
+end
+```
+
+```sql
+-- Only the unsent rows are indexed, so this stays fast however much
+-- history piles up.
+CREATE INDEX issue_events_unsent ON issue_events (id)
+ WHERE published_at IS NULL;
+
+BEGIN;
+SELECT id FROM issue_events
+ WHERE published_at IS NULL
+ ORDER BY id LIMIT 100
+   FOR UPDATE SKIP LOCKED;
+-- push one fan-out job per id to the queue, then:
+UPDATE issue_events SET published_at = now() WHERE id = ANY($1);
+COMMIT;
+
+-- The fan-out job: a second run for the same event changes nothing.
+INSERT INTO notifications (user_id, issue_event_id)
+SELECT user_id, $1 FROM watchers WHERE issue_id = $2 AND user_id <> $3
+ON CONFLICT (user_id, issue_event_id) DO NOTHING;
+```
+
+</CodeTabs>
+
+That's **at least once**: a crash after the push but before the commit pushes the same events again. So the notification job is idempotent, by a unique index on `(user, event)`, and a second run inserts nothing. The [ad click aggregator](/blog/designing-an-ad-click-aggregator) in this series solves the same problem the other way round, by storing its position in the log next to its output.
+
+Two smaller lessons from building it:
+
+- **What happens after the commit must never change the answer.** At first, a failed push after the commit raised an error. The client heard "failed", sent the request again, and got a second issue. Now a failed push is logged, and the scheduled relay does the work.
+- **Jobs finish in any order.** Notifications were sorted by their own id, so a newer comment could show up below an older one, because two fan-out jobs ran at once. They're sorted by event id now.
+
+---
+
+## Every lock and guard
+
+| Situation | What handles it |
+|---|---|
+| Two creates in one project | counter row: `UPDATE … RETURNING`, locked until commit |
+| Double click or retry | idempotency key, unique per reporter; the loser's bump rolls back |
+| Two people edit one issue | the version they read; a stale save gets `409` |
+| A status move | `SELECT … FOR UPDATE`, then check the workflow |
+| Two drags into one gap | lock the project row while reading neighbours |
+| Two sprints started at once | partial unique index: one active per project |
+| A sprint closes while an issue is being finished | one `UPDATE … WHERE not done`, which waits for the row lock and re-checks |
+| An issue planned into a sprint that's closing | `FOR SHARE` on the sprint |
+| A retried notification job | unique `(user, event)` |
+| A query that never ends | 3-second `statement_timeout` |
+| Another tenant's data | every lookup starts from the user's memberships; search scope outside the user's condition |
+
+---
+
+## When things break
+
+| Broken | Effect |
+|---|---|
+| Redis is down | everything can still be read and changed; notifications are made when it's back |
+| No worker running | the same: unsent events pile up in Postgres |
+| The app dies between commit and wake-up | the scheduled relay finds the event within 10 seconds |
+| A worker dies mid-job | the job may run twice; the unique index keeps one notification |
+| Someone writes a terrible query | stopped after 3 seconds, and nobody else notices |
+| A client times out and retries | the same issue comes back, if it sent an idempotency key |
+| Postgres is down | everything is down |
+
+What I'd watch in production:
+
+- **Unsent outbox rows, and the age of the oldest.** If it grows, the relay isn't running.
+- **`409` rates on edits.** A sudden rise means two clients (or a client and an automation) are fighting over the same issues.
+- **Lock waits on project rows.** Normal ones are milliseconds. Long ones mean a bulk import or a slow transaction holding the counter.
+- **Search queries hitting the timeout,** per tenant.
+
+---
+
+## Scaling further
+
+| Step | When | Why it's safe |
+|---|---|---|
+| More API servers | CPU-bound | the app keeps no state |
+| Read replicas for search and history | reads dominate | an issue page still reads the primary, so you see your own edit |
+| Cache the board per project | the board is the hottest read | the cache key includes a version that changes with every write to the project |
+| Live boards over WebSockets | people want updates without refreshing | a message is only a hint to refetch one card; a lost one costs a moment |
+| Elasticsearch | full text across huge tenants | fed from the history events; Postgres stays the truth, JQL compiles to the new backend |
+| Shard by organization | one Postgres is full | every query is already scoped to one organization |
+
+Attachments go straight from the client to object storage with a presigned URL; the database keeps only metadata. And `issue_events` will be the biggest table by far, so it's the first to partition by month.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Numbers from a counter row | no gaps, no doubles | creates in one project take turns |
+| Rank as a string | one row per drag | ranks grow, and need a tidy-up now and then |
+| `409` for a stale version | nobody's work is lost silently | sometimes somebody has to look again |
+| Workflow as rows | a new process without a deploy | code can't say `if status == "Done"`; that's what the status category is for |
+| History row is the outbox | one write for two purposes | history and notifications can't change separately |
+| Search in Postgres | always up to date, one system | no typo tolerance, no good ranking over huge data |
+
+---
+
+## Questions you might get
+
+**How do you delete an issue?** Mostly you don't: you mark it deleted, because history, links and the number itself point at it. The number is never reused.
+
+**How would you do custom fields?** A `jsonb` column with a GIN index, plus a table saying which fields exist and their types. A row per field value looks cleaner, but needs a join per field, and a board shows ten of them.
+
+**One customer has 5 million issues and slows everyone down. Now what?** Move that tenant to its own shard. Every row has an organization, so it's a copy and a switch. Until then, limits per tenant.
+
+**How do you make sure no tenant sees another's data?** Every lookup starts from the user's memberships, search adds its scope outside the user's condition, and every resource has a test with a second company. Postgres row-level security would catch the query someone forgets to scope next year.
+
+**How would you show changes live?** After the commit, publish "ENG-42 changed" to everyone with the board open, and they fetch that card. The message carries no data, so rights aren't checked twice, and a lost message costs only a moment.
+
+**And notifications at scale: email, push, preferences?** That's a system of its own. The [notification system](/blog/designing-a-notification-system) article in this series picks up where the outbox here stops.
+
+---
+
+## Looking back
+
+What I like about this one is that every interesting answer is a small thing in the database, not a big thing beside it. Numbers without gaps are one `UPDATE … RETURNING` in the right transaction. A board that reorders cheaply is one string column with the right collation. Safe search is a compiler that never lets the user's words become SQL, plus one `WHERE` in the right place. Lost notifications are prevented by one timestamp column.
+
+What surprised me were the bugs that came from the framework doing something helpful. A helper that quietly added a version check and updated nothing, an update that quietly bumped the version and would have failed everyone's open edits, a query cache that could return the same counter value twice. None of them were visible in the code that called them. The lesson I took is to write the SQL myself where it matters, and to test concurrency with real threads and real commits.
