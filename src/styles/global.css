@@ -718,6 +718,74 @@ html {
   scroll-padding-top: 1.5rem;
 }
 
+/* On wide screens the contents move into the empty space on the right and
+   stay in view while reading. The rail spans the article's text, so the
+   list stops where the text ends. Below that width, only the list at
+   the top is shown. */
+.toc-rail {
+  display: none;
+}
+
+@media (min-width: 80rem) {
+  .article-body {
+    position: relative;
+  }
+
+  .toc {
+    display: none;
+  }
+
+  .toc-rail {
+    display: block;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 100%;
+    width: 13rem;
+  }
+
+  .toc-side {
+    position: sticky;
+    top: 2rem;
+    max-height: calc(100vh - 4rem);
+    overflow-y: auto;
+    padding-left: 1rem;
+    font-size: 0.8125rem;
+    line-height: 1.4;
+  }
+
+  .toc-side h2 {
+    margin-bottom: 0.75rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--fg-3);
+  }
+
+  .toc-side li {
+    padding: 0.25rem 0 0.25rem 0.75rem;
+    border-left: 1px solid var(--border);
+  }
+
+  .toc-side a {
+    color: var(--fg-3);
+  }
+
+  .toc-side a:hover {
+    color: var(--fg);
+  }
+
+  .toc-side a[aria-current] {
+    color: var(--fg);
+    font-weight: 500;
+  }
+
+  .toc-side li:has(a[aria-current]) {
+    border-left-color: var(--fg);
+  }
+}
+
 .prose .code-tabs {
   margin: 1.25em 0;
 }

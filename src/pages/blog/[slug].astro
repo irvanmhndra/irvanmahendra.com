@@ -88,8 +88,23 @@ const related = (await publishedPosts())
       </nav>
     )}
 
-    <div class="prose">
-      <Content />
+    <div class="article-body">
+      {toc.length > 0 && (
+        <div class="toc-rail">
+          <nav class="toc-side" aria-labelledby="toc-side">
+            <h2 id="toc-side">On this page</h2>
+            <ol>
+              {toc.map((h) => (
+                <li><a href={`#${h.slug}`}>{h.text}</a></li>
+              ))}
+            </ol>
+          </nav>
+        </div>
+      )}
+
+      <div class="prose">
+        <Content />
+      </div>
     </div>
 
     {place && series && (place.prev || place.next) && (
@@ -117,3 +132,43 @@ const related = (await publishedPosts())
     )}
   </article>
 </Layout>
+
+<script>
+  // Marks the section being read in the side contents: the last heading
+  // that has scrolled past the top third of the screen.
+  const links = new Map(
+    [...document.querySelectorAll<HTMLAnchorElement>('.toc-side a')].map((a) => [
+      decodeURIComponent(a.hash.slice(1)),
+      a,
+    ]),
+  )
+  const headings = [...document.querySelectorAll<HTMLElement>('.prose h2[id]')].filter((h) =>
+    links.has(h.id),
+  )
+
+  let current: HTMLAnchorElement | undefined
+  function mark() {
+    const line = window.innerHeight / 3
+    const passed = headings.filter((h) => h.getBoundingClientRect().top <= line)
+    const link = links.get(passed.at(-1)?.id ?? '')
+    if (link === current) return
+    current?.removeAttribute('aria-current')
+    link?.setAttribute('aria-current', 'location')
+    current = link
+  }
+
+  if (headings.length > 0) {
+    let queued = false
+    const onScroll = () => {
+      if (queued) return
+      queued = true
+      requestAnimationFrame(() => {
+        queued = false
+        mark()
+      })
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    window.addEventListener('resize', onScroll)
+    mark()
+  }
+</script>
