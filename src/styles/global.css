@@ -499,6 +499,8 @@ a {
 
 /* Article ----------------------------------------------------------- */
 
+/* Blog lists use the article's width too, so the left edge of the text
+   doesn't move between a list and the article it opens. */
 .wrap.article {
   max-width: calc(var(--measure) + var(--gutter) * 2);
 }
