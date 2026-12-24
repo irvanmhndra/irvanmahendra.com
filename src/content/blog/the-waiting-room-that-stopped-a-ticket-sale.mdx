@@ -6,6 +6,8 @@ readingTime: 9
 tags: ["system-design", "concurrency", "redis", "postgres", "engineering"]
 ---
 
+import CodeTabs from '../../components/CodeTabs.astro'
+
 A concert goes on sale at 10:00:00. 500,000 people want 20,000 seats. Three things have to go right: nobody gets a seat twice, nobody pays for a seat they don't get, and the site is still up at 10:01.
 
 I built a small version of that system to learn how it works: a Rails API, Postgres for seats and orders, Redis for a waiting room. It had tests for every race I could think of, and they all passed. Then I ran a demo with real processes and a payment company that sometimes doesn't answer, and the sale stopped. Not with an error. It just stopped selling, with seats still free and people still waiting.
@@ -142,7 +144,9 @@ But when the payment company is *down*, the job gets no answer either. Then ever
 
 ## The fix
 
-The fix is five lines in the payment code, four of them a comment:
+The fix is five lines in the payment code, four of them a comment. The app is Ruby; the Go and Rust tabs show the same idea:
+
+<CodeTabs>
 
 ```ruby
 rescue Gateway::Unknown
@@ -155,6 +159,39 @@ rescue Gateway::Unknown
   WaitingRoom.leave(order.event_id, order.user_id)
 end
 ```
+
+```go
+err := gw.Charge(ctx, order.PaymentKey, order.TotalCents, card)
+if errors.Is(err, ErrUnknown) {
+	// Say so, and let the job find out. Guessing "failed" would sell a paid
+	// seat again; guessing "paid" would give it away.
+	//
+	// They can't choose more seats while this is open, and paying again needs no
+	// turn. If they kept their place, a gateway that's down would fill the room
+	// with people who wait, and stop the sale for everybody.
+	waitingRoom.Leave(ctx, order.EventID, order.UserID)
+	return nil
+}
+```
+
+```rust
+match gateway.charge(&order.payment_key, card).await {
+    Ok(()) => Ok(()),
+    Err(GatewayError::Unknown) => {
+        // Say so, and let the job find out. Guessing "failed" would sell a paid
+        // seat again; guessing "paid" would give it away.
+        //
+        // They can't choose more seats while this is open, and paying again needs no
+        // turn. If they kept their place, a gateway that's down would fill the room
+        // with people who wait, and stop the sale for everybody.
+        waiting_room.leave(order.event_id, order.user_id).await;
+        Ok(())
+    }
+    Err(e) => Err(e),
+}
+```
+
+</CodeTabs>
 
 When the payment has no answer, the person gives their place back at once. That is safe for two reasons, and both had to be true before I was willing to write that line:
 
