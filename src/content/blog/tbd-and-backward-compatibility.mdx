@@ -1,125 +1,134 @@
 ---
-title: "Trunk-Based Development (TBD) in SaaS: Backward Compatibility, Gradual Rollout, and a Real Migration Case Study"
-excerpt: "A comprehensive, sequential guide to Trunk-Based Development (TBD) with SaaS-focused examples (HRIS & e-sign), backward compatibility patterns, gradual rollout playbooks, and an INT→DECIMAL subscription migration case study."
+title: "Trunk-Based Development in SaaS: Flags, Backward Compatibility, and a Migration That Went Wrong"
+excerpt: "Short branches and feature flags only work if turning a flag off is safe. What that takes in code and in the database, and a quota-to-balance migration whose canary was gradual in code but global in the schema."
 publishedAt: 2024-09-17
-readingTime: 6
-tags: ["devops", "saas", "engineering"]
+readingTime: 8
+tags: ["devops", "engineering"]
 ---
 
-# Trunk-Based Development (TBD) with Backward Compatibility and Gradual Rollout in SaaS
+You are about to release a big feature. It worked on staging, but in production it breaks. Why? Because the branch sat for three weeks while `main` moved on. Integration hell begins: late nights, hotfixes, unhappy customers.
 
-## 1) Introduction
-
-Imagine this:
-You’re about to release a big feature. Everything worked fine on staging, but in production it suddenly crashes. Why? Because your branch has been sitting for 3 weeks, diverging from main. Integration hell begins — late nights, hotfixes, and angry customers.
-
-This is exactly the kind of pain Trunk-Based Development (TBD) is designed to prevent.
-
-In modern software engineering, speed and reliability are critical. Teams need to deliver features continuously, minimize integration headaches, and ensure production stability. Trunk-Based Development (TBD) has emerged as one of the most effective branching strategies for enabling continuous integration and continuous delivery (CI/CD).
-
-Unlike traditional Git Flow or long-lived feature branching, TBD emphasizes short-lived branches or even direct commits to trunk (main/master), with continuous integration happening multiple times per day. The result is faster feedback, fewer merge conflicts, and a culture of frequent releases.
-
-Traditional branching models (e.g., Git Flow) encourage **long-lived branches** and risky “big bang” merges.  
-**Trunk-Based Development (TBD)** fixes this by keeping everyone close to `main/master` and shipping in small, reversible steps.
+Trunk-Based Development (TBD) exists to prevent that. Instead of long-lived feature branches and big-bang merges, everyone works close to `main` and ships in small steps that can be reversed.
 
 **TBD at a glance**
 
-- Short-lived branches (hours or a couple of days).
-- Frequent merges to `main/master` **worry free**.
-- Trunk is **always deployable**.
-- **Feature flags** hide in-progress work.
-- **Backward compatibility** ensures toggling OFF is safe.
-- **Gradual rollout** reduces blast radius in production.
+- Branches live for hours or a day or two, not weeks.
+- Everyone merges to `main` often, so nobody drifts far from it.
+- `main` can be deployed at any time.
+- **Feature flags** hide work that isn't finished.
+- **Backward compatibility** makes turning a flag off safe.
+- **Gradual rollout** keeps the blast radius small.
+
+The last three are where teams get hurt, and they are what this article is about.
 
 ---
 
-## 2) Foundations of TBD
+## 1) Foundations
 
-**Core principles**
+- **One trunk** (`main`) is the source of truth.
+- **Merge daily**, often several times a day.
+- **Continuous integration**: build and tests on every change.
+- **Automated deployment**, so trunk can ship at any moment.
+- **Light reviews**, with strong ownership of quality.
 
-- **Single trunk** (`main`/`master`) is the source of truth.
-- **Merge daily** (often multiple times a day).
-- **Continuous Integration** (build + tests on every change).
-- **Automated deployments** so trunk can ship anytime.
-- **Lightweight reviews**, strong ownership of quality.
-
-**Why SaaS needs TBD**
-
-- HRIS evolves with payroll/tax law changes (government policy).
-- e-signature products iterate on many integrations (e-meterai, invoice signing, and etc.).
-- Both domains require **speed with reliability and compliance**.
+Why SaaS in particular? An HRIS changes whenever payroll and tax rules change. An e-signature product keeps adding integrations (e-meterai, invoice signing, and so on). Both need speed, and both handle data where a mistake is expensive.
 
 ---
 
-## 3) Backward Compatibility: The Backbone of Safe TBD
+## 2) Backward compatibility is what makes a flag safe
 
-Feature flags are not just on/off switches. They must guarantee:
+A flag is not just an on/off switch. It has to guarantee two things:
 
-- **Toggle OFF** → identical behavior as before (no regressions).
-- **Toggle ON** → new logic; flipping OFF instantly restores safety.
-- With strong backward compatibility, **rollbacks are rare**.
+- **Off** behaves exactly as before: no regressions.
+- **On** runs the new logic, and turning it **off again** at any moment is safe.
+
+The second one is the hard part, and it is where most of this article goes.
 
 ~~~ruby
-# Ruby (Flipper)
-if Flipper.enabled?(:ft_new_tax_rules, employee.id)
+# Ruby (Flipper): new tax rules, rolled out per company
+if Flipper.enabled?(:ft_new_tax_rules, employee.company)
   PayrollCalculatorV2.calculate(employee)
 else
   PayrollCalculatorV1.calculate(employee)
 end
 ~~~
 
-An then communication habit change is coming.
+Notice the actor: the **company**, not the employee. Rolling tax rules out per employee would give two people in the same payroll run different rules. Pick the unit of rollout that must behave consistently. In a multi-tenant SaaS that is almost always the tenant.
+
+The way you talk about releases changes too.
 
 **From:**
 
-> “I’ve shipped feature X adjustment to staging. If there are errors or broken flows, please ignore them.”
+> "I've shipped the feature X change to staging. If there are errors or broken flows, please ignore them."
 
 **To:**
 
-> “Feature X adjustment is now available in production. You can enable it anytime via the `ft_xxx` toggle.”
+> "The feature X change is in production. You can turn it on for a customer at any time with the `ft_xxx` flag."
 
 ---
 
-## 4) Real SaaS Use Cases
+## 3) Two more examples, and a trap in one of them
 
-### A) Product Feature Rollout: AI Dashboard
+### A) A new dashboard
 
 ~~~jsx
-// React/TypeScript
+// React
 return featureFlags.isEnabled("ft_fe_new_dashboard")
   ? <NewDashboard />
   : <OldDashboard />;
 ~~~
 
----
+Nothing is stored, so turning it off is always safe. This is the easy case.
 
-### B) Billing/Checkout Flow: New Payment Gateway
+### B) A new payment gateway
+
+The tempting version falls back to the old gateway whenever the new one fails:
 
 ~~~go
-// Go (fallback keeps backward compatibility)
+// Go: looks safe, isn't
 if flags.Enabled("ft_payment_gateway_v2") {
     if err := processNewGateway(order); err != nil {
-        return processOldGateway(order) // safe fallback
+        return processOldGateway(order) // "safe fallback"
     }
     return nil
 }
 return processOldGateway(order)
 ~~~
 
+An error does not mean nothing happened. A timeout after the request reached the new gateway may mean the customer **was charged**. The fallback then charges them a second time through the old one.
+
+Fall back only when the request certainly never reached the gateway. Otherwise record the payment as unknown and ask the gateway what happened, with the same idempotency key:
+
+~~~go
+if flags.Enabled("ft_payment_gateway_v2") {
+    err := processNewGateway(order, order.IdempotencyKey)
+    switch {
+    case err == nil:
+        return nil
+    case errors.Is(err, ErrNotSent): // connection refused, DNS failure: nothing was sent
+        return processOldGateway(order, order.IdempotencyKey)
+    default: // timeout, 5xx: it may have gone through
+        return markPaymentUnknown(order) // a job asks the gateway later
+    }
+}
+return processOldGateway(order, order.IdempotencyKey)
+~~~
+
+A fallback has to be backward compatible with what the first attempt may already have done, not only with the old code.
+
 ---
 
-## 5) Gradual Rollout (Canary) Playbook
+## 4) Gradual rollout
 
 Stages:
 
-1. **Internal** (employees only).  
-2. **Pilot customers** (friendly tenants).  
-3. **Percent traffic**: 10% → 25% → 50% → 100%.  
-4. **Monitor** errors, latency, KPIs, audit/compliance.
-
-**E-signature example (e-stamp engine v2)**
+1. **Internal**: our own accounts.
+2. **Pilot customers**: friendly tenants who know they're early.
+3. **A share of tenants**: 10% → 25% → 50% → 100%.
+4. At every step, **watch** errors, latency, business numbers, and audit or compliance checks.
 
 ~~~go
+// E-signature: e-stamp engine v2, per customer
 if featureFlags.IsEnabledFor("ft_estamp_v2", customerID) {
     return StampEngineV2.Sign(doc)
 }
@@ -128,133 +137,146 @@ return StampEngineV1.Sign(doc)
 
 ---
 
-## 6) Database Schema Changes with TBD (Expand & Contract)
+## 5) Schema changes: expand and contract
 
-1. **Expand**: add new structures but keep old ones.  
-2. **Dual-read/write** while migrating data.  
-3. **Contract**: remove the old schema after full cutover.
+Code can be split by a flag. A database column can't: there is one schema for every tenant. So schema changes go in three steps:
 
-**Example: adding `employee_type`**
+1. **Expand**: add the new structure next to the old one. Old code ignores it.
+2. **Migrate**: write both, move the data over, read the new one where the flag says so.
+3. **Contract**: once nobody reads the old structure, remove it.
 
 ~~~sql
+-- Expand: old code doesn't know the column exists, and doesn't need to
 ALTER TABLE employees
 ADD COLUMN employee_type VARCHAR(20) DEFAULT 'full-time';
 ~~~
 
 ---
 
-## 7) Rollback vs Feature Flags
+## 6) Rollback or flag off?
 
-| Approach | Failure Handling | Risk |
-|----------|------------------|------|
-| Rollback | Redeploy old build; possible state drift | High |
-| Flag OFF | Instant recovery; no redeploy             | Low  |
+| Approach | When something breaks | Risk |
+|---|---|---|
+| Roll back the deploy | redeploy the old build; data written by the new code stays | high |
+| Turn the flag off | immediate, no deploy | low, **if** the off path can read what the on path wrote |
+
+That "if" is the whole next section.
 
 ---
 
-## 8) Case Study: Subscription Usage Migration (Quota → Balance)
+## 7) Case study: from quota to balance
 
 ### Context
 
-- **Old model**: quota per period (**INT**), e.g., `1 quota/whatsapp message`.  
-- **New model**: balance credits (**DECIMAL**), e.g., `400.25/whatsapp message`. 
-- **Change**: data type must support decimals.
+- **Old model:** a quota per period, an integer. One WhatsApp message uses 1 quota.
+- **New model:** a balance of credits, a decimal. One WhatsApp message costs, say, 400.25 credits.
+- The column type had to change to hold decimals.
 
-**Initial attempt (what went wrong)**
+### What went wrong
 
-- Code had a `balance_based` toggle; first canary was **10%** of tenants.  
-- **DB column** was changed to support only the **new** model globally.  
-- 90% tenants still using **quota** logic now faced mismatched expectations.  
-- Result: data inconsistencies → **rollback** + schema revert.
+- The code had a `balance_based` flag, and the first canary was **10%** of tenants.
+- The **column** was changed for the new model, for **everyone**.
+- The other 90% still ran the quota logic against a column that no longer matched it.
+- Result: inconsistent data, a rollback, and reverting the schema.
 
-**Root cause:** Rollout was **gradual in code** but **global in schema** (not backward compatible).
+**Root cause:** the rollout was gradual in the code but global in the schema. Turning the flag off couldn't help: the data had already changed under the old code.
 
----
+### The safer migration
 
-### Safer Migration Strategy (INT → DECIMAL) with Expand & Contract
-
-#### Step 1) Expand schema (dual compatibility)
+#### Step 1: Expand
 
 ~~~sql
 ALTER TABLE subscriptions
-ADD COLUMN balance_credits DECIMAL(12,2) NULL;
+  ADD COLUMN balance_credits DECIMAL(12,2) NULL,
+  ADD COLUMN billing_mode VARCHAR(10) NOT NULL DEFAULT 'quota'; -- 'quota' | 'balance'
 
--- Keep existing 'quota INT NOT NULL' as-is.
+-- quota INT NOT NULL stays exactly as it is.
 ~~~
 
-#### Step 2) Dual-write in the application
+`billing_mode` is the flag for this change, and it lives **in the row**, not in a flag service. That isn't a style choice. The flag decides how the row's data is meant to be read. If the flag sits elsewhere, a tenant can be switched while a request is halfway through updating its row, and the two disagree.
 
-~~~go
-// Go (pseudo)
-if featureFlags.IsEnabledFor("ft_balance_based", customerID) {
-    sub.BalanceCredits = newBalance   // write new
-} else {
-    sub.Quota = newQuota              // write old
-}
-db.Save(&sub)
-~~~
+#### Step 2: Each tenant is switched by a data operation, not a toggle
 
-#### Step 3) Background migration (idempotent)
+An earlier version of this article had the app write `quota` for tenants with the flag off and `balance_credits` for tenants with it on, plus a one-time backfill. That has the same flaw on a smaller scale. Tenants still on quota keep spending after the backfill, so their `balance_credits` goes stale. When one of them is switched, they get the balance they had on backfill day.
+
+Instead, the switch for one tenant is one transaction that converts the current value at that moment:
 
 ~~~sql
--- Example mapping rule (illustrative, align with Product/Finance):
--- 1 quota unit = 400.25 balance credit
+BEGIN;
+SELECT quota FROM subscriptions WHERE company_id = $1 FOR UPDATE;
 UPDATE subscriptions
-SET balance_credits = quota * 400.25
-WHERE balance_credits IS NULL;
+   SET balance_credits = quota * 400.25,  -- the rate agreed with product and finance
+       billing_mode = 'balance'
+ WHERE company_id = $1 AND billing_mode = 'quota';
+COMMIT;
 ~~~
 
-#### Step 4) Dual-read (tolerant reads)
+The row lock means no message is charged halfway through the switch. `AND billing_mode = 'quota'` makes running it twice harmless.
+
+#### Step 3: Every read and write goes by the row's mode
 
 ~~~go
-func RemainingUsage(sub Subscription, customerID string) decimal.Decimal {
-    if featureFlags.IsEnabledFor("ft_balance_based", customerID) && sub.BalanceCredits.Valid {
-        return sub.BalanceCredits
+// Charging one message. The row is locked by the caller's SELECT … FOR UPDATE.
+func Charge(sub *Subscription) error {
+    switch sub.BillingMode {
+    case "balance":
+        if sub.BalanceCredits.LessThan(MessageCost) {
+            return ErrInsufficientBalance
+        }
+        sub.BalanceCredits = sub.BalanceCredits.Sub(MessageCost)
+    default: // "quota"
+        if sub.Quota < 1 {
+            return ErrQuotaExhausted
+        }
+        sub.Quota--
     }
-    // fallback to the old model
-    return decimal.NewFromInt(sub.Quota)
+    return nil
+}
+
+// What the dashboard shows: say which unit it is.
+// Returning both as one number would add messages to credits.
+func Remaining(sub Subscription) Usage {
+    if sub.BillingMode == "balance" {
+        return Usage{Unit: "credits", Amount: sub.BalanceCredits}
+    }
+    return Usage{Unit: "messages", Amount: decimal.NewFromInt(int64(sub.Quota))}
 }
 ~~~
 
-#### Step 5) Gradual rollout (now safe)
+Quota tenants never touch `balance_credits`, and balance tenants never touch `quota`. Nothing goes stale, because each tenant has exactly one source of truth at any moment.
 
-- 1% → 10% → 50% → 100% tenants.  
-- Both columns are valid; no cross-model conflicts.
+#### Step 4: Roll out, and switch back if needed
 
-#### Step 6) Contract (remove old path)
+Switch 1%, then 10%, 50%, 100% of tenants, a batch at a time. Switching back is the reverse operation: `quota = FLOOR(balance_credits / 400.25)`. It loses the fraction of a message, so decide with finance beforehand what happens to it (a credit note, rounding up). Then switching back is a decision you have already made, not one you make during an incident.
+
+#### Step 5: Contract, in two deploys
+
+1. Deploy code that no longer reads or writes `quota` (every tenant is on `balance` by now).
+2. In a **later** deploy, drop the column:
 
 ~~~sql
-ALTER TABLE subscriptions
-DROP COLUMN quota;
+ALTER TABLE subscriptions DROP COLUMN quota;
 ~~~
 
-Remove old code and the feature flag.
+Same order for the `billing_mode` column, then remove the old code path. Dropping the column in the same deploy as the code change breaks the old instances that are still serving requests while the new ones start.
 
-**Key lesson:** If the schema cannot be dual-compatible, **skip partial canary** and do a **100% cutover** at the switch point. Otherwise, use expand/contract so partial rollout is safe.
-
----
-
-## 9) Best Practices Recap
-
-- Short branches, daily merges.  
-- Fast, reliable CI/CD.  
-- Write tests for **both** ON/OFF paths.  
-- Enforce **backward compatibility** for the OFF path.  
-- Use **expand & contract** for DB changes.  
-- Roll out gradually with strong observability.  
-- **Clean up** flags and legacy code after cutover.
+**Key lesson:** a flag can only be gradual if the data under it is too. If the schema can't hold both models at once, don't pretend with a partial canary: plan one cutover for everybody. Otherwise expand first, switch tenants with a data operation, and contract last.
 
 ---
 
-## 10) Conclusion
+## 8) Recap
 
-TBD isn’t just a branching strategy—it’s a **delivery culture**:
-
-- **Feature flags** protect users from unfinished work.  
-- **Backward compatibility** makes toggles truly safe and rollbacks rare.  
-- **Gradual rollout** limits blast radius and builds confidence.  
-- **Expand & contract** keeps schema migrations safe.
-
-With these practices, SaaS teams (HRIS, e-signature, and beyond) can ship **faster, safer, and continuously**.
+- Short branches, daily merges.
+- Fast, reliable CI/CD.
+- Test both the on and the off path.
+- Choose the rollout unit that must behave consistently: usually the tenant.
+- A fallback must handle whatever the first attempt may already have done.
+- When a flag changes how data is stored, keep it with the data.
+- Expand, migrate, contract, with the contract in its own deploy.
+- Remove flags and old code after the cutover.
 
 ---
+
+## 9) Conclusion
+
+TBD isn't just a branching strategy. It's a delivery habit that rests on one promise: **anything that is turned on can be turned off again**. In code that is easy to promise. In data you have to design for it.
