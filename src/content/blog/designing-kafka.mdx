@@ -1,0 +1,998 @@
+---
+title: "Designing Kafka: A File That Only Grows, on Three Machines"
+excerpt: "A log is the simplest data structure there is, until the machine that holds it dies. Partitions, batches that keep the same bytes from producer to consumer, what \"committed\" really means, two logs that parted and how epochs put them back together, and consumer groups that never share a partition. With a benchmark where batching was 71 times faster, and a demo where brokers and the controller die under load."
+publishedAt: 2026-12-25T13:00:00Z
+readingTime: 18
+tags: ["system-design", "distributed-systems", "kafka", "messaging"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Kafka's core idea fits in one sentence: somebody writes "order 17 was placed" at the end of a file, and whoever is interested reads it, now or tomorrow, as often as they like.
+
+Nothing is taken out by reading. That's the difference from a queue, and nearly everything pleasant about Kafka follows from it. The kitchen and the accountant can read the same orders without knowing about each other. A new service can start at the beginning and catch up on last week. A consumer with a bug can be fixed and sent back to yesterday.
+
+A file that only grows is easy. Keeping that promise while machines die, freeze, and come back believing they're still in charge is the hard part.
+
+I built a small Kafka in plain Ruby to understand it: a controller, three brokers, producers, consumer groups, its own format on disk and its own protocol over TCP. This article explains how it works, and where the real one differs.
+
+**The short version:** a topic is cut into partitions, and each partition is a file that only grows. One broker leads a partition, and two others copy it. A record counts as *committed* when all copies that keep up have it, and only then do consumers see it. The next leader always comes from those copies, so what was confirmed survives. Consumers remember only a number: how far they've read. Producers number their batches, so a batch sent twice is stored once. And every leader has a number of its own, the *epoch*, which is how an old leader that comes back finds out which of its records nobody else ever had.
+
+The code samples are trimmed to what matters, with a tab per language. The Ruby tab follows the app's own code, reduced to the rules: the locks, the file handling and the network are left out. The Go, TypeScript and Rust tabs are translations, and all four give the same results on the same inputs. There's no SQL, because there's no database.
+
+---
+
+## What it has to do
+
+- Producers write records to a topic. Records with the same key stay in order.
+- Consumers read from any place, as often as they like.
+- A group of consumers shares the work, and carries on when a member dies.
+- Old data disappears by age or size.
+
+And how well:
+
+- **What was confirmed isn't lost** when one of three brokers dies.
+- **Hundreds of thousands of records a second,** on one laptop.
+- **Readers don't slow writers down.**
+- **Sent twice by the producer means stored once.**
+
+Left out: compaction, transactions, security, and a controller made of several machines.
+
+---
+
+## The numbers
+
+1 million records a second, 1 KB each, three copies, kept for 7 days:
+
+| | Calculation | Result |
+|---|---|---:|
+| In, from producers | 1M × 1 KB | 1 GB/s |
+| Between brokers | 2 more copies | 2 GB/s |
+| Out, to consumers | 3 consumer groups | 3 GB/s |
+| Disk | 1 GB/s × 3 copies × 604,800 s | ~1.8 PB |
+| Brokers, for the disk | at 40 TB each | ~45 |
+| Brokers, for the network | 6 GB/s at ~1 GB/s each | ~6, better 10 |
+| Partitions | at ~10 MB/s per working consumer | 100, better 200 |
+
+What follows:
+
+- **The disk decides how many machines you need.** "How long do we keep it?" is the most expensive question in the design.
+- **Every byte is moved about six times,** so a broker must not unpack it, inspect it, or copy it around in memory.
+- **Consumers are the slow part.** The number of partitions is how many of them can work at the same time.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    P[producers] -- "batches" --> L["broker 1:<br/>leads orders-0"]
+    F2["broker 2: copy"] -- "what comes after 812?" --> L
+    F3["broker 3: copy"] -- "what comes after 811?" --> L
+    L -- "only what is committed" --> G[consumer group]
+    G -- "we did everything before 805" --> O["__offsets:<br/>a topic like any other"]
+    C[controller] -. "who lives, who leads" .-> L
+```
+
+- A **topic** is a name, like `orders`.
+- A **partition** is one log. A topic is cut into several, so many machines can share it. Order holds *within* a partition, and the same key always goes to the same one.
+- A **consumer group** shares a topic's partitions among its members. Another group reads everything again.
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Leader of a partition | takes all its writes | a copy in sync takes over after about 3 s |
+| Followers | fetch from the leader | the leader drops them from the list of copies in sync |
+| Controller | knows who lives, names leaders | everything goes on, but new leaders have to wait |
+| Group coordinator (one of the brokers) | says who reads which partition | the next leader of the group's offsets takes over |
+| Clients | build batches, find leaders, retry | — |
+
+The clients do more than you might expect. The producer picks the partition, builds and compresses the batch, and finds the leader. The broker mostly appends bytes to a file, and that's on purpose: there are many clients, and few brokers.
+
+---
+
+## The API
+
+Over TCP: a small JSON part that says what's wanted, then raw bytes. (Real Kafka's protocol is binary throughout.)
+
+| Request | From | What it says |
+|---|---|---|
+| `metadata` | everybody | which brokers, which topics, who leads what? |
+| `produce` | producer | topic, partition, `acks`, one batch |
+| `fetch` | consumer or follower | from which offsets, how many bytes, how long to wait if there's nothing |
+| `group_heartbeat` | consumer | I live, I have these partitions; the answer: you may have those |
+| `group_commit` | consumer | how far we are |
+| `heartbeat`, `alter_isr` | broker to controller | I live; this copy is too slow, may I drop it? |
+
+| Error | Means | What the client does |
+|---|---|---|
+| `not_leader`, `old_epoch` | somebody else leads now | asks for new metadata |
+| `not_enough_replicas` | too few copies are in sync | tries again, or tells its user |
+| `out_of_order` | a batch before this one is missing | shouldn't happen without a bug |
+| `out_of_range` | deleted already, or not there yet | starts at the beginning or the end |
+| `not_yours` | another member has that partition now | forgets its work on it |
+
+Consumers *ask*; brokers never push. Every consumer reads at its own speed, and a question with nothing to answer simply waits until something arrives, so asking doesn't mean polling in a busy loop.
+
+---
+
+## The data model
+
+On a broker's disk, a partition is a folder:
+
+```text
+data/broker-1/
+  orders-0/                       topic - partition
+    00000000000000000000.log      named after its first offset
+    00000000000000081920.log      8 MB later
+  __offsets-2/                    how far the groups are
+```
+
+Finding an offset is a look into a small index and a short walk. Deleting old data means deleting whole files, which costs nothing.
+
+What the controller knows about a partition is just as small:
+
+```mermaid
+erDiagram
+    TOPIC ||--|{ PARTITION : "is cut into"
+    PARTITION ||--|{ REPLICA : "has 3"
+    PARTITION ||--o{ BATCH : "holds, in order"
+    GROUP ||--o{ OFFSET : "has read up to"
+    PARTITION ||--o{ OFFSET : "per group"
+    PARTITION {
+        int leader "which broker"
+        list isr "who has everything"
+        int epoch "up with every new leader"
+        int version "up with every change"
+    }
+    BATCH {
+        int base "offset of its first record"
+        int epoch "the leader who took it"
+        int producer "who sent it"
+        int sequence "its number there"
+    }
+```
+
+---
+
+## The same bytes, all the way
+
+What the producer sends is what lies on the disk, and what the consumer gets: **the same bytes**. The leader has to add only two things that the producer can't know: the offset, and its epoch. The format puts those two *before* the checksum, so the leader can fill them in without calculating it again.
+
+```mermaid
+flowchart TB
+    A["producer: builds the batch,<br/>compresses it, adds the checksum"] --> B["leader: writes offset and epoch<br/>into the header, appends"]
+    B --> C["followers: append<br/>the same bytes"]
+    B --> D["consumer: checks the checksum,<br/>unpacks"]
+```
+
+<CodeTabs>
+
+```go
+// base offset 8 | length 4 | epoch 4 | crc 4 | flags 1 | producer 8 |
+// sequence 4 | count 4 | time 8 | records
+const (
+	checkedFrom = 20         // the checksum covers all from here on
+	noKey       = 0xFFFFFFFF // instead of the key's size
+)
+
+type Record struct {
+	Key   *string
+	Value string
+}
+
+// Build makes the whole batch on the producer, checksum included. The
+// offset and the epoch stay 0: only the leader knows them.
+func Build(records []Record, producer uint64, seq uint32,
+	timeMs int64) []byte {
+	be := binary.BigEndian
+	b := make([]byte, checkedFrom)
+	b = append(b, 0) // flags
+	b = be.AppendUint64(b, producer)
+	b = be.AppendUint32(b, seq)
+	b = be.AppendUint32(b, uint32(len(records)))
+	b = be.AppendUint64(b, uint64(timeMs))
+	for _, r := range records {
+		keySize, key := uint32(noKey), ""
+		if r.Key != nil {
+			keySize, key = uint32(len(*r.Key)), *r.Key
+		}
+		b = be.AppendUint32(b, keySize)
+		b = be.AppendUint32(b, uint32(len(r.Value)))
+		b = append(b, key...)
+		b = append(b, r.Value...)
+	}
+	be.PutUint32(b[8:], uint32(len(b)))
+	be.PutUint32(b[16:], crc32.ChecksumIEEE(b[checkedFrom:]))
+	return b
+}
+
+// Stamp is all the leader does to it. Both fields stand before the
+// checksum, so nothing has to be calculated again.
+func Stamp(b []byte, base int64, epoch uint32) {
+	binary.BigEndian.PutUint64(b[0:], uint64(base))
+	binary.BigEndian.PutUint32(b[12:], epoch)
+}
+```
+
+```ts
+import { crc32 } from 'node:zlib'
+
+// base offset 8 | length 4 | epoch 4 | crc 4 | flags 1 | producer 8 |
+// sequence 4 | count 4 | time 8 | records
+const CHECKED_FROM = 20 // the checksum covers everything from here on
+const HEADER_SIZE = 45
+const NO_KEY = 0xffffffff
+
+// The producer builds the whole batch, checksum included. The offset and
+// the epoch stay 0: only the leader knows them.
+export function build(
+  records: [string | null, string][],
+  producer: bigint, sequence: number, timeMs: bigint,
+): Buffer {
+  const header = Buffer.alloc(HEADER_SIZE) // all zero, flags too
+  header.writeBigUInt64BE(producer, 21)
+  header.writeUInt32BE(sequence, 29)
+  header.writeUInt32BE(records.length, 33)
+  header.writeBigInt64BE(timeMs, 37)
+  const parts: Buffer[] = [header]
+  for (const [key, value] of records) {
+    const k = Buffer.from(key ?? '')
+    const v = Buffer.from(value)
+    const sizes = Buffer.alloc(8)
+    sizes.writeUInt32BE(key === null ? NO_KEY : k.length, 0)
+    sizes.writeUInt32BE(v.length, 4)
+    parts.push(sizes, k, v)
+  }
+  const batch = Buffer.concat(parts)
+  batch.writeUInt32BE(batch.length, 8)
+  batch.writeUInt32BE(crc32(batch.subarray(CHECKED_FROM)), 16)
+  return batch
+}
+
+// All the leader does to it. Both fields stand before the checksum, so
+// nothing has to be calculated again.
+export function stamp(batch: Buffer, base: bigint, epoch: number): void {
+  batch.writeBigInt64BE(base, 0)
+  batch.writeUInt32BE(epoch, 12)
+}
+```
+
+```rust
+// base offset 8 | length 4 | epoch 4 | crc 4 | flags 1 | producer 8 |
+// sequence 4 | count 4 | time 8 | records
+const CHECKED_FROM: usize = 20; // the checksum covers all from here on
+const NO_KEY: u32 = 0xFFFF_FFFF; // instead of the key's size
+
+/// The producer builds the whole batch, checksum included. The offset
+/// and the epoch stay 0: only the leader knows them.
+pub fn build(records: &[(Option<&str>, &str)], producer: u64,
+             sequence: u32, time_ms: i64) -> Vec<u8> {
+    let mut b = vec![0; CHECKED_FROM];
+    b.push(0); // flags
+    b.extend(producer.to_be_bytes());
+    b.extend(sequence.to_be_bytes());
+    b.extend((records.len() as u32).to_be_bytes());
+    b.extend(time_ms.to_be_bytes());
+    for (key, value) in records {
+        let key_size = key.map_or(NO_KEY, |k| k.len() as u32);
+        b.extend(key_size.to_be_bytes());
+        b.extend((value.len() as u32).to_be_bytes());
+        b.extend(key.unwrap_or("").as_bytes());
+        b.extend(value.as_bytes());
+    }
+    let length = (b.len() as u32).to_be_bytes();
+    b[8..12].copy_from_slice(&length);
+    let crc = crc32fast::hash(&b[CHECKED_FROM..]);
+    b[16..20].copy_from_slice(&crc.to_be_bytes());
+    b
+}
+
+/// All the leader does to it. Both fields stand before the checksum, so
+/// nothing has to be calculated again.
+pub fn stamp(batch: &mut [u8], base: i64, epoch: u32) {
+    batch[0..8].copy_from_slice(&base.to_be_bytes());
+    batch[12..16].copy_from_slice(&epoch.to_be_bytes());
+}
+```
+
+```ruby
+# base offset 8 | length 4 | epoch 4 | crc 4 | flags 1 | producer 8 |
+# sequence 4 | count 4 | time 8 | records
+CHECKED_FROM = 20      # the checksum covers everything from here on
+NIL = 0xFFFFFFFF       # "no key"
+
+# The producer builds the whole batch, checksum included. The offset and
+# the epoch stay 0: only the leader knows them.
+def build(records, producer:, sequence:, time:)
+  body = "".b
+  records.each do |key, value|
+    body << [key ? key.bytesize : NIL, value.bytesize].pack("NN")
+    body << key.b if key
+    body << value.b
+  end
+  checked = [0, producer, sequence, records.size, time].pack("CQ>NNq>")
+  checked << body
+  [0, CHECKED_FROM + checked.bytesize, 0, Zlib.crc32(checked)]
+    .pack("q>NNN") << checked
+end
+
+# All the leader does to it. Both fields stand before the checksum, so
+# nothing has to be calculated again.
+def stamp(bytes, base, epoch)
+  copy = bytes.dup
+  copy.bytesplice(0, 8, [base].pack("q>"))
+  copy.bytesplice(12, 4, [epoch].pack("N"))
+  copy
+end
+```
+
+</CodeTabs>
+
+For the same two records, all four versions build the same 78 bytes, and they match what the app builds. Stamped with offset 813 (`32d`) and epoch 5, only the first 16 bytes differ:
+
+```text
+0000000000000000 0000004e 00000000 63293dfd …   from the producer
+000000000000032d 0000004e 00000005 63293dfd …   from the leader
+offset           length   epoch    checksum
+```
+
+### Measured: batches are everything
+
+The app's benchmark, run on my laptop: records of 100 bytes, 3 partitions, 3 copies, with all brokers on the same machine:
+
+| | Records a second | MB/s |
+|---|---:|---:|
+| one at a time, each waits for its answer | 4,451 | 0.4 |
+| batches, the leader's word is enough (`acks: 1`) | 357,196 | 35.7 |
+| batches, committed (`acks: all`) | 317,776 | 31.8 |
+| batches, committed, compressed | 365,776 | 36.6 |
+| reading, one consumer | 1,298,081 | 129.8 |
+
+Same machines, same durability, and batches are **71 times faster** than one record at a time. While one batch is on its way, the next records gather and become the next batch. So the busier the system is, the bigger the batches get, and the better it works.
+
+Waiting for all copies cost 11% of the throughput in this run, because the next batch gathers in the meantime anyway. What it does cost is time for each single record. Compression took the 32 MB on each disk down to 7.6 MB.
+
+One thing you won't find is an `fsync` after every batch. Kafka doesn't do that by default either: safety comes from three machines, not from one disk. A killed process loses nothing, because the operating system still has the data. But if all three machines lose power in the same second, the last seconds can be gone, including records that were confirmed.
+
+---
+
+## What "committed" means
+
+**In sync** (the ISR, for *in-sync replicas*) are the copies that keep up with the leader. A record is **committed** when all of them have it, and they are at least two (`min_isr`). Consumers see only committed records, and a producer with `acks: all` hears "yes" only then.
+
+```mermaid
+sequenceDiagram
+    participant P as producer
+    participant L as broker 1, leads
+    participant F2 as broker 2
+    participant F3 as broker 3
+    F2->>L: what comes after 812?
+    F3->>L: what comes after 812?
+    Note over L: nothing yet: both questions wait
+    P->>L: a batch: 813 to 820
+    L-->>F2: 813 to 820
+    L-->>F3: 813 to 820
+    F2->>L: what comes after 820?
+    Note over L: so broker 2 has them
+    F3->>L: what comes after 820?
+    Note over L: all in sync have them: committed
+    L-->>P: ok, 813
+```
+
+Followers never send "I have it". Their next question says so. One kind of message does three jobs: it copies, it confirms, and it shows that the follower is alive.
+
+<CodeTabs>
+
+```go
+type last struct{ sequence, count, base int }
+
+type Leader struct {
+	me, minISR int
+	isr        []int
+	endOffset  int
+	committed  int
+	ends       map[int]int  // follower -> how far it has the log
+	producers  map[int]last // producer -> its last batch
+}
+
+// Produce returns the offset of the batch's first record.
+func (l *Leader) Produce(producer, sequence, count int) (int, error) {
+	if len(l.isr) < l.minISR {
+		return 0, ErrNotEnoughReplicas
+	}
+	if p, ok := l.producers[producer]; ok {
+		if sequence == p.sequence && count == p.count {
+			return p.base, nil // sent again, the answer got lost
+		}
+		if sequence != p.sequence+p.count {
+			return 0, ErrOutOfOrder
+		}
+	}
+	base := l.endOffset
+	l.endOffset += count // (and the bytes go to the end of the file)
+	l.producers[producer] = last{sequence, count, base}
+	l.commit()
+	return base, nil
+}
+
+// Fetched: a follower asks for what comes after offset. So it has all
+// before.
+func (l *Leader) Fetched(follower, offset int) {
+	l.ends[follower] = offset
+	l.commit()
+}
+
+// Committed is what every copy in sync has, on at least minISR machines.
+// It never goes back.
+func (l *Leader) commit() {
+	if len(l.isr) < l.minISR {
+		return
+	}
+	lowest := l.endOffset
+	for _, id := range l.isr {
+		if id != l.me {
+			lowest = min(lowest, l.ends[id])
+		}
+	}
+	l.committed = max(l.committed, lowest)
+}
+```
+
+```ts
+interface Last { sequence: number; count: number; base: number }
+
+export class Leader {
+  endOffset = 0
+  committed = 0
+  private ends = new Map<number, number>()    // follower -> how far it is
+  private producers = new Map<number, Last>() // its last batch
+
+  constructor(
+    private me: number, public isr: number[], private minIsr: number,
+  ) {}
+
+  // Returns the offset of the batch's first record.
+  produce(producer: number, sequence: number, count: number): number {
+    if (this.isr.length < this.minIsr) {
+      throw new Refused('not_enough_replicas')
+    }
+    const last = this.producers.get(producer)
+    if (last) {
+      if (sequence === last.sequence && count === last.count) {
+        return last.base // sent again, because the answer got lost
+      }
+      if (sequence !== last.sequence + last.count) {
+        throw new Refused('out_of_order')
+      }
+    }
+    const base = this.endOffset
+    this.endOffset += count // (and the bytes go to the end of the file)
+    this.producers.set(producer, { sequence, count, base })
+    this.commit()
+    return base
+  }
+
+  // A follower asks for what comes after `offset`. So it has all before.
+  fetched(follower: number, offset: number): void {
+    this.ends.set(follower, offset)
+    this.commit()
+  }
+
+  // Committed is what every copy in sync has, on at least minIsr
+  // machines. It never goes back.
+  commit(): void {
+    if (this.isr.length < this.minIsr) return
+    const ends = this.isr.map((id) =>
+      id === this.me ? this.endOffset : this.ends.get(id) ?? 0)
+    this.committed = Math.max(this.committed, Math.min(...ends))
+  }
+}
+```
+
+```rust
+struct Last {
+    sequence: u64,
+    count: u64,
+    base: u64,
+}
+
+pub struct Leader {
+    me: u32,
+    isr: Vec<u32>,
+    min_isr: usize,
+    end_offset: u64,
+    committed: u64,
+    ends: HashMap<u32, u64>,       // follower -> how far it has the log
+    producers: HashMap<u64, Last>, // producer -> its last batch
+}
+
+impl Leader {
+    /// Returns the offset of the batch's first record.
+    pub fn produce(&mut self, producer: u64, sequence: u64, count: u64)
+        -> Result<u64, Refused> {
+        if self.isr.len() < self.min_isr {
+            return Err(Refused::NotEnoughReplicas);
+        }
+        if let Some(last) = self.producers.get(&producer) {
+            if sequence == last.sequence && count == last.count {
+                return Ok(last.base); // sent again, the answer got lost
+            }
+            if sequence != last.sequence + last.count {
+                return Err(Refused::OutOfOrder);
+            }
+        }
+        let base = self.end_offset;
+        self.end_offset += count; // (and the bytes go into the file)
+        self.producers.insert(producer, Last { sequence, count, base });
+        self.commit();
+        Ok(base)
+    }
+
+    /// A follower asks for what comes after `offset`. So it has all
+    /// before.
+    pub fn fetched(&mut self, follower: u32, offset: u64) {
+        self.ends.insert(follower, offset);
+        self.commit();
+    }
+
+    /// Committed is what every copy in sync has, on at least min_isr
+    /// machines. It never goes back.
+    fn commit(&mut self) {
+        if self.isr.len() < self.min_isr {
+            return;
+        }
+        let lowest = self.isr.iter()
+            .map(|id| if *id == self.me {
+                self.end_offset
+            } else {
+                self.ends.get(id).copied().unwrap_or(0)
+            })
+            .min()
+            .unwrap_or(0);
+        self.committed = self.committed.max(lowest);
+    }
+}
+```
+
+```ruby
+# On the leader. Returns the offset of the batch's first record.
+def produce(batch)
+  if @isr.size < @min_isr
+    raise Refused, "not_enough_replicas"
+  end
+
+  if (last = @producers[batch.producer])
+    sequence, count, base = last
+    # Sent again, because the answer got lost: the old answer.
+    return base if batch.sequence == sequence && batch.count == count
+    unless batch.sequence == sequence + count
+      raise Refused, "out_of_order"
+    end
+  end
+  base = @end_offset
+  @end_offset += batch.count # (and the bytes go to the end of the file)
+  @producers[batch.producer] = [batch.sequence, batch.count, base]
+  commit
+  base
+end
+
+# A follower asks for what comes after `offset`. So it has all before.
+def fetched(follower, offset)
+  @ends[follower] = offset
+  commit
+end
+
+# Committed is what every copy in sync has, on at least min_isr machines.
+# It never goes back.
+def commit
+  return if @isr.size < @min_isr
+
+  ends = @isr.map { |id| id == @me ? @end_offset : @ends.fetch(id, 0) }
+  @committed = [@committed, ends.min].max
+end
+```
+
+</CodeTabs>
+
+The story all four versions run, with `min_isr` 2 and producer 7:
+
+| Step | Answer | Committed up to |
+|---|---|---:|
+| batch 0, 8 records | offset 0 | 0 |
+| broker 2 asks for what comes after 8 records | | 0 |
+| broker 3 does, too | | 8 |
+| batch 0 again (the answer got lost) | offset 0, stored once | 8 |
+| a batch with number 20 | `out_of_order` | 8 |
+| batch 8, 4 records; broker 2 has it, broker 3 is slow | offset 8 | 8 |
+| broker 3 is put out of the list | | 12 |
+| broker 2 as well: only the leader is left | `not_enough_replicas` | 12 |
+
+Three things to notice:
+
+- **A slow copy can't hold everybody up.** After 2 seconds without catching up, it's out of the list, and the rest go on. It's back in when it has caught up *and* the controller has agreed.
+- **`min_isr` keeps "all" honest.** Without it, "all copies in sync have it" would be true with a single copy left, and worth nothing.
+- **The producer's numbers are in the log itself.** So the next leader knows them too, and recognizes a batch that was first sent to the old one.
+
+### Why not a majority?
+
+Consensus protocols like Raft commit when a majority has a record. To survive two failures, that takes five copies. Here, any copy in sync can take over, so three copies are enough to keep the data through two failures. (With `min_isr` 2, new writes stop when only one is left, but nothing that was committed is lost.)
+
+It isn't free. The slowest copy in sync decides how long a write takes. And the list of who is in sync has to be kept somewhere safe. In real Kafka, the controller is a small group that does vote by majority. It's a small vote about who counts, instead of a big vote about every record.
+
+---
+
+## When two logs have parted
+
+The interesting failure isn't the broker that dies. It's the one that comes back.
+
+Broker 1 leads in epoch 4, writes records 100 to 102, and dies before anybody has copied 102. Broker 2 takes over in epoch 5 and writes its own 102. Now there are two different records with the same offset:
+
+```mermaid
+flowchart TB
+    S["both have 100 and 101,<br/>from epoch 4"] --> A["broker 1:<br/>102, epoch 4<br/>nobody else has it"]
+    S --> B["broker 2:<br/>102 and 103, epoch 5"]
+    A --> Q["broker 1 is back: 'my log ends<br/>at 103, the last one is epoch 4'"]
+    B --> R["broker 2: 'epoch 4<br/>ended at 102 here'"]
+    Q --> R
+    R --> T["broker 1 cuts off its 102<br/>and fetches from there"]
+```
+
+Comparing the *lengths* of the two logs would have missed it: both have a record 102. The epoch in every batch is what gives it away. The follower says where its log ends and which epoch its last record has. If the leader's history differs, it answers where that epoch ended for *it*, and the follower cuts.
+
+<CodeTabs>
+
+```go
+type epochStart struct{ epoch, start int }
+
+type Log struct {
+	epochs    []epochStart // oldest first
+	endOffset int
+}
+
+// endOfEpoch finds the last epoch here that isn't newer than the asked
+// one, and where it ended. Epoch -1: there is none.
+func (l *Log) endOfEpoch(epoch int) (int, int) {
+	end := l.endOffset
+	for _, e := range slices.Backward(l.epochs) {
+		if e.epoch <= epoch {
+			return e.epoch, end
+		}
+		end = e.start
+	}
+	return -1, 0
+}
+
+func (l *Log) epochAt(offset int) int {
+	for _, e := range slices.Backward(l.epochs) {
+		if e.start <= offset {
+			return e.epoch
+		}
+	}
+	return -1
+}
+
+// Parted runs on the leader, asked by a follower whose log ends at
+// offset with a record from lastEpoch. False: same history.
+func (l *Log) Parted(offset, lastEpoch int) (epoch, end int, parted bool) {
+	if offset <= l.endOffset && l.epochAt(offset-1) == lastEpoch {
+		return 0, 0, false
+	}
+	epoch, end = l.endOfEpoch(lastEpoch)
+	return epoch, end, true
+}
+
+// Cut runs on the follower: off with what only it has, then ask again.
+func (l *Log) Cut(itsEpoch, itsEnd int) {
+	_, mine := l.endOfEpoch(itsEpoch)
+	l.truncate(min(itsEnd, mine))
+}
+
+func (l *Log) truncate(offset int) {
+	if offset >= l.endOffset {
+		return
+	}
+	l.endOffset = offset
+	l.epochs = slices.DeleteFunc(l.epochs, func(e epochStart) bool {
+		return e.start >= offset
+	})
+}
+```
+
+```ts
+export class Log {
+  constructor(
+    // [epoch, offset of its first record], oldest first
+    private epochs: [epoch: number, start: number][],
+    public endOffset: number,
+  ) {}
+
+  // The last epoch here that isn't newer than the asked one, and where
+  // it ended.
+  private endOfEpoch(epoch: number): [number | null, number] {
+    const i = this.epochs.findLastIndex(([one]) => one <= epoch)
+    if (i < 0) return [null, 0]
+    return [this.epochs[i][0], this.epochs[i + 1]?.[1] ?? this.endOffset]
+  }
+
+  private epochAt(offset: number): number | undefined {
+    return this.epochs.findLast(([, start]) => start <= offset)?.[0]
+  }
+
+  // The leader, asked by a follower whose log ends at `offset` with a
+  // record from `lastEpoch`. null: same history.
+  parted(offset: number, lastEpoch: number) {
+    if (offset <= this.endOffset &&
+        this.epochAt(offset - 1) === lastEpoch) return null
+    return this.endOfEpoch(lastEpoch)
+  }
+
+  // The follower cuts off what only it has, then asks again.
+  cut(itsEpoch: number | null, itsEnd: number): void {
+    const mine = itsEpoch === null ? 0 : this.endOfEpoch(itsEpoch)[1]
+    this.truncate(Math.min(itsEnd, mine))
+  }
+
+  private truncate(offset: number): void {
+    if (offset >= this.endOffset) return
+    this.endOffset = offset
+    this.epochs = this.epochs.filter(([, start]) => start < offset)
+  }
+}
+```
+
+```rust
+pub struct Log {
+    epochs: Vec<(u32, u64)>, // (epoch, its first offset), oldest first
+    end_offset: u64,
+}
+
+impl Log {
+    /// The last epoch here that isn't newer than the asked one, and
+    /// where it ended.
+    fn end_of_epoch(&self, epoch: u32) -> (Option<u32>, u64) {
+        match self.epochs.iter().rposition(|(one, _)| *one <= epoch) {
+            None => (None, 0),
+            Some(i) => {
+                let next = self.epochs.get(i + 1);
+                let end = next.map_or(self.end_offset, |(_, start)| *start);
+                (Some(self.epochs[i].0), end)
+            }
+        }
+    }
+
+    fn epoch_at(&self, offset: u64) -> Option<u32> {
+        self.epochs.iter().rev()
+            .find(|(_, start)| *start <= offset)
+            .map(|(epoch, _)| *epoch)
+    }
+
+    /// The leader, asked by a follower whose log ends at `offset` with a
+    /// record from `last_epoch`. None: same history.
+    pub fn parted(&self, offset: u64, last_epoch: u32)
+        -> Option<(Option<u32>, u64)> {
+        let same = offset <= self.end_offset
+            && self.epoch_at(offset.saturating_sub(1)) == Some(last_epoch);
+        if same { None } else { Some(self.end_of_epoch(last_epoch)) }
+    }
+
+    /// The follower cuts off what only it has, then asks again.
+    pub fn cut(&mut self, its_epoch: Option<u32>, its_end: u64) {
+        let mine = its_epoch.map_or(0, |e| self.end_of_epoch(e).1);
+        self.truncate(its_end.min(mine));
+    }
+
+    fn truncate(&mut self, offset: u64) {
+        if offset < self.end_offset {
+            self.end_offset = offset;
+            self.epochs.retain(|(_, start)| *start < offset);
+        }
+    }
+}
+```
+
+```ruby
+# epochs: [[epoch, offset of its first record], ...], oldest first.
+
+# The last epoch here that isn't newer than the asked one, and where it
+# ended.
+def end_of_epoch(epoch)
+  i = @epochs.rindex { |one, _| one <= epoch }
+  return [nil, 0] unless i
+
+  [@epochs[i][0], @epochs[i + 1]&.last || @end_offset]
+end
+
+def epoch_at(offset)
+  @epochs.reverse_each.find { |_, start| start <= offset }&.first
+end
+
+# The leader, asked by a follower whose log ends at `offset` with a
+# record from `last_epoch`. nil: same history, just send what follows.
+def parted(offset, last_epoch)
+  return if offset <= @end_offset && epoch_at(offset - 1) == last_epoch
+
+  end_of_epoch(last_epoch)
+end
+
+# The follower cuts off what only it has, then asks again.
+def cut(its_epoch, its_end)
+  mine = its_epoch ? end_of_epoch(its_epoch)[1] : 0
+  truncate([its_end, mine].min)
+end
+
+def truncate(offset)
+  return if offset >= @end_offset
+
+  @end_offset = offset
+  @epochs.reject! { |_, start| start >= offset }
+end
+```
+
+</CodeTabs>
+
+All four versions, on two cases:
+
+| Leader's log | Follower's log | Leader's answer | Follower ends at |
+|---|---|---|---:|
+| epoch 4 from 0, epoch 5 from 102 | epoch 4 from 0 to 103 | epoch 4 ended at 102 | 102 |
+| epoch 2 from 0, epoch 5 from 102 | epoch 2 from 0, epoch 4 from 100 to 103 | epoch 2 ended at 102 | 100 |
+
+In the second case the leader has never heard of epoch 4. It answers with the newest one it does know, and the follower cuts back to where *that* ended in its own log, because everything after it is something the leader never had.
+
+Throwing away a record sounds alarming. But broker 1's record 102 was never committed: no consumer saw it, and no producer that asked for `acks: all` was told it's safe. That producer is still waiting, and will send it again to the new leader.
+
+### The leader that was only frozen
+
+Worse than a dead leader is one that hangs for ten seconds and then carries on, still believing it leads. What stops it from confirming records that the new leader doesn't have?
+
+```mermaid
+sequenceDiagram
+    participant P as producer
+    participant B1 as broker 1
+    participant C as controller
+    participant B2 as broker 2
+    Note over B1: frozen
+    C->>C: no heartbeat for 3 s
+    C->>B2: you lead now, epoch 5
+    Note over B1: goes on, and thinks it leads in epoch 4
+    P->>B1: a batch
+    Note over B1: commits only when the others<br/>in sync have it. Nobody asks it.
+    B1->>C: may I drop the others from the list?
+    C-->>B1: no: that's old news, epoch 5 leads elsewhere
+    P->>B2: the same batch
+```
+
+It can't commit anything: the followers fetch from the new leader now, and only the controller can shorten the list of copies in sync. The old leader is harmless without anybody having to stop it.
+
+---
+
+## Consumer groups
+
+A group's members share the partitions, and **a partition never belongs to two members at once**. One broker is the group's coordinator. Members tell it every half second that they live and what they have. When somebody joins, an old member first hears that it must let go of a partition, finishes its work, and says so. Only then does the new one get it. Everyone else keeps reading.
+
+```mermaid
+sequenceDiagram
+    participant A as a (has 0 and 1)
+    participant G as coordinator
+    participant C as c (new)
+    C->>G: I'm here, I have nothing
+    Note over G: plan: partition 1 moves from a to c
+    G-->>C: nothing yet
+    A->>G: I have 0 and 1
+    G-->>A: you may have 0
+    Note over A: finishes its work on 1,<br/>writes down the offset
+    A->>G: I have 0
+    C->>G: I have nothing
+    G-->>C: you may have 1
+```
+
+How far a group has read is itself a record, in a topic called `__offsets` that's copied like any other. When the coordinator dies, the next leader of that partition reads it and goes on. No second storage system needed.
+
+**At least once.** The offset is written down *after* the work. So after a crash, the last few records come again, and what the consumer does has to bear that: a unique key on the record's id, or an update that gives the same result twice. [The payments article](/blog/designing-a-payment-system) is mostly about how to do that when the work is moving money.
+
+More members than partitions means that some wait. The number of partitions is the limit on how many can work in parallel.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| A batch sent twice | producer id and sequence, kept in the log itself |
+| Two brokers that both think they lead | only the controller changes the list, and followers fetch from the new one |
+| Records only the old leader had | epochs show where the logs parted; the old leader cuts |
+| A slow copy | out of the list after 2 s |
+| "All copies" being only one | `min_isr` |
+| A broker that crashes and is back at once | a new process has a new id, and is out of the list until it has caught up |
+| Late or repeated news from the controller | a version number; old news is ignored |
+| Damaged bytes | the checksum, checked by brokers and consumers |
+| Two members on one partition | the old one lets go before the new one gets it |
+| A member that was silent and comes back | its offset is refused: `not_yours` |
+
+---
+
+## When things break
+
+The app's demo runs 4 producers, 3 consumers and 3 brokers for 20 seconds, and breaks something every few seconds. My run:
+
+| Time | What happens |
+|---|---|
+| 3.0 s | broker 3 is killed; back at 5.5 s |
+| 8.0 s | broker 1 is frozen, for longer than its session |
+| 9.0 s | a consumer disappears without a word |
+| 10.0 s | another one joins |
+| 13.0 s | broker 1 goes on, thinking it still leads |
+| 15.0 s | the controller is killed; back at 16.5 s |
+
+| Checked at the end | Result |
+|---|---|
+| records confirmed | 125,420 |
+| every one is where its producer was told | yes |
+| stored twice | none, although producers sent again |
+| each key's records in order | yes |
+| the group processed all of them | yes, 4 of them twice |
+| the three copies, compared byte for byte | the same |
+| longest wait for a confirmation | 5.0 s |
+
+The 4 records processed twice are "at least once" in action: a consumer died after the work and before writing down its offset.
+
+The 5 seconds belong to the frozen broker: 3 seconds until the controller gives up on it, then the producer's own timeout before it asks elsewhere. A shorter session would find the next leader sooner, but would also take a busy broker for a dead one.
+
+| Broken | What happens |
+|---|---|
+| A follower | writes with `acks: all` wait until it's out of the list, 2 to 3 s |
+| A leader | its partitions stand still for about 3 s |
+| Two of three copies | nothing new is committed; reading goes on |
+| The controller | only new leaders and new topics have to wait |
+| A consumer | others take its partitions after 3 s; its last few records come again |
+| All machines lose power at once | the last seconds can be gone, confirmed ones too |
+
+The rules for committing, cutting and joining are written without a network and without a clock. That made the most useful test possible: thousands of random steps of crashes, late answers and old news, run in a second, checking after each step that nothing committed has changed.
+
+What I'd watch: consumer lag (how far each group is behind), partitions with fewer copies in sync than they should have, how often leaders change, and free disk space.
+
+---
+
+## Scaling further
+
+1. **Several controllers.** Real Kafka has a group of three or five that vote (KRaft), a Raft log of its own.
+2. **Compaction:** keep only the last record of each key. `__offsets` needs it; in my version it only grows.
+3. **Transactions,** for "read, compute, write" exactly once between topics.
+4. **`sendfile`:** Kafka lets the kernel move bytes from the disk to the network without passing through the program. That's only possible because the bytes are the same all the way.
+5. **Moving partitions** to a new broker. In my version, copies stay where they were made.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| A log, not a queue | many readers, and reading again | no "this one record is done", no priorities |
+| Order only within a partition | partitions work in parallel | the key must be chosen well; one hot key is one hot partition |
+| All in sync, not a majority | the data survives 2 failures with 3 copies | the slowest copy in sync decides how long a write takes |
+| No `fsync` per batch | speed | trust that several machines don't fail in the same second |
+| Consumers ask | everybody reads at their own speed | a question that waits, instead of a push |
+| The offset after the work | nothing is skipped | some records come twice |
+
+---
+
+## Questions you might get
+
+**When Kafka, and when RabbitMQ or SQS?** Kafka, when several systems need the same events, or need them again later. A queue, when one worker should do each task, with retries and delays for single messages.
+
+**How many partitions?** As many as the consumers you'll need at peak, plus some room. Adding more later is possible, but then a key can land in another partition, and its order is lost at that moment.
+
+**A consumer is slow. What do you do?** Look at the lag. Add members, up to the number of partitions. Then work in parallel by key inside the consumer. Then add partitions.
+
+**One record crashes the consumer every time?** Write it to another topic, a "dead letter" topic, and go on. Kafka won't skip it for you.
+
+**Is exactly once possible?** Between topics, yes, with transactions. To the outside world, only together with it: store the offset in the same transaction as the result, or make the work safe to repeat.
+
+---
+
+## Looking back
+
+A log really is the simplest data structure there is, and the file handling was the least interesting part of building this. What took the thought was one word: *committed*. Once it's clear who has to have a record before anybody is told about it, the rest follows from it: who may become the next leader, what a returning broker has to throw away, and what a consumer is allowed to see.
+
+[The key-value store](/blog/designing-a-key-value-store) in this series makes the opposite choice: no leader, both versions kept, conflicts sorted out later. That works for shopping carts. A log can't do that, because its whole point is one order that everybody agrees on. So somebody has to lead, and most of the work is in what happens when they stop.
