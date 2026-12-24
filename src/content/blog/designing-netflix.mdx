@@ -1,0 +1,860 @@
+---
+title: "Designing Netflix: Fill the Caches Before Anyone Asks"
+excerpt: "YouTube caches what people asked for. Netflix knows its catalog in advance, so it puts films in caches inside internet providers' networks at night, steers every player to the right one, and lets the player switch caches mid-film. With a simulation where the classic CDN served more from its caches, and still lost on the night a new series came out."
+publishedAt: 2026-12-25T05:00:00Z
+readingTime: 19
+tags: ["system-design", "cdn", "video", "caching"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Netflix and YouTube both send video to people, and from far away they look like the same system. Up close they're almost opposites.
+
+On YouTube, anybody uploads anything at any moment, and most videos are watched by few people. The catalog is enormous and unpredictable, so the only sensible cache is one that keeps whatever people just asked for. Netflix has a few thousand titles, chosen months in advance, watched by a huge audience every evening. It knows tonight's most-watched films before tonight. So instead of caching what was asked for, it can store what *will* be asked for, during the night, when the networks are empty.
+
+That changes the design around it. Caches sit inside the internet providers' own networks. A steering service tells each player which cache to use. And the player itself becomes part of the system: it picks the quality piece by piece, and moves to another cache in the middle of a film when one dies.
+
+I built a small version: a website with profiles and rows, real HLS video in the browser, six caches in two regions, an origin, and a control plane. The uploading and encoding side is in [the YouTube article](/blog/designing-youtube); this one is about delivery. I expected to show that filling caches at night beats a classic CDN. The simulation said something more interesting.
+
+**The short version:** films are copied at night to caches ("edges") inside providers' networks, the popular ones to every edge, the rest spread out. When somebody presses play, the playlist lists every edge, and the player asks the control plane every 3 seconds which one to use: near, holding the film, not too busy. The player picks the quality from how many seconds it has in reserve. If the control plane dies, everybody already watching goes on; if an edge dies, the buffer hides the switch. A classic CDN actually served *more* from its caches in my simulation, but on the evening a new series came out, it stalled 179 times where the night-filled caches stalled 5.
+
+The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the tests. The Go, TypeScript and Rust tabs are translations, and all four give the same output on the same inputs. The app keeps no database, but "continue watching" has a natural home in one, so the SQL tab shows that part as a Postgres table, run against Postgres.
+
+---
+
+## What it has to do
+
+- A home page per profile, in rows: continue watching, trending in your region, because you watched, popular by genre.
+- Search, and a page for every title.
+- Play in the quality the connection can carry.
+- Continue where you stopped, on any device.
+- Release a new series at a fixed moment, everywhere at once.
+
+And how well:
+
+- **The picture starts quickly and doesn't stop.** Everything else is secondary.
+- **A cache may die mid-film without anyone noticing.**
+- **The origin, far away and expensive, sends as little as possible.**
+- **Watching goes on when the website is down.**
+
+Left out: uploading and encoding (that's YouTube's article), sign-in, payment, and copy protection.
+
+---
+
+## The numbers
+
+100 million viewers a day, 2 hours each, at 4 Mbit/s on average:
+
+| | Calculation | Result |
+|---|---|---:|
+| Video | 100M × 7,200 s × 4 Mbit/s | ~360 PB a day |
+| On average | | ~33 Tbit/s |
+| In the evening | perhaps 3× the average | ~100 Tbit/s |
+| Cache servers | at ~100 Gbit/s each | at least 1,000, better 2,000 |
+| The catalog | 10,000 titles × 5 GB in all qualities | ~50 TB |
+| "Where I stopped" | 25M watching, a report every 10 s | ~2.5M writes a second |
+| Steering | 25M watching, asking every few minutes | ~80,000 a second |
+
+What follows:
+
+- **No single place can send 100 Tbit/s.** The servers have to stand where the viewers are: inside the providers' networks. Netflix's own version of this is called Open Connect.
+- **Every percent served from a cache matters.** At 95%, the origin still sends 5 Tbit/s.
+- **The catalog is small and known; the audience is huge.** 50 TB fits a good part of it on one big cache server. That's what makes filling caches in advance possible at all.
+- **The website is a small system next to a gigantic one.** Home pages and searches are a rounding error next to the video.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    P[player] -- "home, play;<br/>every 3 s: where should I be?" --> C[control plane]
+    P -- "video files" --> E["edges in the region<br/>jakarta-1, jakarta-2, jakarta-3"]
+    C -- "every 0.5 s: what do you hold?<br/>at night: hold these titles" --> E
+    O["origin: everything,<br/>far away"] -- "copy at night, once" --> E
+    O -. "last resort" .-> P
+```
+
+The system splits into two halves that need each other surprisingly little:
+
+| | Control plane | Data plane (edges) |
+|---|---|---|
+| Does | home pages, search, steering, bookmarks, tonight's plan | sends files |
+| Traffic | small answers | nearly all of it |
+| If it dies | nobody can *start* a film; everybody watching goes on | players move to the next edge |
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Edge | holds titles, sends files, reports what it holds and how busy it is | its players switch to the next edge on their list |
+| Origin | holds everything | tonight's filling stops; edges still play what they hold |
+| Control plane | rows, search, steering, bookmarks, plans | no new plays; current ones continue |
+| Player | picks quality and edge, piece by piece | — |
+
+Pressing play, and losing an edge in the middle:
+
+```mermaid
+sequenceDiagram
+    participant P as player
+    participant C as control plane
+    participant E1 as edge jakarta-1
+    participant E2 as edge jakarta-2
+    P->>C: play t017, I'm in Jakarta
+    C-->>P: continue at 12:40, and this playlist
+    Note over P: every quality listed once per edge
+    P->>E1: files 190, 191, 192 …
+    loop every 3 s
+        P->>C: I'm at jakarta-1. Where should I be?
+        C-->>P: stay
+    end
+    E1--xP: dead
+    Note over P: 20 s in the buffer: the picture goes on
+    P->>E2: file 193
+    C--xE1: no report for 3 s: off the list
+```
+
+---
+
+## The API
+
+The site:
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/home?profile=ana&region=jakarta` | the rows |
+| GET | `/api/search?q=silent` | |
+| GET | `/api/play/t017` | where to continue, and the playlist's address |
+| GET | `/api/master/t017.m3u8` | the playlist: 5 qualities × each edge |
+| GET | `/api/steer/t017.json` | where to be now (HLS content steering) |
+| POST | `/api/progress` | `{profile, title, position, at, device}`, every few seconds |
+
+An edge:
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/hls/t017/1400/index.m3u8`, `/hls/t017/1400/3.ts` | for players |
+| GET | `/status` | for the control plane: what I hold, how busy I am |
+| POST | `/fill` | tonight, hold these; copy them from there |
+| GET | `/copy/t017` | for other edges |
+
+The steering answer is a tiny piece of JSON from the HLS standard, called content steering:
+
+```text
+GET /api/steer/t017.json?region=jakarta&_HLS_pathway=jakarta-1
+{"VERSION": 1, "TTL": 3,
+ "PATHWAY-PRIORITY": ["jakarta-1", "jakarta-2", "medan-1", "origin"]}
+```
+
+The player sends where it is now (`_HLS_pathway`), and gets an ordered list back. `TTL` says when to ask again. A `403` on play means the title exists, and isn't out yet.
+
+---
+
+## The data model
+
+Surprisingly little has to survive:
+
+| What | Where | How |
+|---|---|---|
+| Where each profile stopped | a journal on disk | profile, title, position, time, device; the newest time wins |
+| "The new series is out" | a file that exists or doesn't | |
+| What an edge holds | `titles.json` on the edge | written to a new file, then renamed |
+| Recent plays, edge status | memory | rebuilt within seconds after a restart |
+| The catalog | code | in production, a database with a big cache in front |
+
+```mermaid
+erDiagram
+    PROFILE ||--o{ BOOKMARK : has
+    TITLE ||--o{ BOOKMARK : "stopped at"
+    TITLE ||--|{ FILE : "5 qualities × pieces"
+    EDGE }o--o{ TITLE : "holds tonight"
+    REGION ||--|{ EDGE : has
+    BOOKMARK {
+        float position "seconds"
+        float at "the device's clock, never later than now"
+        string device "decides ties"
+    }
+    EDGE {
+        int capacity
+        int link_kbps
+        float load "demand / link"
+    }
+```
+
+Bookmarks are the interesting table: millions of writes a second, always read by profile, and the newest wins. That's the shape Cassandra was built for: partition by profile, cluster by title. Even a crashed edge's `titles.json` matters: written to a new file and renamed into place, it survives `kill -9`, and the edge comes back with all 16 titles without copying anything.
+
+---
+
+## Filling at night, compared with a classic CDN
+
+This was meant to be the easy win. A simulation runs an evening: 12 new viewers a second, about 550 watching at once, two regions with three edges each, an origin. Viewers pick titles by a realistic popularity curve (a few titles are very popular, most are not). Each way of filling caches runs the same evening. The app's README records seeds 1 and 2; I ran seed 3:
+
+| Seed 3 | Served from edges | Origin, mean | Origin, peak | Busiest edge |
+|---|---:|---:|---:|---:|
+| classic CDN, warm | 88.9% | 84 Mbps | 132 Mbps | 144% |
+| classic CDN, cold start | 82.1% | 129 Mbps | 369 Mbps | 142% |
+| night: the same titles on every edge | 70.5% | 224 Mbps | 292 Mbps | 95% |
+| night: popular everywhere, the rest spread | 76.7% | 177 Mbps | 234 Mbps | 91% |
+
+**The classic CDN served more from its caches.** A classic cache keeps exactly the files people watch: the qualities they actually play, the first episodes they actually start. The night plan stores whole titles in all five qualities, most of which nobody plays. Netflix plans by *file*, not by title, for this reason; my version plans by title, which is simpler, and pays for it.
+
+So what does filling at night buy? Three things the table hides:
+
+- **The copying happens when the links are idle,** at 4 am, instead of competing with viewers at 8 pm.
+- **There's no cold start.** Compare the classic CDN's cold peak, 369 Mbps, with its warm one.
+- **Steering can choose by load,** because it knows which edges hold what. A classic CDN sends each title to the edge its hash picks, wherever that edge's load is. The last column is the cost: its busiest edge had 144% of what its link can carry. The night-filled ones stayed under 100%.
+
+And spreading the less popular titles across a region's edges, instead of every edge holding the same top titles, took about a fifth off the origin's load, for nothing.
+
+### The night a new series comes out
+
+Now the evening that matters: 300 viewers in each region start a new series within 5 seconds.
+
+| Seed 3 | Origin at that moment | Stalls | Start, 90th percentile |
+|---|---:|---:|---:|
+| classic CDN, every miss goes to the origin | 431 Mbps | 594 | 1.25 s |
+| classic CDN, one request fetches, the others wait | 96 Mbps | 179 | 1.0 s |
+| night: the same titles everywhere | 186 Mbps | 0 | 0.75 s |
+| night: popular everywhere, the rest spread | 152 Mbps | 5 | 0.75 s |
+
+```mermaid
+flowchart LR
+    subgraph classic [Classic CDN at 8 pm]
+        direction TB
+        A1[600 players press play] --> A2[edges: miss]
+        A2 --> A3[origin: the same files,<br/>hundreds of times]
+    end
+    subgraph night [Filled the night before]
+        direction TB
+        B1[600 players press play] --> B2[edges: already there]
+        B2 --> B3[origin: nothing<br/>for the new series]
+    end
+```
+
+With the night plan, the origin's traffic in that moment is for *other* titles; the new series costs it nothing. The edges held it since the night before, and only the control plane knew it wasn't allowed to play yet. At 8 pm, the only thing that changes is a flag. That's the best kind of launch: nothing happens.
+
+The classic CDN without request coalescing shows the classic failure: hundreds of players miss at once, and every miss becomes its own request to the origin, a **thundering herd**. Coalescing (one request fetches, the rest wait for it) cuts the origin's load by four, but the waiting still shows up as stalls.
+
+---
+
+## Steering
+
+The playlist lists every quality once per edge. The player plays from the first edge on its priority list, and asks the control plane every 3 seconds for a new list. Because the list is in the player, a dead control plane stops nobody who's already watching: the player keeps the last list it got.
+
+The control plane builds the list from what edges report every half second. An edge that hasn't reported for 3 seconds is treated as gone. Among the edges that hold the title, calm ones come before busy ones (above 85% of their link), near ones before far ones, and the origin, which has everything but costs the most, comes last.
+
+<CodeTabs>
+
+```go
+const (
+	busy   = 0.85 // of an edge's link
+	silent = 3.0  // seconds without a report: treated as gone
+)
+
+// Sources says where a player should fetch a title, best first. The
+// origin has everything but costs the most, so it is always last. A
+// player already somewhere calm and near stays there.
+func (s *Steering) Sources(title, region, current string) []string {
+	var calm, busyOnes []string
+	for _, name := range s.names { // sorted
+		r, ok := s.reports[name]
+		if !ok || s.now()-r.at > silent || !r.titles[title] {
+			continue
+		}
+		if r.load < busy {
+			calm = append(calm, name)
+		} else {
+			busyOnes = append(busyOnes, name)
+		}
+	}
+	near := func(name string) int {
+		switch {
+		case s.regions[name] != region:
+			return 2
+		case name == current:
+			return 0
+		}
+		return 1
+	}
+	sort.SliceStable(calm, func(i, j int) bool {
+		a, b := calm[i], calm[j]
+		if near(a) != near(b) {
+			return near(a) < near(b)
+		}
+		return s.reports[a].load < s.reports[b].load
+	})
+	sort.SliceStable(busyOnes, func(i, j int) bool {
+		return s.reports[busyOnes[i]].load < s.reports[busyOnes[j]].load
+	})
+	return append(append(calm, busyOnes...), "origin")
+}
+```
+
+```ts
+const BUSY = 0.85  // of an edge's link
+const SILENT = 3.0 // seconds without a report: treated as gone
+
+// Where a player should fetch a title, best first. The origin has
+// everything but costs the most, so it is always last. A player that
+// is already somewhere calm and near stays there.
+export function sources(
+  s: Steering, title: string, region: string, current?: string,
+): string[] {
+  const holders = s.names.filter((name) => {
+    const r = s.reports.get(name)
+    return r && s.now() - r.at <= SILENT && r.titles.has(title)
+  })
+  const load = (name: string) => s.reports.get(name)!.load
+  const near = (name: string) =>
+    s.regions.get(name) !== region ? 2 : name === current ? 0 : 1
+  const calm = holders.filter((n) => load(n) < BUSY)
+    .sort((a, b) => near(a) - near(b) || load(a) - load(b))
+  const busy = holders.filter((n) => load(n) >= BUSY)
+    .sort((a, b) => load(a) - load(b))
+  return [...calm, ...busy, 'origin']
+}
+```
+
+```rust
+const BUSY: f64 = 0.85; // of an edge's link
+const SILENT: f64 = 3.0; // seconds without a report: treated as gone
+
+impl Steering {
+    /// Where a player should fetch a title, best first. The origin has
+    /// everything but costs the most, so it is always last. A player
+    /// already somewhere calm and near stays there.
+    pub fn sources(&self, title: &str, region: &str, current: Option<&str>)
+        -> Vec<String> {
+        let now = (self.now)();
+        let holders = self.names.iter().filter(|name| {
+            self.reports.get(*name).is_some_and(|r| {
+                now - r.at <= SILENT && r.titles.contains(title)
+            })
+        });
+        let load = |name: &str| self.reports[name].load;
+        let near = |name: &str| match () {
+            _ if self.regions[name] != region => 2,
+            _ if Some(name) == current => 0,
+            _ => 1,
+        };
+        let (mut calm, mut busy): (Vec<&String>, Vec<&String>) =
+            holders.partition(|name| load(name) < BUSY);
+        calm.sort_by(|a, b| {
+            (near(a), load(a)).partial_cmp(&(near(b), load(b))).unwrap()
+        });
+        busy.sort_by(|a, b| load(a).total_cmp(&load(b)));
+        calm.into_iter()
+            .chain(busy)
+            .cloned()
+            .chain(["origin".to_string()])
+            .collect()
+    }
+}
+```
+
+```ruby
+BUSY = 0.85   # of an edge's link
+SILENT = 3.0  # seconds without a report: treated as gone
+
+# Where a player should fetch a title, best first. The origin has
+# everything but costs the most, so it is always last. A player that
+# is already somewhere calm and near stays there.
+def sources(title, region, current: nil)
+  holders = up.select { |name| @reports[name].titles.include?(title) }
+  calm, busy = holders.partition { |name| load(name) < BUSY }
+  near = lambda do |name|
+    next 2 unless @regions[name] == region
+
+    name == current ? 0 : 1
+  end
+  calm.sort_by { |name| [near.(name), load(name), name] } +
+    busy.sort_by { |name| [load(name), name] } +
+    ["origin"]
+end
+
+def up = @regions.keys.select { |name| up?(name) }
+def up?(name) = (r = @reports[name]) && @clock.() - r.at <= SILENT
+```
+
+</CodeTabs>
+
+With jakarta-2 at 40% load and jakarta-1 at 50%, all four versions print:
+
+```text
+new player in Jakarta:        jakarta-2 jakarta-1 medan-1 medan-2 origin
+already on jakarta-1:         jakarta-1 jakarta-2 medan-1 medan-2 origin
+jakarta-2 silent for 4 s:     jakarta-1 medan-1 medan-2 origin
+a title no edge holds yet:    origin
+```
+
+Medan-2 is listed after medan-1 although both are far, because it's busy (90%).
+
+Three lessons are baked into those lines:
+
+- **Let players stay.** Two edges with nearly the same load take turns being the calmer one, and without the `current` rule every player would move every few seconds. So the player says where it is, and stays while that edge is fine.
+- **List every edge, even ones that don't hold the title yet.** Steering can only reorder the edges in the playlist. In an early version, viewers who started while the edges were still empty got a playlist with only the origin, and stayed there for the whole film, at four times what the origin could send, with six idle edges beside it. Now every edge is in the playlist from the start, and steering moves players over as soon as an edge has the film.
+- **Asking where to go isn't playing.** The pretend viewers first asked for a new list through the "play" endpoint, which counted as a new play each time and pushed that title up the "trending" row.
+
+### Where an edge is
+
+Geography is a poor guide. Which edge is "near" depends on which provider a viewer uses, not on the map: a cache inside one provider's network is far, in network terms, for the customers of another. A real system starts from the viewer's network, and Netflix's caches sit inside the providers precisely so that the traffic never leaves the provider's network. The provider likes that too.
+
+---
+
+## The player picks the quality
+
+The player doesn't pick a quality from a bandwidth guess. It looks at how many seconds of video it has in reserve:
+
+- under 6 seconds: the lowest quality, to refill quickly;
+- over 20 seconds: the best the connection has shown it can carry;
+- in between: one step up the ladder for every few seconds.
+
+This is the buffer-based approach Netflix published (called BBA). The buffer says more than a speed measurement does, because it already includes everything that happened: slow files, fast files, pauses. And it's calm: the quality doesn't jump with every measurement.
+
+```mermaid
+flowchart LR
+    A["buffer under 6 s"] --> L["150 kbit/s:<br/>refill first"]
+    B["6 to 20 s"] --> M["a step up for<br/>every 3.5 s"]
+    C["over 20 s"] --> H["the best the link<br/>has carried, with 10% margin"]
+```
+
+<CodeTabs>
+
+```go
+var ladder = []int{150, 400, 800, 1400, 2400} // kbit/s
+
+const (
+	reservoir = 6.0  // seconds in the buffer: below this, the lowest
+	cushion   = 20.0 // above this, the best the link has shown
+	segment   = 4.0  // seconds of video in one file
+)
+
+type Player struct {
+	buffer float64 // seconds of video fetched but not yet shown
+	kbps   float64 // what the link has carried; 0 = nothing yet
+}
+
+func (p *Player) Bitrate() int {
+	if p.buffer < reservoir {
+		return ladder[0]
+	}
+	// What the link has carried so far, with a 10% margin.
+	reachable := ladder[0]
+	for _, rate := range ladder {
+		if p.kbps == 0 || float64(rate) <= p.kbps*0.9 {
+			reachable = rate
+		}
+	}
+	// In between: a step up the ladder for every few seconds of buffer.
+	step := int((p.buffer - reservoir) / (cushion - reservoir) *
+		float64(len(ladder)-1))
+	step = min(max(step, 0), len(ladder)-1)
+	return min(ladder[step], reachable)
+}
+
+// Fetched records one file. A moving average, so one slow file doesn't
+// throw the picture down to the lowest quality.
+func (p *Player) Fetched(bitrate int, seconds float64) {
+	kbps := float64(bitrate) * segment / max(seconds, 1e-3)
+	if p.kbps == 0 {
+		p.kbps = kbps
+	} else {
+		p.kbps = 0.7*p.kbps + 0.3*kbps
+	}
+	p.buffer += segment
+}
+```
+
+```ts
+const LADDER = [150, 400, 800, 1400, 2400] // kbit/s
+const RESERVOIR = 6 // seconds in the buffer: below this, the lowest
+const CUSHION = 20  // above this, the best the link has shown
+const SEGMENT = 4   // seconds of video in one file
+
+export class Player {
+  buffer = 0 // seconds of video fetched but not yet shown
+  kbps: number | null = null // what the link has carried so far
+
+  bitrate(): number {
+    if (this.buffer < RESERVOIR) return LADDER[0]
+    // What the link has carried so far, with a 10% margin.
+    const reachable = LADDER.filter(
+      (rate) => this.kbps === null || rate <= this.kbps * 0.9)
+    const best = reachable.at(-1) ?? LADDER[0]
+    // In between: a step up the ladder for every few seconds of buffer.
+    const step = Math.floor((this.buffer - RESERVOIR) /
+      (CUSHION - RESERVOIR) * (LADDER.length - 1))
+    const clamped = Math.min(Math.max(step, 0), LADDER.length - 1)
+    return Math.min(LADDER[clamped], best)
+  }
+
+  // A moving average, so one slow file doesn't throw the picture down.
+  fetched(bitrate: number, seconds: number): void {
+    const kbps = bitrate * SEGMENT / Math.max(seconds, 1e-3)
+    this.kbps = this.kbps === null ? kbps : 0.7 * this.kbps + 0.3 * kbps
+    this.buffer += SEGMENT
+  }
+}
+```
+
+```rust
+const LADDER: [u32; 5] = [150, 400, 800, 1400, 2400]; // kbit/s
+const RESERVOIR: f64 = 6.0; // seconds in the buffer: below, the lowest
+const CUSHION: f64 = 20.0; // above, the best the link has shown
+const SEGMENT: f64 = 4.0; // seconds of video in one file
+
+pub struct Player {
+    buffer: f64,       // seconds fetched but not yet shown
+    kbps: Option<f64>, // what the link has carried so far
+}
+
+impl Player {
+    pub fn bitrate(&self) -> u32 {
+        if self.buffer < RESERVOIR {
+            return LADDER[0];
+        }
+        // What the link has carried so far, with a 10% margin.
+        let reachable = LADDER
+            .iter()
+            .copied()
+            .filter(|&rate| self.kbps.is_none_or(|k| rate as f64 <= k * 0.9))
+            .last()
+            .unwrap_or(LADDER[0]);
+        // In between: a step up the ladder for every few seconds.
+        let step = ((self.buffer - RESERVOIR) / (CUSHION - RESERVOIR)
+            * (LADDER.len() - 1) as f64)
+            .floor()
+            .clamp(0.0, (LADDER.len() - 1) as f64) as usize;
+        LADDER[step].min(reachable)
+    }
+
+    /// A moving average, so one slow file doesn't throw the picture down.
+    pub fn fetched(&mut self, bitrate: u32, seconds: f64) {
+        let kbps = bitrate as f64 * SEGMENT / seconds.max(1e-3);
+        self.kbps = Some(match self.kbps {
+            Some(k) => 0.7 * k + 0.3 * kbps,
+            None => kbps,
+        });
+        self.buffer += SEGMENT;
+    }
+}
+```
+
+```ruby
+LADDER = [150, 400, 800, 1400, 2400].freeze # kbit/s
+RESERVOIR = 6 # seconds in the buffer: below this, the lowest
+CUSHION = 20  # above this, the best the link has shown it can carry
+
+def bitrate
+  return LADDER.first if @buffer < RESERVOIR
+
+  # What the link has carried so far, with a 10% margin.
+  reachable = LADDER.select { |rate| @kbps.nil? || rate <= @kbps * 0.9 }
+  reachable = [LADDER.first] if reachable.empty?
+  # In between: a step up the ladder for every few seconds of buffer.
+  step = ((@buffer - RESERVOIR) / (CUSHION - RESERVOIR) * (LADDER.size - 1))
+         .floor.clamp(0, LADDER.size - 1)
+  [LADDER[step], reachable.last].min
+end
+
+# After each file: how fast was it? A moving average, so one slow
+# file doesn't throw the picture down to 150.
+def fetched(bitrate, seconds)
+  kbps = bitrate * SEGMENT / [seconds, 1e-3].max
+  @kbps = @kbps ? (0.7 * @kbps) + (0.3 * kbps) : kbps
+  @buffer += SEGMENT
+end
+```
+
+</CodeTabs>
+
+The same inputs in all four versions:
+
+| Buffer (s) | 2 | 6 | 10 | 13 | 17 | 20 | 25 | 25, link 1,000 | 13, link 500 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Quality (kbit/s) | 150 | 150 | 400 | 800 | 1,400 | 2,400 | 2,400 | 800 | 400 |
+
+A full buffer is also what hides a dead edge. In the app's demo, nobody stalled when an edge was killed. In the browser, an edge taken down with 6.7 seconds in the buffer caused one stall of about a second; another time, with 5.4 seconds, none. The buffer is the system's shock absorber.
+
+One more lesson from the player: **give up quickly, and once.** Ruby's HTTP client silently repeats a GET that timed out, so a 2-second limit really waited 4 seconds for an edge that was already dead. Every second spent waiting on a dead edge comes out of the buffer.
+
+---
+
+## "Continue watching" with clocks that disagree
+
+Phones report where they are every few seconds. A phone that loses its connection for an hour sends its old reports when it's back, after the TV has reported newer ones. So the last report to *arrive* isn't the newest. The newest by the *device's* clock wins.
+
+Then the other problem appears: a device whose clock runs a day ahead would win for a whole day. So no report counts as newer than "now" on the server. And when two reports carry the same time, the larger device name wins, an arbitrary rule whose only job is that every copy of the data, in every region, picks the same winner.
+
+```mermaid
+sequenceDiagram
+    participant Ph as phone (offline)
+    participant TV as TV
+    participant S as server
+    Ph->>Ph: 20:00:01, at 6:40
+    TV->>S: 20:00:10, at 12:40
+    S->>S: newest so far: keep 12:40
+    Ph->>S: back online: 20:00:01, at 6:40
+    S->>S: older than 20:00:10: ignore
+    Note over S: "continue at 12:40"
+```
+
+<CodeTabs>
+
+```go
+type Mark struct {
+	Position float64
+	At       float64 // the player's clock, never later than now
+	Device   string  // decides when two times are equal
+}
+
+// Newer says whether m should replace old. Ties on time go to the larger
+// device name, so every copy of this data, in every region, agrees.
+func (m Mark) Newer(old *Mark) bool {
+	if old == nil || m.At != old.At {
+		return old == nil || m.At > old.At
+	}
+	return m.Device > old.Device
+}
+
+// Save keeps the newest position. An old message that arrives late
+// changes nothing; a clock that runs a day ahead counts as "now".
+func (b *Bookmarks) Save(key string, m Mark, now float64) bool {
+	m.At = min(m.At, now)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !m.Newer(b.marks[key]) {
+		return false
+	}
+	b.marks[key] = &m // the app writes it to its journal first
+	return true
+}
+```
+
+```ts
+interface Mark {
+  position: number
+  at: number     // the player's clock, never later than now
+  device: string // decides when two times are equal
+}
+
+// Ties on time go to the larger device name, so every copy of this
+// data, in every region, agrees.
+function newer(mark: Mark, old: Mark | undefined): boolean {
+  if (!old) return true
+  if (mark.at !== old.at) return mark.at > old.at
+  return mark.device > old.device
+}
+
+// Keeps the newest position. An old message that arrives late changes
+// nothing; a clock that runs a day ahead counts as "now".
+export function save(
+  marks: Map<string, Mark>, key: string, mark: Mark, now: number,
+): boolean {
+  const clamped = { ...mark, at: Math.min(mark.at, now) }
+  if (!newer(clamped, marks.get(key))) return false
+  marks.set(key, clamped) // the app writes it to its journal first
+  return true
+}
+```
+
+```rust
+#[derive(Clone)]
+pub struct Mark {
+    pub position: f64,
+    pub at: f64,        // the player's clock, never later than now
+    pub device: String, // decides when two times are equal
+}
+
+impl Mark {
+    /// Ties on time go to the larger device name, so every copy of this
+    /// data, in every region, agrees.
+    fn newer_than(&self, old: Option<&Mark>) -> bool {
+        old.is_none_or(|old| {
+            (self.at, &self.device).partial_cmp(&(old.at, &old.device))
+                == Some(Ordering::Greater)
+        })
+    }
+}
+
+/// Keeps the newest position. An old message that arrives late changes
+/// nothing; a clock that runs a day ahead counts as "now".
+pub fn save(marks: &mut HashMap<String, Mark>, key: &str, mut mark: Mark,
+            now: f64) -> bool {
+    mark.at = mark.at.min(now);
+    if !mark.newer_than(marks.get(key)) {
+        return false;
+    }
+    marks.insert(key.to_string(), mark); // the app journals it first
+    true
+}
+```
+
+```ruby
+# Phones send where they are every few seconds, and an old message may
+# arrive after a new one. So the newest by the player's own clock wins,
+# not the last to arrive.
+def save(profile, title, position, at:, device:)
+  record = { "profile" => profile, "title" => title, "position" => position,
+             "at" => [at, Flix.clock].min, # a clock a day ahead: "now"
+             "device" => device }
+  return false unless @lock.synchronize { newer?(record) }
+
+  @journal.wait(@journal.append(record)) # on disk before anyone is told
+  apply(record) # checks again: of two saves at once, the newer wins
+  true
+end
+
+# Ties on time go to the larger device name, so every copy of this data,
+# in every region, picks the same one.
+def newer?(record)
+  old = @marks[record["profile"]][record["title"]]
+  old.nil? ||
+    ([record["at"], record["device"]] <=> [old["at"], old["device"]])
+      .positive?
+end
+```
+
+```sql
+-- If "continue watching" lived in Postgres. (The app keeps a journal
+-- on disk; at Netflix's size it's a store like Cassandra.)
+CREATE TABLE bookmarks (
+  profile   text   NOT NULL,
+  title     text   NOT NULL,
+  position  real   NOT NULL,
+  at        timestamptz NOT NULL,  -- the player's clock
+  device    text   NOT NULL,       -- decides when times are equal
+  PRIMARY KEY (profile, title)
+);
+
+-- Newest by the player's clock wins, whatever order messages arrive in.
+-- A clock that runs ahead counts as now.
+INSERT INTO bookmarks (profile, title, position, at, device)
+VALUES ('ana', 't017', 760.0,
+        least('2026-12-24 20:00:10+07'::timestamptz, now()), 'tv')
+ON CONFLICT (profile, title) DO UPDATE
+SET position = excluded.position, at = excluded.at,
+    device = excluded.device
+WHERE (excluded.at, excluded.device) > (bookmarks.at, bookmarks.device);
+
+-- The phone's message from earlier arrives now: 0 rows change.
+INSERT INTO bookmarks (profile, title, position, at, device)
+VALUES ('ana', 't017', 400.0, '2026-12-24 20:00:01+07', 'phone')
+ON CONFLICT (profile, title) DO UPDATE
+SET position = excluded.position, at = excluded.at,
+    device = excluded.device
+WHERE (excluded.at, excluded.device) > (bookmarks.at, bookmarks.device);
+
+SELECT position, device FROM bookmarks WHERE profile = 'ana';
+```
+
+</CodeTabs>
+
+The SQL version does the same in one statement: the row-comparison in `WHERE` only lets a newer `(at, device)` through, and `least(…, now())` clamps a clock that runs ahead. The phone's late message changes 0 rows.
+
+"Newest wins" is a **last-writer-wins** register. It's the simplest way to merge copies of data that were changed in different places, and it fits here because losing a few seconds of progress hurts nobody. It wouldn't fit a bank balance.
+
+---
+
+## The plan for the night
+
+What will each region watch tomorrow? Half of the guess is what the catalog expects; half is what was played lately. A new series gets a big share in advance. Then the edges are filled:
+
+| Title | Share of the region's plays | Goes to |
+|---|---|---|
+| the new series | ~30% | every edge in the region |
+| the most watched | 2% or more each | every edge in the region |
+| the others | less | one edge in the region, chosen by hash |
+| no room left | | stays at the origin |
+
+Edges copy from each other first, and from the origin only when nobody near has a title. So a title crosses the ocean once, not six times.
+
+```mermaid
+flowchart LR
+    O[origin] -- "once" --> J1[jakarta-1]
+    J1 -- "neighbour copy" --> J2[jakarta-2]
+    J1 -- "neighbour copy" --> J3[jakarta-3]
+```
+
+**A bug worth knowing.** An edge given more titles than fit copied the first title that had no room, couldn't store it, noticed it was missing, and copied it again. Forever. A loop that runs "until what I want equals what I hold" needs an answer for "that will never happen". Now a title without room waits for the next plan.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| An edge dies mid-film | the player takes the next edge on its list; the buffer hides it |
+| An edge hangs | a short timeout; after 3 s without a report, no new players are sent there |
+| A dead edge's timeout repeated silently | one attempt, then the next edge |
+| Players flapping between two equally busy edges | the player says where it is, and stays while it's fine |
+| Viewers stuck at the origin | every edge in the playlist from the start |
+| A late "continue watching" report | the newest by the device's clock wins |
+| A device clock a day ahead | no report is newer than now |
+| Two reports with the same time | the larger device name, so every copy agrees |
+| The new series leaking early | edges hold it, but play needs the control plane's flag |
+| A plan that doesn't fit | titles without room wait for the next plan |
+| An edge restarted | `titles.json`, written new and renamed: back with everything |
+
+---
+
+## When things break
+
+| Broken | What happens |
+|---|---|
+| An edge | players take the next edge; the buffer hides it |
+| All edges of a region | other regions' edges, then the origin: more expensive, maybe a lower quality |
+| The control plane | everybody watching goes on; nobody can start a film |
+| The origin | everything the edges hold still plays; no filling tonight |
+| A phone offline for an hour | its old position arrives late, and loses to the newer one |
+| An edge's disk is full | what fits is held; the rest waits for the next plan |
+
+From the app's demo, run twice when it was built: 36 viewers for 60 seconds on six edges, while the new series came out, one edge was killed, one was frozen for 8 seconds, and then the control plane was killed. In both runs, 80 plays, none stalled; 83% served from edges; first picture in 0.29 s at the median and 0.7 s for 9 in 10; the new series cost the origin nothing; and every profile's position was still known after the control plane died.
+
+What I'd watch: time to first picture, how often and how long playback stops, the average quality, and the share served from edges. Not CPU. The viewer's experience is the metric.
+
+---
+
+## Scaling further
+
+1. **Plan by file, not by title.** Keep the qualities and episodes people actually play. That closes most of the gap to the classic cache.
+2. **Several control planes in several regions,** with bookmarks copied between them. "Newest wins" means the order of arrival doesn't matter, which is exactly what makes that copying easy.
+3. **Steer from real network data:** which provider a viewer is on, and the measured routes, not the map.
+4. **Precompute home pages.** They're opened far more often than they change.
+5. **Test changes on 1% of viewers,** a new quality ladder or player logic, and compare how often the picture stops.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Fill at night | copying on idle links, no cold start, steering by load | room for files nobody plays; a warm classic cache serves more |
+| Whole titles | simple to plan and steer | worse than planning by file |
+| Steer by load | no edge drowns | the control plane must know every edge's state |
+| The player decides | playback survives a dead control plane | old players on old TVs can't be fixed quickly |
+| Quality by buffer | calm, few stalls | starts in low quality |
+| Newest clock wins | no server has to order the reports | a wrong clock can cost a few seconds of progress |
+
+---
+
+## Questions you might get
+
+**How is this different from YouTube?** YouTube caches what was asked for, because anyone uploads anything and most videos are watched by few. Netflix stores what will be asked for, because a few thousand titles are known in advance and watched by millions.
+
+**Why not just rent a CDN?** Netflix did, at first. At this size, its own machines inside the providers' networks are cheaper, and the providers like it, because the traffic never leaves their network.
+
+**A new season comes out at 8 pm. What happens?** Nothing special, if the files arrived the night before. At 8 pm a flag changes.
+
+**How does the player choose the quality?** By how many seconds it has in reserve. Little: the smallest. Plenty: the best the connection has carried so far.
+
+**Where do you keep "continue watching"?** In a store built for many writes by key, with copies in several regions. Losing a few seconds of it hurts nobody, so it doesn't need strict consistency, and newest-wins merges the copies.
+
+**What do you measure?** Time to first picture, stalls, average quality, and the share from edges.
+
+---
+
+## Looking back
+
+I built the comparison to prove a point, and it disproved it. A classic CDN, warmed up, served more from its caches than my night plan did, because it kept exactly what people watched instead of whole titles. If I'd only measured that one number, I'd have concluded the night plan was worse.
+
+It took the second evening, the one with the release, to see what the plan is for. Filling at night isn't about the average. It's about the worst moment: 600 people pressing play at once, and the origin not noticing. Most of the interesting decisions in this design are like that: the player's buffer, the control plane that nobody needs while watching, the edge that comes back with everything after a crash. They're all built for the moment something goes wrong, so that nobody notices.
