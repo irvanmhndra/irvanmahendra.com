@@ -9,7 +9,10 @@ export async function getStaticPaths() {
 }
 
 const { post } = Astro.props
-const { Content } = await post.render()
+const { Content, headings } = await post.render()
+
+// Long articles get a list of their sections. Short posts don't need one.
+const toc = post.data.readingTime >= 15 ? headings.filter((h) => h.depth === 2) : []
 
 const siteUrl = 'https://irvanmahendra.com'
 const author = { '@type': 'Person', name: 'Irvan Eksa Mahendra', url: siteUrl }
@@ -56,6 +59,17 @@ const related = (await getCollection('blog'))
       <figure class="article-figure">
         <img src={post.data.featuredImage} alt="" />
       </figure>
+    )}
+
+    {toc.length > 0 && (
+      <nav class="toc" aria-labelledby="toc">
+        <h2 id="toc">Contents</h2>
+        <ol>
+          {toc.map((h) => (
+            <li><a href={`#${h.slug}`}>{h.text}</a></li>
+          ))}
+        </ol>
+      </nav>
     )}
 
     <div class="prose">

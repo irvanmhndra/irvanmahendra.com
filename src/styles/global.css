@@ -674,6 +674,48 @@ a {
   font-weight: var(--shiki-dark-font-weight) !important;
 }
 
+.toc {
+  margin: 0 0 2.5rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.9375rem;
+}
+
+.toc h2 {
+  margin-bottom: 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-3);
+}
+
+.toc ol {
+  padding-left: 1.4em;
+  list-style: decimal;
+}
+
+.toc li {
+  padding: 0.15rem 0;
+}
+
+.toc li::marker {
+  color: var(--fg-3);
+}
+
+.toc a {
+  color: var(--fg-2);
+}
+
+.toc a:hover {
+  color: var(--fg);
+}
+
+html {
+  scroll-padding-top: 1.5rem;
+}
+
 .prose .code-tabs {
   margin: 1.25em 0;
 }
