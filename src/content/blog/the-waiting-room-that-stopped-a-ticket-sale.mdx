@@ -186,16 +186,18 @@ Before the sale opens, the waiting room answers "ask again in 30 seconds": nobod
 
 Two numbers, both 30, written in two different files. Now take someone who asked at 9:59:59. They are told to come back at 10:00:29. At 10:00:00 the sale opens, the next person to ask moves the line, and our early bird is called, with 30 seconds to show up. They come back at 10:00:29.9, or a moment later because of the network, and their place at the very front is gone.
 
-The "ask again" time is now 15 seconds, with a comment next to it that names the other number. **Two times that depend on each other should be written next to each other**, so that whoever changes one sees the other.
+The "ask again" time is now 15 seconds, with a comment next to it that names the other number, so whoever changes one of them sees the other.
 
 ---
 
-## What I take from it
+## Looking back
 
-**A limit is only as good as the rule for when people leave.** Every system that caps how many may be inside, whether it is a connection pool, a semaphore, a rate limiter or a waiting room, has two rules: when someone may enter, and when they are done. We think hard about the first one. The second one is where it breaks, because each new way to end up "neither here nor there" needs its own answer. A connection that is checked out but never returned, a job claimed by a worker that froze, a shopper waiting on a payment company: it is all the same bug.
+What stays with me is how ordinary each piece was. A waiting room with a limit, a payment that can end in "we don't know yet", a job that cleans up later. I had thought about every one of them carefully. I just never thought about them together.
 
-**A new state is a question for every other part of the system.** I added `paying` because a lost answer is neither success nor failure. That was right. But I only asked what `paying` means for the seats and for the money. I didn't ask what it means for the waiting room, or for anything else that looks at a person and decides whether they are finished. When you add a state, list everything that reads the old ones.
+The limit was the easy part. Deciding who gets in is the thing everybody designs. Deciding when someone is *done* is the part that quietly breaks, because every new in-between state needs its own answer. I've seen the same shape since in other places: a database connection that is checked out and never returned, a job grabbed by a worker that then froze. Different systems, same mistake.
 
-**Tests prove what you thought of.** Every test I had passed, and they were good tests: two people and one seat, a server dying between the steps of a payment, five clicks on "pay". Each tested one part. The bug only existed when many people, a full room and a silent payment company came together, and that only showed up when I ran the whole thing with real processes. Running a sale end to end, with some of the outside world broken on purpose, found something that a hundred unit tests wouldn't have.
+And the in-between state here was one I had added myself, on purpose, and was proud of. `paying` was the right call for the seats and the money. I simply didn't go around and ask every other part of the system what it should do with someone in that state. Next time I add a state like that, that's the first thing I want to do.
 
-**Watch the number that would have shown it.** I now think the most useful chart during a sale is *people inside* next to *seats sold per minute*. A room that is full while nothing is sold means something holds the places. It would have told me in the first minute what took me a while to find in the code.
+The other thing is how I found it. My tests were fine, and they all passed. Two people grabbing one seat, a server dying halfway through a payment, five clicks on "pay": all covered. But each of them looked at one piece at a time. It took running the whole sale, with hundreds of fake people and a payment company that sometimes went quiet, to see the pieces get in each other's way.
+
+If I ran a real sale tomorrow, the one chart I'd want on the wall is people inside next to seats sold per minute. A full room that isn't selling anything means something is holding the places. That chart would have told me in the first minute what took me a good while to find in the code.
