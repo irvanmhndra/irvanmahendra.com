@@ -1,0 +1,672 @@
+---
+title: "Replication and Failover: The Writes You Lose After the Database Said OK"
+excerpt: "One primary, two copies, and a failover that works. Afterwards, 5,744 confirmed writes were gone, and 50 ids belonged to two different rows. I built a small replication simulator, ran thousands of failovers through it, and then did the same to a real Postgres cluster to see which settings lose data, and what the safe ones cost."
+publishedAt: 2026-12-26T19:00:00Z
+readingTime: 13
+tags: ["databases", "replication", "failover", "postgres"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+I set up a Postgres primary with two standbys, let 16 clients write to it, and cut the network between the primary and the others. The primary was still running, and its clients could still reach it. After a second I promoted a standby, which is what most failover tools would do in some form.
+
+It worked. The new primary accepted writes right away.
+
+The old one did too. When I put things back together, **5,744 writes** that clients had been told were saved weren't on the new primary. Another 50 ids existed twice, for two different rows.
+
+Every part of that is documented behaviour. It's what the default, asynchronous replication does.
+
+**The short version:** a leader takes the writes and sends its log to followers, who replay it. The question that decides everything is when the leader tells the client "ok". If it doesn't wait for a follower, writes are fast, and the newest ones can disappear in a failover. If it waits, they survive, at the price of a network round trip per commit. That promise only holds if the *right* follower takes over, and if the old leader can't go on by itself. And a follower is always a little behind, so reading from it can show the past.
+
+I built a small simulator in Go: a leader, followers, a network with delays, and a failure at a random moment. It counts the confirmed writes that are missing afterwards. Then I ran a real cluster, three Postgres 18 servers on my laptop, with a small proxy between them that adds a delay and can cut the connection. The code samples below are simplified, with a tab per language, and all four versions give the same results.
+
+This is part 5 of a series on how databases work inside. It builds on [the write-ahead log](/blog/write-ahead-log) in particular.
+
+---
+
+## Copy the log, not the data
+
+A copy of the data has to stay a copy while the data changes. The simple idea, sending every SQL statement to the other server too, breaks quickly: `random()` and `now()` give different answers there, and concurrent transactions may run in a different order.
+
+But a database already writes down every change, exactly and in order, before it touches the data: the write-ahead log. So the leader sends its log, and a follower does what it would do after a crash. It replays it, and never stops.
+
+```mermaid
+flowchart LR
+  C[Clients] -->|writes| L["Leader<br/>log: 1 … 100"]
+  L -->|"98, 99, 100"| F1["Follower<br/>has 1 … 97"]
+  L -->|"91 … 100"| F2["Follower<br/>has 1 … 90"]
+  R[Readers] --> F1
+  R --> F2
+```
+
+That makes "how far is this follower" a single number: a position in the log. Everything else in this article is about comparing such positions.
+
+In Postgres, this is **physical replication**: the follower is a byte-for-byte copy of the whole server, and can only be read. There's also **logical replication**, which turns the log into row changes ("in table orders, row 7 became this"). It can copy single tables, and between different versions, so it's popular for upgrades and for feeding other systems. For failover, the physical kind is the usual choice, and it's what I used.
+
+---
+
+## When do you say "ok"?
+
+A client commits. The leader has it in its log, and the followers will get it soon. What does the client hear, and when?
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant L as Leader
+  participant F as Follower
+  C->>L: commit
+  Note over L: in my log
+  L-->>C: ok (asynchronous)
+  L->>F: log entry
+  Note over F: in my log
+  F-->>L: I have it
+  L-->>C: ok (synchronous)
+```
+
+Asynchronous is the default nearly everywhere, because it costs nothing. In Postgres, you choose with two settings:
+
+<CodeTabs>
+
+```sql
+-- On the primary: wait until one of these two has the commit on disk.
+ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (s2, s3)';
+SELECT pg_reload_conf();
+
+-- Not every write needs it. For one transaction that may be lost:
+BEGIN;
+SET LOCAL synchronous_commit = local;
+INSERT INTO page_views (path) VALUES ('/pricing');
+COMMIT;
+```
+
+</CodeTabs>
+
+The second one is easy to miss: `synchronous_commit` can be set **per transaction**. A payment can wait for a copy while a page view doesn't.
+
+Here's what each level costs. The delay is the round trip to the standbys: 2 ms is roughly another building in the same city, 40 ms another region.
+
+| `synchronous_commit` | Waits until | 2 ms: one commit | 2 ms: 32 clients | 40 ms: one commit | 40 ms: 32 clients |
+|---|---|---|---|---|---|
+| `local` | it's in the leader's log | 0.1 ms | 45,000/s | 0.1 ms | 44,000/s |
+| `on` | a standby has it on disk | 2.9 ms | 12,600/s | 44 ms | 700/s |
+| `remote_apply` | a standby can show it to readers | 2.6 ms | 12,400/s | 43 ms | 720/s |
+
+You pay one round trip per commit, and the disk hardly matters any more. One client alone goes from thousands of commits per second to about 23 at 40 ms. With many clients it's less dramatic, since they wait at the same time. (Two footnotes: `on` only does this once `synchronous_standby_names` is set, and otherwise means the same as `local`. And a laptop's local commit is flattering, because macOS doesn't force the data out of the drive's cache by default.)
+
+So: synchronous within a region is usually affordable. Across regions, it's a decision.
+
+---
+
+## Failover: who takes over?
+
+The leader is gone. Someone has to notice, choose a follower, and send the clients there. Choosing sounds easy, and it has two traps.
+
+**Followers aren't equally far.** Promote the one that's behind, and you throw away writes that the other one had.
+
+**The longest log isn't always the newest.** Imagine an old leader that was replaced, and kept writing for a while. Its log is long and worthless. So each leadership gets a number, an **epoch** (Postgres calls it a timeline, [Raft](/blog/designing-raft) a term), and every entry carries the epoch it was written under. A newer epoch always wins, whatever the length.
+
+<CodeTabs>
+
+```go
+// Safe is the position up to which a leader may say "ok": at least
+// `copies` followers have confirmed everything before it.
+func Safe(confirmed []int, written, copies int) int {
+	if copies == 0 {
+		return written // asynchronous: ok as soon as the leader has it
+	}
+	sorted := slices.Sorted(slices.Values(confirmed))
+	return sorted[len(sorted)-copies]
+}
+
+type Candidate struct {
+	Name     string
+	Epoch    int // of its last entry
+	Position int
+}
+
+// NextLeader picks the most up to date of the followers that answer. If
+// so few answer that a confirmed write may be on none of them, nobody is
+// picked: it's better to stop than to forget.
+func NextLeader(alive []Candidate, nodes, copies int) (Candidate, bool) {
+	if len(alive) == 0 || len(alive) < nodes-copies {
+		return Candidate{}, false
+	}
+	return slices.MaxFunc(alive, func(a, b Candidate) int {
+		return cmp.Or(
+			cmp.Compare(a.Epoch, b.Epoch), // a long, outdated log loses
+			cmp.Compare(a.Position, b.Position),
+		)
+	}), true
+}
+```
+
+```ts
+/**
+ * The position up to which a leader may say "ok": at least `copies`
+ * followers have confirmed everything before it.
+ */
+function safe(confirmed: number[], written: number, copies: number): number {
+  if (copies === 0) return written; // asynchronous
+  return confirmed.toSorted((a, b) => b - a)[copies - 1]!;
+}
+
+interface Candidate {
+  name: string;
+  epoch: number; // of its last entry
+  position: number;
+}
+
+/**
+ * Picks the most up to date of the followers that answer. If so few answer
+ * that a confirmed write may be on none of them, nobody is picked: it's
+ * better to stop than to forget.
+ */
+function nextLeader(alive: Candidate[], nodes: number, copies: number) {
+  if (alive.length < nodes - copies) return null;
+
+  // The epoch counts first: a long, outdated log loses.
+  const byAge = (a: Candidate, b: Candidate) =>
+    b.epoch - a.epoch || b.position - a.position;
+  return alive.toSorted(byAge)[0] ?? null;
+}
+```
+
+```rust
+/// The position up to which a leader may say "ok": at least `copies`
+/// followers have confirmed everything before it.
+fn safe(confirmed: &[u64], written: u64, copies: usize) -> u64 {
+    if copies == 0 {
+        return written; // asynchronous: ok as soon as the leader has it
+    }
+    let mut sorted = confirmed.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() - copies]
+}
+
+struct Candidate {
+    name: &'static str,
+    /// Of its last entry.
+    epoch: u64,
+    position: u64,
+}
+
+/// Picks the most up to date of the followers that answer. If so few answer
+/// that a confirmed write may be on none of them, nobody is picked: it's
+/// better to stop than to forget.
+fn next_leader(
+    alive: &[Candidate],
+    nodes: usize,
+    copies: usize,
+) -> Option<&Candidate> {
+    if alive.len() < nodes - copies {
+        return None;
+    }
+    // The epoch counts first: a long, outdated log loses.
+    alive.iter().max_by_key(|c| (c.epoch, c.position))
+}
+```
+
+```ruby
+# The position up to which a leader may say "ok": at least `copies`
+# followers have confirmed everything before it.
+def safe(confirmed, written, copies)
+  return written if copies.zero? # asynchronous
+
+  confirmed.max(copies).last
+end
+
+# epoch: of its last entry
+Candidate = Data.define(:name, :epoch, :position)
+
+# Picks the most up to date of the followers that answer. If so few answer
+# that a confirmed write may be on none of them, nobody is picked: it's
+# better to stop than to forget.
+def next_leader(alive, nodes, copies)
+  return if alive.size < nodes - copies
+
+  # The epoch counts first: a long, outdated log loses.
+  alive.max_by { |c| [ c.epoch, c.position ] }
+end
+```
+
+</CodeTabs>
+
+`copies` is the promise: how many followers have confirmed a write before the client hears "ok". It also decides how many must answer before you may choose. With three nodes and one confirmed copy, a write is on at least two of the three. If the leader is gone and only one follower answers, the write might be on the *other* one. Then the correct thing to do is nothing.
+
+```mermaid
+flowchart LR
+  A{"Who answers?"} -->|both followers| B["One of them has<br/>every confirmed write:<br/>pick the newest log"]
+  A -->|only one| C["The confirmed write<br/>may be on the other:<br/>wait"]
+```
+
+I ran 5,000 failovers for each setup: three nodes, one write per millisecond, followers about 6 ms behind on average.
+
+| The leader crashes | Failovers that lost a confirmed write | Lost each time, on average | Takes writes again |
+|---|---|---|---|
+| no copies, promote any follower | 98.5% | 15.4 | yes |
+| no copies, promote the most up to date | 97.0% | 6.4 | yes |
+| 1 copy, promote any follower | **31.3%** | 6.4 | yes |
+| 1 copy, promote the most up to date | **0** | 0 | yes, 98% within 300 ms |
+| 2 copies | 0 | 0 | **no** |
+
+The third row is the interesting one. Every write was confirmed by a follower, clients waited for it, and almost a third of the failovers still lost data, because the wrong follower was promoted. Synchronous replication is only half of the promise. The other half is in the failover.
+
+The last row is the opposite mistake. Waiting for *both* followers never loses anything, but after one failure there's only one follower left, so nothing can be confirmed any more. Waiting for "any one of two" survives one failure and keeps working.
+
+And if the leader *and* a follower crash together? Without copies, the last one takes over, and 99% of the time something is missing. With one copy, nobody takes over until a second node is back. That's the choice in its plainest form: go on with a gap, or stop.
+
+---
+
+## The leader that doesn't know
+
+A crashed leader is the friendly case. The unfriendly one is a leader that's fine, and only *looks* dead to the others.
+
+```mermaid
+flowchart TB
+  subgraph A["Cut off"]
+    direction LR
+    C1["Some clients"] --> L1["Old leader<br/>epoch 1<br/>still says ok"]
+  end
+  subgraph B["The rest"]
+    direction LR
+    C2["Other clients"] --> L2["New leader<br/>epoch 2"] --> F["Follower"]
+  end
+  A ~~~ B
+```
+
+Now there are two, and that's called **split brain**. It's what I did to Postgres at the start. Here's the same thing in the simulator, with the old leader's clients staying for 200 ms:
+
+| The leader is cut off | Confirmed writes lost, on average |
+|---|---|
+| no copies, promote the most up to date | 206 |
+| no copies, and the leader stops after 50 ms without contact | 54 |
+| 1 copy, promote the most up to date | **0** |
+
+There are two defences, and good setups use both.
+
+**A lease.** The leader may only lead while it's in contact with the others. No contact for 50 ms, and it stops by itself. The others wait *longer* than that before they choose a new one. It limits the damage without preventing it.
+
+**Needing a copy.** A leader that has to wait for a follower can't confirm anything while it's cut off. Its clients get no answer, which is the truth. In my Postgres test with `ANY 1`, the old primary confirmed nothing more after the cut, and **no confirmed write was lost**.
+
+But this only works as long as no follower helps the old leader. So followers refuse messages from an older epoch.
+
+<CodeTabs>
+
+```go
+type Entry struct {
+	Epoch int // which leadership wrote it
+	Value string
+}
+
+type Follower struct {
+	Epoch int // the newest leadership it knows
+	Log   []Entry
+}
+
+// Receive stores entries that belong after position at. prev is the epoch
+// of the leader's entry just before them. It returns the position up to
+// which this log equals the leader's, or false if it refused.
+func (f *Follower) Receive(
+	epoch, at, prev int, entries []Entry,
+) (int, bool) {
+	if epoch < f.Epoch {
+		return 0, false // a leader that was replaced and doesn't know it
+	}
+	f.Epoch = epoch
+
+	if at > len(f.Log) || at > 0 && f.Log[at-1].Epoch != prev {
+		return 0, false // a gap, or another history: start further back
+	}
+	for i, e := range entries {
+		pos := at + i
+		if pos < len(f.Log) && f.Log[pos].Epoch != e.Epoch {
+			f.Log = f.Log[:pos] // from a leader that nobody followed
+		}
+		if pos == len(f.Log) {
+			f.Log = append(f.Log, e)
+		}
+	}
+	return at + len(entries), true
+}
+```
+
+```ts
+interface Entry {
+  epoch: number; // which leadership wrote it
+  value: string;
+}
+
+class Follower {
+  epoch = 0; // the newest leadership it knows
+  log: Entry[] = [];
+
+  /**
+   * Stores entries that belong after position `at`. `prev` is the epoch of
+   * the leader's entry just before them. Returns the position up to which
+   * this log equals the leader's, or null if it refused.
+   */
+  receive(epoch: number, at: number, prev: number, entries: Entry[]) {
+    // A leader that was replaced and doesn't know it.
+    if (epoch < this.epoch) return null;
+    this.epoch = epoch;
+
+    // A gap, or another history: the leader has to start further back.
+    if (at > this.log.length) return null;
+    if (at > 0 && this.log[at - 1]!.epoch !== prev) return null;
+
+    entries.forEach((e, i) => {
+      const pos = at + i;
+      const mine = this.log[pos];
+      if (mine && mine.epoch !== e.epoch) {
+        this.log.length = pos; // from a leader that nobody followed
+      }
+      if (pos === this.log.length) this.log.push(e);
+    });
+    return at + entries.length;
+  }
+}
+```
+
+```rust
+#[derive(Clone)]
+struct Entry {
+    /// Which leadership wrote it.
+    epoch: u64,
+    value: String,
+}
+
+#[derive(Default)]
+struct Follower {
+    /// The newest leadership it knows.
+    epoch: u64,
+    log: Vec<Entry>,
+}
+
+impl Follower {
+    /// Stores entries that belong after position `at`. `prev` is the epoch
+    /// of the leader's entry just before them. Returns the position up to
+    /// which this log equals the leader's, or None if it refused.
+    fn receive(
+        &mut self,
+        epoch: u64,
+        at: usize,
+        prev: u64,
+        entries: &[Entry],
+    ) -> Option<usize> {
+        if epoch < self.epoch {
+            return None; // a leader that was replaced and doesn't know it
+        }
+        self.epoch = epoch;
+
+        // None here: a gap, or another history. Start further back.
+        if at > 0 && self.log.get(at - 1)?.epoch != prev {
+            return None;
+        }
+        for (pos, e) in (at..).zip(entries) {
+            if self.log.get(pos).is_some_and(|mine| mine.epoch != e.epoch) {
+                self.log.truncate(pos); // from a leader nobody followed
+            }
+            if pos == self.log.len() {
+                self.log.push(e.clone());
+            }
+        }
+        Some(at + entries.len())
+    }
+}
+```
+
+```ruby
+# epoch: which leadership wrote it
+Entry = Data.define(:epoch, :value)
+
+class Follower
+  attr_reader :epoch, :log
+
+  def initialize
+    @epoch = 0 # the newest leadership it knows
+    @log = []
+  end
+
+  # Stores entries that belong after position `at`. `prev` is the epoch of
+  # the leader's entry just before them. Returns the position up to which
+  # this log equals the leader's, or nil if it refused.
+  def receive(epoch, at, prev, entries)
+    return if epoch < @epoch # a leader that was replaced, unknowingly
+    @epoch = epoch
+
+    # A gap, or another history: the leader has to start further back.
+    return if at > @log.size
+    return if at > 0 && @log[at - 1].epoch != prev
+
+    entries.each.with_index(at) do |entry, pos|
+      if pos < @log.size && @log[pos].epoch != entry.epoch
+        @log = @log.first(pos) # from a leader that nobody followed
+      end
+      @log << entry if pos == @log.size
+    end
+    at + entries.size
+  end
+end
+```
+
+</CodeTabs>
+
+This is also how the old leader comes back. It joins as a follower, finds that its log differs from the new leader's, and **deletes** its own entries from that point on.
+
+```mermaid
+flowchart LR
+  S["1 … 100<br/>epoch 1<br/>the same on both"] --> O["101 … 120<br/>epoch 1<br/>only on the old leader:<br/>deleted"]
+  S --> N["101 … 150<br/>epoch 2<br/>the new leader:<br/>copied"]
+```
+
+In Postgres the tool is `pg_rewind`:
+
+```text
+rows on the old primary, before:   11,702
+rows on the old primary, after:     6,008
+pg_rewind: Done!
+```
+
+"Done!" includes those 5,744 confirmed rows, gone without a further word. If they matter, save them before you rewind.
+
+The 50 ids that existed twice come from the same split: both servers went on counting from nearly the same number. If order 506815 went out by email from one side, and is somebody else's order on the other, then no log can sort that out.
+
+---
+
+## A follower lives in the past
+
+Failovers are rare. This next problem happens all day. You add a follower to take over reads, somebody saves a form, the page reloads from the follower, and their change isn't there.
+
+How likely is that? I wrote a row to the primary and read it from a standby right after, 500 times:
+
+| Setup | Round trip | Own write missing |
+|---|---|---|
+| read immediately | 0 ms | 95–99% |
+| read immediately | 2 ms | 100% |
+| read after 5 ms | 2 ms | 0% |
+| read immediately | 40 ms | 100% |
+| read after 100 ms | 40 ms | 0% |
+
+Even without any network delay, the reader nearly always wins the race. In practice, the time a browser needs hides the problem, until the follower falls behind for a moment. And it will.
+
+The usual fixes:
+
+**Read your own writes from the leader.** For example, everything on the leader for a few seconds after a write. It's simple, and it guesses how far behind the followers are.
+
+**Remember the position.** After a write, keep the log position with the user. A follower may answer if it has replayed at least that far.
+
+```mermaid
+flowchart LR
+  U["User's last write:<br/>position 95"] --> Q{"Any follower at<br/>95 or later?"}
+  Q -->|yes| F["Read there"]
+  Q -->|no| L["Read from<br/>the leader"]
+```
+
+<CodeTabs>
+
+```go
+type Replica struct {
+	Name     string
+	Position int64 // how far it has replayed the leader's log
+}
+
+// ReadFrom picks where to read for a user whose own last write ended at
+// position `seen`. Among the replicas that have it, take any; if there is
+// none, the leader always has it.
+func ReadFrom(replicas []Replica, seen int64, leader string) string {
+	var fresh []Replica
+	for _, r := range replicas {
+		if r.Position >= seen {
+			fresh = append(fresh, r)
+		}
+	}
+	if len(fresh) == 0 {
+		return leader
+	}
+	return fresh[seen%int64(len(fresh))].Name
+}
+```
+
+```ts
+interface Replica {
+  name: string;
+  position: bigint; // how far it has replayed the leader's log
+}
+
+/**
+ * Picks where to read for a user whose own last write ended at position
+ * `seen`. Among the replicas that have it, take any; if there is none, the
+ * leader always has it.
+ */
+function readFrom(
+  replicas: Replica[],
+  seen: bigint,
+  leader: string,
+): string {
+  const fresh = replicas.filter((r) => r.position >= seen);
+  if (fresh.length === 0) return leader;
+  return fresh[Number(seen % BigInt(fresh.length))]!.name;
+}
+```
+
+```rust
+struct Replica {
+    name: &'static str,
+    /// How far it has replayed the leader's log.
+    position: u64,
+}
+
+/// Picks where to read for a user whose own last write ended at position
+/// `seen`. Among the replicas that have it, take any; if there is none, the
+/// leader always has it.
+fn read_from<'a>(
+    replicas: &'a [Replica],
+    seen: u64,
+    leader: &'a str,
+) -> &'a str {
+    let fresh: Vec<&Replica> =
+        replicas.iter().filter(|r| r.position >= seen).collect();
+    if fresh.is_empty() {
+        return leader;
+    }
+    fresh[seen as usize % fresh.len()].name
+}
+```
+
+```ruby
+# position: how far it has replayed the leader's log
+Replica = Data.define(:name, :position)
+
+# Picks where to read for a user whose own last write ended at position
+# `seen`. Among the replicas that have it, take any; if there is none, the
+# leader always has it.
+def read_from(replicas, seen, leader)
+  fresh = replicas.select { |r| r.position >= seen }
+  return leader if fresh.empty?
+
+  fresh[seen % fresh.size].name
+end
+```
+
+```sql
+-- On the primary, right after the commit. Keep it in the user's session.
+SELECT pg_current_wal_insert_lsn();
+
+-- On a standby, before reading: has it replayed that far?
+SELECT pg_last_wal_replay_lsn() >= '0/10282BC8'::pg_lsn;
+
+-- On the primary: how far behind is everybody?
+SELECT application_name, state, sync_state,
+       pg_current_wal_lsn() - replay_lsn AS bytes_behind, replay_lag
+FROM pg_stat_replication;
+```
+
+</CodeTabs>
+
+In the same test, this never showed an old state. It also sent 499 of 500 reads to the leader, because I read immediately. That's the right behaviour, and a reminder: right after a write, followers can't take load off the leader, whatever you do.
+
+**`remote_apply`.** The commit waits until the standby can show it. It has a trap. With `ANY 1`, it waits for *one* standby, and you may be reading from the other. I slowed one down by a few milliseconds and read from it: **100%** of the writes were missing, with every commit "applied". It only helps if you wait for all the standbys that you read from.
+
+There's a second effect, which looks stranger: two page loads go to two different followers, and time runs backwards. A comment appears, then it's gone. Keeping a user on the same follower helps, and remembering positions solves this as well.
+
+---
+
+## Two surprises from real Postgres
+
+**A long query on a standby stops time.** I started a report on a standby, then updated the same table on the primary and vacuumed it. The [old row versions](/blog/mvcc-and-isolation-levels) were cleaned up on the primary, and the standby had to do the same. But the report still needed them. So the standby stopped replaying, and an unrelated insert took **30 seconds** to appear. Then Postgres cancelled the report: *canceling statement due to conflict with recovery*.
+
+That's `max_standby_streaming_delay`, 30 seconds by default. A low value keeps the standby fresh and kills reports, a high one does the opposite. The answer is to have one standby for failover and another for reports, not one for both.
+
+**A timeout that says "saved".** With one named synchronous standby, I stopped that standby and inserted a row. The insert waited, as it should. After five seconds my program cancelled it, and got back: success. No error, only a warning that most programs never look at:
+
+```text
+WARNING:  canceling wait for synchronous replication due to user request
+DETAIL:  The transaction has already committed locally, but might not
+         have been replicated to the standby.
+INSERT 0 1
+```
+
+It makes sense when you know the order of things. The commit is in the primary's log *before* it starts waiting, and it can't be taken back. The row was visible to others, too. So a cancelled or broken commit doesn't mean "not saved". It means "unknown", and the only safe reaction is to be able to [try again without doing it twice](/blog/designing-a-payment-system).
+
+It also shows why you shouldn't name a single synchronous standby: when it goes down, all writes stop. With `ANY 1 (s2, s3)`, one of them could be gone, and commits still went through right away.
+
+---
+
+## What I would set up
+
+| You need | Setup | What it costs |
+|---|---|---|
+| a copy in case the disk dies | one asynchronous standby, and backups | the last moments before a crash |
+| no confirmed write lost | two standbys, `ANY 1`, and a failover tool that picks the most up to date | a round trip per commit |
+| to survive a whole region | an asynchronous standby in another one | a gap in the worst case, or 40 ms per commit |
+| more reads | extra standbys, with positions or reads from the leader after a write | old data, handled on purpose |
+
+And two rules that aren't about settings:
+
+- **Don't write the failover yourself.** Postgres can be promoted, but it doesn't decide when. Tools like Patroni do, with a consensus store for the "who is leader" question. That question needs a majority, which is why two servers can't do this safely alone.
+- **Replication isn't a backup.** `DELETE` without a `WHERE` is replicated perfectly, within milliseconds.
+
+---
+
+## Common questions
+
+**How far behind is my standby?** `pg_stat_replication` on the primary shows it, in bytes and as a time. Watch the bytes. On a standby, "seconds since the last replayed transaction" also grows when nobody is writing.
+
+**What if a standby is gone for a day?** The primary has to keep the log that it missed. With a replication slot it keeps it forever, until the disk is full and the primary goes down because of a standby. `max_slot_wal_keep_size` sets a limit. Without a slot, a standby that comes back too late has to be copied again from scratch.
+
+**Why not let every node take writes?** Then two of them can change the same row at the same time, and somebody has to decide who's right. There are systems built for that, and I wrote about one in the article on [a key-value store](/blog/designing-a-key-value-store). For most applications, one leader is far easier to reason about.
+
+**And if one leader can't handle the writes?** Replication doesn't help, since every follower does all the same writes. That's when data is split over several leaders, and each of them gets its own followers.
+
+---
+
+## Looking back
+
+What replication sells is simple: if one machine dies, another has the data. The numbers say it's a bit more conditional. Asynchronous copies lost something in nearly every failover. Synchronous ones did in a third of them, until the choice of the new leader was right as well.
+
+The rule behind it fits in one sentence. **A confirmed write is safe only if nobody who is missing it can become the leader**, and that takes both sides: enough copies before "ok", and enough answers before a promotion.
+
+And whatever you choose, it's worth doing a failover on purpose once, with writes running, and then counting. Mine looked like a complete success until I did.
+
+That's the last part about the mechanisms. Next, the series looks at whole databases and how each one puts these pieces together, starting with Postgres.
