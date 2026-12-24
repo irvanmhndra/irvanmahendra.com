@@ -13,7 +13,7 @@ Somewhere in most large systems there's a small question that must have exactly 
 
 Put the answer on one machine, and it's gone when that machine dies. Put it on two, and they can disagree. Raft is a set of rules for a group of machines, usually five, that lets them agree on one list of commands, even when some of them are dead, slow or cut off. Kubernetes keeps its state in etcd, which uses Raft. CockroachDB uses it for the data itself.
 
-I built it in plain Ruby: the rules, the disk, the network, a small key-value store on top, and a simulator that treats all of it badly. This article explains the rules, and then does something I found more useful than any explanation: it removes them one at a time and looks at what breaks.
+I built it from scratch: the rules, the disk, the network, a small key-value store on top, and a simulator that treats all of it badly. This article explains the rules, and then does something I found more useful than any explanation: it removes them one at a time and looks at what breaks.
 
 **The short version:** one machine is the leader, and everybody writes through it. It sends each command to the others, and once *most* of them have it on their disks, it's final. When the leader goes silent, somebody else asks for votes, and only a machine that has everything final can win. Any two majorities of five share at least one machine, and that machine remembers. So there's never a second truth, and two of the five may be gone.
 

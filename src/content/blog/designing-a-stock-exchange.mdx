@@ -15,7 +15,7 @@ What makes it hard is that everybody wants the same few things at the same momen
 
 Most designs in this series spread work over many processes. This one does the opposite. **One thread decides everything**, and that's exactly why it's fast.
 
-I built a small exchange in plain Ruby, with play money, to see how far that goes. This article explains how it works, what it measured, and a bug I found in it while writing this.
+I built a small exchange with play money to see how far that goes. This article explains how it works, what it measured, and a bug I found in it while writing this.
 
 **The short version:** all commands go into one queue. One thread takes everything that's waiting, writes it to a journal, waits *once* for the disk, then carries out the commands in memory, one after the other, and answers. The state in memory is never the truth. It's only what follows from the journal: play the same commands again, and you get the same state back. So a crash costs nothing but a moment.
 
@@ -52,7 +52,7 @@ A busy exchange, roughly:
 | Journal | 100,000 × 150 bytes | 15 MB/s |
 | Journal per trading day | 6.5 hours at the peak rate | ~350 GB |
 | Orders waiting | 1M × 200 bytes | 200 MB |
-| Time for one command | measured, plain Ruby | 3.5 µs |
+| Time for one command | measured | 3.5 µs |
 | One trip to the disk | measured, on my laptop | ~3 ms |
 
 What follows:
@@ -709,7 +709,7 @@ The app's benchmark on my laptop, where every answer waits for the disk:
 
 256 times as many clients, and each waits less than three times as long. Nobody waits for a batch to fill up. While one is being written, the next orders arrive, and all of them together are the next batch. So the load itself makes the batches bigger. [Kafka's producers](/blog/designing-kafka) do the same thing.
 
-The engine alone, without the disk, handled **285,000 commands a second** on one thread. In plain Ruby. So the thread isn't what limits this design.
+The engine alone, without the disk, handled **285,000 commands a second** on one thread. And that's in an interpreted language. So the thread isn't what limits this design.
 
 ### Why not locks?
 

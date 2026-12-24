@@ -13,7 +13,7 @@ A crawler is the first program many people write against the web. Fetch a page, 
 
 Then it meets the real web. A small shop's server falls over because you sent ten requests at once. The same article turns up under fifty addresses, with tracking parameters, a print version and a mobile version. A calendar has a "next month" link, forever. And somebody puts a link to `http://169.254.169.254/` on their page, which, from inside a cloud server, is the address that hands out its credentials.
 
-I built one with Rails and Postgres, plus three fake websites full of traps for it to walk into. This article goes through the design and measures the parts where the obvious idea is wrong.
+I built one on top of Postgres, plus three fake websites full of traps for it to walk into. This article goes through the design and measures the parts where the obvious idea is wrong.
 
 **The short version:** every address ever seen is a row in Postgres, and the rows with a due time are the queue. A worker doesn't claim a *page*, it claims a *website*. That makes politeness automatic: nobody else gets that site until it's handed back, after a pause. Each fetch has limits on time, size and where it may connect, copies are recognised by a hash that forgives small changes, and every page decides for itself how soon to come back.
 
@@ -615,7 +615,7 @@ I rebuilt that case with 40 pairs of different 60-word texts, each followed by t
 | as often as it appears | 38 of 40 |
 | once | 0 of 40 |
 
-Real sites have exactly this: a menu and a footer on every page. The fix is the `.uniq` in the Ruby tab. The specs hadn't found it. Crawling something that looked like a website did.
+Real sites have exactly this: a menu and a footer on every page. The fix is to count each group of words only once per page. The tests hadn't found it. Crawling something that looked like a website did.
 
 ---
 

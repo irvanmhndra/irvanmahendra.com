@@ -575,7 +575,7 @@ The same inputs in all four versions:
 
 A full buffer is also what hides a dead edge. In the app's demo, nobody stalled when an edge was killed. In the browser, an edge taken down with 6.7 seconds in the buffer caused one stall of about a second; another time, with 5.4 seconds, none. The buffer is the system's shock absorber.
 
-One more lesson from the player: **give up quickly, and once.** Ruby's HTTP client silently repeats a GET that timed out, so a 2-second limit really waited 4 seconds for an edge that was already dead. Every second spent waiting on a dead edge comes out of the buffer.
+One more lesson from the player: **give up quickly, and once.** The HTTP client I used silently repeats a GET that timed out, so a 2-second limit really waited 4 seconds for an edge that was already dead. Every second spent waiting on a dead edge comes out of the buffer.
 
 ---
 

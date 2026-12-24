@@ -13,7 +13,7 @@ import CodeTabs from '../../components/CodeTabs.astro'
 
 Then the details arrive. The API runs as many processes, and they all have to agree on one limit. A request may fall under several rules at once: per caller, per address, for everybody together. The limiter runs before *every* request, so a slow limiter is a slow API. And the limiter lives in Redis, which can go away, and then the question is whether the shop closes with it.
 
-I built one in Rails with Redis: five algorithms side by side, one Lua script that decides all of a request's rules at once, refusals answered from memory, leases of tokens, a circuit breaker, and a decision per rule about what happens without Redis. This article walks through it, with measurements.
+I built one on Redis: five algorithms side by side, one Lua script that decides all of a request's rules at once, refusals answered from memory, leases of tokens, a circuit breaker, and a decision per rule about what happens without Redis. This article walks through it, with measurements.
 
 **The short version:** every request asks one Lua script in Redis, "may this caller do this now?" The script looks at all the request's rules first, and counts only if every one says yes, so what the second rule refuses doesn't use up the first. Redis runs one script at a time, which is what makes the limit exact across many processes: read-compare-write from separate processes let through up to 137 requests on a limit of 100 in my test; the script let through exactly 100, every time. Around the script are ways to ask Redis less (remember refusals, take tokens in advance), and for each rule, a decision about what happens when Redis doesn't answer: allow everything, refuse everything, or let each process count for itself.
 
@@ -609,7 +609,7 @@ All four versions run the same timeline, with a fake clock, and print the same:
 | 2.4 s | answers | asked, ok: closed |
 | 2.5 s | answers | asked, ok |
 
-One more detail from the Ruby code: after a Redis restart, the connections in the pool are dead without knowing it. Each would fail once and let one request through unchecked, so a connection error (not a timeout) is retried once on a fresh connection.
+One more detail: after a Redis restart, the connections in the pool are dead without knowing it. Each would fail once and let one request through unchecked, so a connection error (not a timeout) is retried once on a fresh connection.
 
 ---
 
@@ -631,7 +631,7 @@ flowchart TB
 ```
 
 - **An unknown API key isn't an identity.** Otherwise a made-up key per request is a fresh limit per request. Unknown keys count by address.
-- **`X-Forwarded-For` is what the client says,** except for what our own proxies appended. Rails' `remote_ip` also believes the `Client-IP` header from anybody; the first version used it, and a test got around every limit with that header.
+- **`X-Forwarded-For` is what the client says,** except for what our own proxies appended. Some frameworks' helpers for the client's address also believe the `Client-IP` header from anybody; the first version used it, and a test got around every limit with that header.
 - **IPv6**: one customer can have 18 quintillion addresses, so the /64 counts as one.
 - **Logins** count by address *and* by account: one address trying many accounts, and many addresses trying one. `Ann@X.com ` and `ann@x.com` are one account. The price: somebody can lock Ann out for a while on purpose. Real systems ask for a captcha instead.
 

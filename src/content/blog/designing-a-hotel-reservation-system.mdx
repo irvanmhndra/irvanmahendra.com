@@ -963,7 +963,7 @@ This one I didn't know about until the measurements for this article. The condit
 
 It isn't, necessarily. When Postgres has statistics on the table (autovacuum collects them on its own) and the range is small, it often reads the rows with a sequential or bitmap scan: in the order they lie on disk. And in Postgres every update writes a new copy of the row, often in a different place. After a few bookings, the nights of one week lie in no particular order, and two bookings of the same week can each lock a night that the other one wants.
 
-The app's tests never saw this. A test database is created fresh, has no statistics, and Postgres then guesses that the index is best, which happens to be in date order. When I ran `ANALYZE` in a test and had 4 threads book the same 7-night stay 40 times each, it failed with `ActiveRecord::Deadlocked` three times out of three.
+The app's tests never saw this. A test database is created fresh, has no statistics, and Postgres then guesses that the index is best, which happens to be in date order. When I ran `ANALYZE` in a test and had 4 threads book the same 7-night stay 40 times each, it failed with a deadlock error three times out of three.
 
 The fix is the extra statement in `take` above: lock the nights `ORDER BY date FOR UPDATE` first. Every transaction then takes them in the same order, and nobody can hold a later night while waiting for an earlier one. The test passed five times out of five afterwards, and the fix went into the app.
 

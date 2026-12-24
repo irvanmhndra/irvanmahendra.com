@@ -11,7 +11,7 @@ import CodeTabs from '../../components/CodeTabs.astro'
 
 Everybody knows how to store a file: write it to a disk. Google Drive and Dropbox are interesting because of everything around that. How does a 5 GB upload survive a dropped connection? How does your phone find out what your laptop changed? What happens when both edited the same file on a plane? And how do you store a popular file only once, without telling strangers who has it?
 
-I built the backend for it with Rails and Postgres, plus a small client that plays two devices. This article walks through the design, the parts that surprised me, and three experiments.
+I built the backend for it on Postgres, plus a small client that plays two devices. This article walks through the design, the parts that surprised me, and three experiments.
 
 **The short version:** a file is a list of chunks, and a chunk is named after its own hash. The client asks which chunks are missing, sends only those straight to an object store, and then says "make it a version". A database holds the folders, the versions, and a numbered journal of changes for each user. A device that was away asks "what happened after number 40?". Whoever saves over a version they haven't seen gets a copy next to it, so nothing is overwritten.
 

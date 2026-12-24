@@ -923,7 +923,7 @@ end
 
 The breaker's own refusal, "I'm resting", was the same kind of error as a real failure. So the breaker counted its own refusals as failures, and every rest started a new rest. A shard that failed once was never asked again. After the demo froze Bandung for 2 seconds, no Bandung driver was ever seen again, and 17 of 55 trips found nobody. With the fix, 2 to 4 do.
 
-**A process that wouldn't stop.** The shard stopped on `TERM` by calling `exit` from the thread that handled the signal. In Ruby, `exit` in a thread other than the main one ends only that thread. The process lived on, and kept its port. Now the handler only puts a note in a queue, and the main thread, which waits on that queue, closes the server. A test sends `TERM` to every process now.
+**A process that wouldn't stop.** The shard stopped on `TERM` by calling `exit` from the thread that handled the signal. But in this runtime, `exit` in a thread other than the main one ends only that thread. The process lived on, and kept its port. Now the handler only puts a note in a queue, and the main thread, which waits on that queue, closes the server. A test sends `TERM` to every process now.
 
 ---
 

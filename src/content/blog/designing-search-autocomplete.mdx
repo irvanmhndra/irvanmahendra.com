@@ -13,7 +13,7 @@ You type "co", and before you've found the next key, there's a list: coffee, con
 
 Behind it is a system with an unusual rule: an answer that takes longer than your next key press is worthless. You've already typed on. And since every key press can be a request, there are several times more of them than there are searches.
 
-I built one with Rails, Postgres, Redis and a small cluster of nodes that hold everything in memory. This article explains the design and measures the parts that matter.
+I built one with Postgres, Redis and a small cluster of nodes that hold everything in memory. This article explains the design and measures the parts that matter.
 
 **The short version:** once a minute, everything people searched for is turned into a finished tree in which *each node already knows its best phrases*. The tree is cut into shards, written to files, and loaded by nodes that answer from memory. A new version is loaded next to the old one, and only when all nodes have it do requests switch, with one update of one row. So a lookup never computes anything, never waits for a build, and never mixes old and new.
 
@@ -389,7 +389,7 @@ Building works from the bottom up. The best phrases of a node must be among the 
 
 ### Measured: the tree against an index
 
-One million made-up phrases on my laptop, the app's tree in Ruby, and the same phrases in Postgres with an index that supports prefixes:
+One million made-up phrases on my laptop, the app's tree, and the same phrases in Postgres with an index that supports prefixes:
 
 | Prefix | Phrases that match | Index and sort | Tree |
 |---|---:|---:|---:|

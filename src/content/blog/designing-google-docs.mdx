@@ -13,7 +13,7 @@ Ana types at the top of a document while Budi deletes a word at the bottom. Neit
 
 That sounds like a feature. It's actually the whole problem. The obvious designs fail at it. Save the whole document, last one wins: somebody's typing is gone. Lock the paragraph: somebody goes to lunch with the lock. Send "insert *hi* at position 5": by the time it arrives, position 5 is somewhere else, because the other person typed in front of it.
 
-Google Docs solves this with **operational transformation** (OT). I built a small version: a Rails API, Postgres, a WebSocket for live updates, and a browser editor that keeps working offline. This article is about how it keeps everybody's text the same.
+Google Docs solves this with **operational transformation** (OT). I built a small version: an API, Postgres, a WebSocket for live updates, and a browser editor that keeps working offline. This article is about how it keeps everybody's text the same.
 
 **The short version:** a change is a small instruction made on a known revision: "keep 5, insert *hi*, keep 7". The server puts all changes to a document in one order, under a row lock. A change that arrives late, made on an older revision, is rewritten to fit after the ones it didn't know about: that rewriting is called *transform*. Every browser does the same with other people's changes. So everyone ends with the same text, and the list of changes, not the text, is the truth.
 
@@ -513,7 +513,7 @@ The second row is the "both delete the same word" case: the second deletion find
 
 ### What is a character?
 
-`"🥚".length` is 1 in Ruby and **2 in JavaScript**, which counts UTF-16 units. If the server and the browser count differently, the first emoji anybody types breaks the document for everyone: every operation after it is off by one, and the length check refuses them all. So both sides count Unicode code points. The app has a test that runs 1,000 random operations through both the Ruby and the JavaScript implementation and compares the results. The last case in the table above exists for the same reason.
+The length of `"🥚"` is 1 in some languages and **2 in JavaScript**, which counts UTF-16 units. If the server and the browser count differently, the first emoji anybody types breaks the document for everyone: every operation after it is off by one, and the length check refuses them all. So both sides count Unicode code points. The app has a test that runs 1,000 random operations through both the server's and the browser's implementation and compares the results. The last case in the table above exists for the same reason.
 
 ---
 
@@ -1149,7 +1149,7 @@ With a server anyway, plain text and short offline times, OT is the smaller solu
 | My rights are taken away while I type | the next change gets `403`, and the live stream stops |
 | A bug makes two browsers differ | the lengths soon disagree and changes are refused. Better: compare a checksum now and then, and reload |
 
-Two bugs from building it are worth knowing. The first test against the real server froze: three requests at once, each loading a piece of Rails that another one was holding (development mode only). It was found by asking the server to print what every thread was doing, not by guessing. The second: a visitor called "undefined" appeared in the list of people in the document, because the WebSocket library's ping looked like a message with a number in it. Only visible on screen.
+Two bugs from building it are worth knowing. The first test against the real server froze: three requests at once, each loading a piece of the framework that another one was holding (development mode only). It was found by asking the server to print what every thread was doing, not by guessing. The second: a visitor called "undefined" appeared in the list of people in the document, because the WebSocket library's ping looked like a message with a number in it. Only visible on screen.
 
 What I'd watch: refused changes (`422`) per minute, which would catch two implementations disagreeing; `409 too_far_behind`; how long a change waits for the row lock; and how far behind changes arrive.
 

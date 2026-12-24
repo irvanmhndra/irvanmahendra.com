@@ -15,7 +15,7 @@ Nothing is taken out by reading. That's the difference from a queue, and nearly 
 
 A file that only grows is easy. Keeping that promise while machines die, freeze, and come back believing they're still in charge is the hard part.
 
-I built a small Kafka in plain Ruby to understand it: a controller, three brokers, producers, consumer groups, its own format on disk and its own protocol over TCP. This article explains how it works, and where the real one differs.
+I built a small Kafka to understand it: a controller, three brokers, producers, consumer groups, its own format on disk and its own protocol over TCP. This article explains how it works, and where the real one differs.
 
 **The short version:** a topic is cut into partitions, and each partition is a file that only grows. One broker leads a partition, and two others copy it. A record counts as *committed* when all copies that keep up have it, and only then do consumers see it. The next leader always comes from those copies, so what was confirmed survives. Consumers remember only a number: how far they've read. Producers number their batches, so a batch sent twice is stored once. And every leader has a number of its own, the *epoch*, which is how an old leader that comes back finds out which of its records nobody else ever had.
 
