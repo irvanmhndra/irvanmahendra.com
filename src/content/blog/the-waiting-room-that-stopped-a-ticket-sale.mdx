@@ -144,7 +144,7 @@ But when the payment company is *down*, the job gets no answer either. Then ever
 
 ## The fix
 
-The fix is five lines in the payment code, four of them a comment. The app is Ruby; the Go and Rust tabs show the same idea:
+The fix is five lines in the payment code, four of them a comment. The app is Ruby; the other tabs show the same idea:
 
 <CodeTabs>
 
@@ -188,6 +188,21 @@ match gateway.charge(&order.payment_key, card).await {
         Ok(())
     }
     Err(e) => Err(e),
+}
+```
+
+```ts
+try {
+  await gateway.charge(order.paymentKey, order.totalCents, card)
+} catch (err) {
+  if (!(err instanceof GatewayUnknownError)) throw err
+  // Say so, and let the job find out. Guessing "failed" would sell a paid
+  // seat again; guessing "paid" would give it away.
+  //
+  // They can't choose more seats while this is open, and paying again needs no
+  // turn. If they kept their place, a gateway that's down would fill the room
+  // with people who wait, and stop the sale for everybody.
+  await waitingRoom.leave(order.eventId, order.userId)
 }
 ```
 
