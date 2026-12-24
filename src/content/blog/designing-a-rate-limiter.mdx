@@ -1,0 +1,735 @@
+---
+title: "Designing a Rate Limiter: One Script, Five Algorithms, and a Plan for When Redis Is Gone"
+excerpt: "A rate limiter runs before every request, so it has to be fast, exact enough across many processes, and never the reason everything is down. Five algorithms measured at a window's border, one Lua script that decides all rules at once, refusals answered from memory, leases, a circuit breaker, and the ways people walk around limits. With a measured race where read-compare-write let through up to 137 of a limit of 100."
+publishedAt: 2026-12-25T11:00:00Z
+readingTime: 16
+tags: ["system-design", "redis", "lua", "reliability"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+"How often may somebody call this?" is one of the most common system design questions, and it sounds small. A counter per user, a limit, done.
+
+Then the details arrive. The API runs as many processes, and they all have to agree on one limit. A request may fall under several rules at once: per caller, per address, for everybody together. The limiter runs before *every* request, so a slow limiter is a slow API. And the limiter lives in Redis, which can go away, and then the question is whether the shop closes with it.
+
+I built one in Rails with Redis: five algorithms side by side, one Lua script that decides all of a request's rules at once, refusals answered from memory, leases of tokens, a circuit breaker, and a decision per rule about what happens without Redis. This article walks through it, with measurements.
+
+**The short version:** every request asks one Lua script in Redis, "may this caller do this now?" The script looks at all the request's rules first, and counts only if every one says yes, so what the second rule refuses doesn't use up the first. Redis runs one script at a time, which is what makes the limit exact across many processes: read-compare-write from separate processes let through up to 137 requests on a limit of 100 in my test; the script let through exactly 100, every time. Around the script are ways to ask Redis less (remember refusals, take tokens in advance), and for each rule, a decision about what happens when Redis doesn't answer: allow everything, refuse everything, or let each process count for itself.
+
+The code samples are trimmed to what matters. The algorithms are a Lua script that runs inside Redis whatever language the API is written in, so it's shown once. For the code around it, there's a tab per language: the Ruby tab is the app's own code, and Go, TypeScript and Rust are translations. All four were run against the same Redis and print the same results.
+
+---
+
+## What it has to do
+
+- Limit how often a caller, an address, an account, or everybody together may do something.
+- Limit how many slow things one caller has running at the same time.
+- Different limits for different plans; new limits without a restart.
+- Tell clients how much is left, and when to come back.
+- Try out a new rule without refusing anybody ("shadow" mode).
+
+And how well:
+
+- **Fast.** It runs before every request: a millisecond, not ten.
+- **Exact enough** across all API processes together.
+- **It must not be the reason everything is down.**
+- **Hard to walk around.**
+
+Left out: stopping a real flood (that's the CDN's job), captchas, billing by use.
+
+---
+
+## The numbers
+
+100,000 requests a second, 10 million callers, two rules each:
+
+| | Calculation | Result |
+|---|---|---:|
+| Questions for Redis | one script per request | 100,000/s |
+| One Redis | tens of thousands of such scripts a second, on one core | not enough alone |
+| Memory, token bucket | 10M callers × 2 rules × ~150 bytes | ~3 GB |
+| Memory, sliding log at a limit of 1,000 | 1,000 × ~60 bytes | 60 KB *per caller* |
+| A round trip inside the data center | | ~0.5 ms |
+
+What follows: at this size, one Redis isn't enough. Either split callers over several Redis servers, or ask less often (the leases below cut 4,800 questions to about 150). Keep numbers, not lists, except for small limits. And idle callers should cost nothing: every key expires.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    C[client] --> A["API process:<br/>which rules? who is it?"]
+    A --> M{"known to have<br/>to wait?"}
+    M -- yes --> R["429, Retry-After"]
+    M -- no --> L{"tokens left<br/>from a lease?"}
+    L -- yes --> G[the action]
+    L -- no --> S[("Redis:<br/>one script, all rules")]
+    S -- allowed --> G
+    S -- refused --> R
+    S -. "no answer" .-> F["what the rule says:<br/>allow, deny or local"]
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Who-is-asking | turns a request into a caller, an address, an account | — |
+| Rules file | which limits apply to which action | a bad new file is refused; the old rules stay |
+| Memory in each process | known refusals and leases | — (per process) |
+| Redis + script | the shared counters, and the decision | each rule's fallback |
+| Circuit breaker | stops asking a Redis that doesn't answer | — |
+
+A request that falls under two rules, where the second is full:
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant A as API process
+    participant R as Redis (script)
+    C->>A: search
+    A->>A: rules: search (per caller), search for everyone
+    A->>R: both rules at once
+    Note over R: caller has 12 left, everyone has 0 left
+    Note over R: one says no, so count nothing
+    R-->>A: no, try again in 40 ms
+    A->>A: remember that for 40 ms
+    A-->>C: 429, Retry-After 1
+    C->>A: search, 10 ms later
+    A-->>C: 429, from memory: Redis isn't asked
+```
+
+---
+
+## The API
+
+There's nothing to call: the limiter is a filter that runs before every action. What a client sees:
+
+```text
+GET /api/search
+200  RateLimit-Limit: 10  RateLimit-Remaining: 7  RateLimit-Reset: 3
+
+429  Retry-After: 4
+{"error": {"code": "rate_limited",
+           "message": "too many requests (search); try again in 4 s"}}
+```
+
+`429` means "you, too often". `503` means "we can't count right now, and for this action that means no". The headers never reveal the limit for everybody together: how full the service is, is the service's business.
+
+A rule, in the rules file:
+
+```yaml
+- name: search
+  for: demo#search
+  by: caller            # caller, ip, account or everyone
+  algorithm: token_bucket
+  limit: 60
+  per: 1m
+  burst: 20
+  plans: { pro: { limit: 6000, burst: 500 } }
+  without_redis: local  # allow, deny or local
+```
+
+Rules are attached to *actions*, not paths. `/api//login` and `/api/login.json` are different paths and the same action; a limiter keyed on paths can be walked around with a slash.
+
+---
+
+## The data model
+
+There's no database. The rules are a file; the counters live in Redis under `rule : algorithm : window : digest of who`. The digest means no email addresses lie around in Redis, and a rule that changes its algorithm starts with a fresh key instead of misreading the old one.
+
+| Algorithm | Redis type | Holds | Disappears |
+|---|---|---|---|
+| fixed window | hash | window number, count | with the window |
+| sliding window | hash | window number, count, previous count | after two windows |
+| sliding log | sorted set | one entry per request, by time | a window after the last request |
+| token bucket | hash | tokens, time of the last look | when it would be full again |
+| concurrency | sorted set | one entry per running request, by give-up time | with the last one |
+
+---
+
+## The five algorithms
+
+The classic test: a limit of 10 in 10 seconds. Somebody sends 10 requests 9.5 seconds into a window, and 10 more at 10.2 seconds.
+
+```mermaid
+flowchart TB
+    T["10 requests at 9.5 s, 10 more at 10.2 s<br/>limit: 10 in 10 s"] --> FW["fixed window:<br/>a new window began at 10 s"]
+    T --> SL["sliding log:<br/>looks back exactly 10 s"]
+    T --> SW["sliding window:<br/>estimates from two counters"]
+    T --> TB["token bucket:<br/>refills 1 token a second"]
+    FW --> F2["20 let through"]
+    SL --> S2["10"]
+    SW --> W2["10"]
+    TB --> B2["10, then one a second"]
+```
+
+I ran exactly that against the app's own script in Redis, with real time, aligned to Redis's clock:
+
+| Algorithm | At 9.5 s | At 10.2 s | Together |
+|---|---:|---:|---:|
+| fixed window | 10 | 10 | **20** |
+| sliding log | 10 | 0 | 10 |
+| sliding window | 10 | 0 | 10 |
+| token bucket | 10 | 0 | 10 |
+
+| Algorithm | Keeps | Good for |
+|---|---|---|
+| fixed window | 1 number | rough quotas: "10,000 a day", where twice the limit at midnight doesn't matter |
+| sliding log | the time of every request | small limits that matter: logins |
+| sliding window | 2 numbers | nearly everything |
+| token bucket | 2 numbers | APIs: "so many on average, so many at once" |
+| concurrency | who is running | slow, expensive work |
+
+**The sliding window in numbers.** Limit 10 in 10 seconds. The previous window had 8 requests, this one has 3 so far, and it's 4 seconds old. The last 10 seconds are 4 seconds of this window and 6 of the previous one, so 60% of the previous count still counts: 3 + 8 × 0.6 = 7.8. There's room for 2 more. It assumes the previous window's requests were spread evenly, which is wrong when they all came at its start or end, but never by more than the limit.
+
+**The token bucket in numbers.** 10 tokens per 10 seconds, at most 10 at once. Nobody came for a minute: the bucket has 10, not 60. Five requests at once leave 5. Three seconds later it has 8. Nothing runs in the background to fill it; the current number is worked out from the last one and the time that passed, whenever somebody asks.
+
+---
+
+## Why one script
+
+The obvious implementation, read the counter, compare, write it, is wrong as soon as there's more than one process:
+
+```mermaid
+sequenceDiagram
+    participant A as process A
+    participant R as Redis
+    participant B as process B
+    A->>R: GET count
+    R-->>A: 9
+    B->>R: GET count
+    R-->>B: 9
+    A->>R: 9 < 10: INCR (10)
+    B->>R: 9 < 10: INCR (11)
+    Note over R: limit 10, 11 let through
+```
+
+### Measured: 50 clients, limit 100
+
+50 concurrent clients sent 2,000 requests in total against a limit of 100, ten rounds each way:
+
+| | Let through, ten rounds |
+|---|---|
+| GET, compare, INCR | 123, 111, 122, 101, 122, 109, 137, 126, 124, 108 |
+| the script | 100, every round |
+
+Redis runs one script at a time, so nothing can happen between the script's read and its write. The script is also where the "all or nothing" across rules lives: it looks at every rule first and counts only if every one says yes.
+
+```lua
+-- One script decides for all the rules of a request. Redis runs one
+-- script at a time, so nothing happens between the read and the write.
+-- The time is Redis's own: the API machines' clocks never quite agree.
+local time = redis.call('TIME')
+local now = time[1] * 1000 + time[2] / 1000
+
+-- Tokens drip in at a steady rate, up to the capacity. A request takes
+-- some. Nothing runs in the background: the bucket is worked out when
+-- somebody asks.
+function look.token_bucket(key, r)
+  local tokens, at = numbers(key, 'tokens', 'at')
+  local rate = r.limit / r.window
+  tokens = math.min(r.capacity,
+    (tokens or r.capacity) + math.max(0, now - (at or now)) * rate)
+  r.free = tokens
+  r.retry, r.reset = (r.cost - tokens) / rate, (r.capacity - tokens) / rate
+  r.save = function()
+    r.reset = (r.capacity - tokens + r.take) / rate
+    redis.call('HSET', key, 'tokens', text(tokens - r.take), 'at', text(now))
+    redis.call('PEXPIRE', key, math.ceil(r.reset) + 1000) -- full = gone
+  end
+end
+
+-- Two counters. The window before counts for the part of it that is
+-- still in sight, as if its requests had been spread evenly.
+function look.sliding_window(key, r)
+  local window, count, before = numbers(key, 'window', 'count', 'before')
+  local this = math.floor(now / r.window)
+  if window == this - 1 then before, count = count, 0
+  elseif window ~= this then before, count = 0, 0 end
+  local passed = now - this * r.window
+  r.free = r.limit - count - before * (1 - passed / r.window)
+  -- (retry and reset times left out here)
+  r.save = function()
+    redis.call('HSET', key, 'window', this, 'count', count + r.take,
+               'before', before)
+    redis.call('PEXPIRE', key, math.ceil(2 * r.window - passed))
+  end
+end
+
+-- First pass: look at every rule. Second pass: count, but only if all
+-- of them said yes. What the second rule refuses doesn't use up the first.
+local rules, allowed = {}, true
+for i, key in ipairs(KEYS) do
+  local r = rule_from(ARGV, i)
+  look[r.algorithm](key, r)
+  r.free = r.free + 0.000001 -- 0.1 + 0.2 isn't 0.3
+  r.ok = r.free >= r.cost
+  if not r.ok and not r.shadow then allowed = false end
+  rules[i] = r
+end
+for _, r in ipairs(rules) do
+  if allowed and r.ok then r.save() end
+end
+```
+
+(Shortened: reading the arguments, the other three algorithms, and the reply are left out.)
+
+The `0.000001` has a story. The app's tests check that `Retry-After` is exact: at that moment the request works, and two milliseconds earlier it doesn't. That test once failed, because 0.1 + 0.2 isn't 0.3 in floating point, and somebody arriving exactly when told was refused.
+
+A plain `INCR` is atomic too, so why not use it? Because `INCR` then `EXPIRE` are two commands: die in between and the counter never expires. And with two rules, you've counted the first before you know what the second says.
+
+Calling the script from the API sends only its SHA-1 hash; Redis keeps scripts it has seen. A fresh or restarted Redis doesn't know it yet, and then the whole script is sent once:
+
+<CodeTabs>
+
+```go
+//go:embed check.lua
+var script string
+
+var sha = func() string {
+	sum := sha1.Sum([]byte(script))
+	return hex.EncodeToString(sum[:])
+}()
+
+// Check sends only the script's hash. Redis knows the script by it,
+// unless Redis is new or was restarted: then the whole script, once.
+func Check(ctx context.Context, rdb *redis.Client, keys []string,
+	args ...any) ([]int64, error) {
+	res, err := rdb.EvalSha(ctx, sha, keys, args...).Int64Slice()
+	if err != nil && redis.HasErrorPrefix(err, "NOSCRIPT") {
+		res, err = rdb.Eval(ctx, script, keys, args...).Int64Slice()
+	}
+	// A pooled connection that died with a Redis restart: go-redis
+	// drops it and tries again on a fresh one by itself (MaxRetries).
+	return res, err
+}
+```
+
+```ts
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+
+const SCRIPT = readFileSync(new URL('check.lua', import.meta.url), 'utf8')
+const SHA = createHash('sha1').update(SCRIPT).digest('hex')
+
+// Sends only the script's hash. Redis knows the script by it, unless
+// Redis is new or was restarted: then the whole script, once.
+export async function check(
+  redis: RedisClient, keys: string[], args: (string | number)[],
+): Promise<number[]> {
+  const call = (command: string, body: string) =>
+    redis.sendCommand([command, body, String(keys.length), ...keys,
+      ...args.map(String)]) as Promise<number[]>
+  try {
+    return await call('EVALSHA', SHA)
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('NOSCRIPT')) {
+      return call('EVAL', SCRIPT)
+    }
+    // A timeout is not retried: Redis is away, and asking again would
+    // only wait twice.
+    throw err
+  }
+}
+```
+
+```rust
+const SCRIPT: &str = include_str!("check.lua");
+
+fn sha() -> String {
+    hex::encode(Sha1::digest(SCRIPT.as_bytes()))
+}
+
+/// Sends only the script's hash. Redis knows the script by it, unless
+/// Redis is new or was restarted: then the whole script, once.
+pub async fn check(redis: &mut MultiplexedConnection, keys: &[&str],
+                   args: &[String]) -> RedisResult<Vec<i64>> {
+    let call = |command: &str, body: String| {
+        let mut cmd = redis::cmd(command);
+        cmd.arg(body).arg(keys.len()).arg(keys).arg(args);
+        cmd
+    };
+    match call("EVALSHA", sha()).query_async(redis).await {
+        Err(e) if e.kind() == ErrorKind::NoScriptError => {
+            call("EVAL", SCRIPT.to_string()).query_async(redis).await
+        }
+        // A timeout is not retried: Redis is away, and asking again
+        // would only wait twice.
+        other => other,
+    }
+}
+```
+
+```ruby
+SCRIPT = File.read(File.join(__dir__, "check.lua")).freeze
+SHA = Digest::SHA1.hexdigest(SCRIPT).freeze
+
+def run(keys, arguments)
+  @redis.with do |connection|
+    begin
+      decide(connection, keys, arguments)
+    rescue RedisClient::TimeoutError, RedisClient::CannotConnectError
+      raise # it is away; asking twice would only wait twice
+    rescue RedisClient::ConnectionError
+      # Redis was restarted while this connection lay in the pool. Each
+      # of them would let one request through unchecked. Ask again: at
+      # worst this counts twice.
+      decide(connection, keys, arguments)
+    end
+  end
+end
+
+# Send only the script's hash. Redis knows the script by it, unless
+# Redis is new or was restarted: then send the whole script once.
+def decide(connection, keys, arguments)
+  connection.call("EVALSHA", SHA, keys.size, *keys, *arguments)
+rescue RedisClient::NoScriptError
+  connection.call("EVAL", SCRIPT, keys.size, *keys, *arguments)
+end
+```
+
+</CodeTabs>
+
+All four versions, starting with a Redis that hasn't seen the script, print: `Redis knows the script before: false / allowed, limit 3: 1 1 1 0 / knows it after: true`.
+
+---
+
+## Asking Redis less
+
+Two tricks cut the traffic to Redis, both based on what can't change:
+
+- **Refusals from memory.** Redis said "try again in 40 seconds". Until then the answer can't change, so nobody has to ask. This has a pleasant property: the harder somebody hammers, the less each attempt costs. (Not for concurrency limits: a place can free up at any moment.)
+- **Leases.** A rule with `lease: 20` takes 20 tokens at once and spends them in the process. The price: tokens a process doesn't use within a second are lost, so slightly *fewer* than the limit get through, never more.
+
+```mermaid
+sequenceDiagram
+    participant P as API process
+    participant R as Redis
+    P->>R: request 1: one token, and lease 19 more
+    R-->>P: ok, 20 taken
+    Note over P: requests 2 to 20 spend the lease: Redis isn't asked
+    Note over P: a second later, unused tokens expire
+    P->>R: request 21: lease again
+```
+
+Both live in memory with a fixed number of entries, so an attacker with a million addresses can't fill a process's memory.
+
+---
+
+## When Redis is gone
+
+| `without_redis` | Effect | Used for |
+|---|---|---|
+| `allow` | no limit | the default: a missing limit beats a closed shop |
+| `local` | each process counts for itself, with its share of the limit | search |
+| `deny` | `503` | logins: guessing passwords is worse than waiting |
+
+**A frozen Redis is worse than a gone one**, because every request waits for the timeout before learning what the one before it learned. So the timeout is 50 ms, and after three failures in a row a circuit breaker stops asking for a second. Then one request tries; the others carry on without.
+
+```mermaid
+stateDiagram-v2
+    [*] --> closed
+    closed --> open : 3 failures in a row
+    open --> trying : after 1 s, one request asks
+    trying --> closed : Redis answered
+    trying --> open : it didn't
+```
+
+<CodeTabs>
+
+```go
+var ErrOpen = errors.New("breaker open: going on without Redis")
+
+// Breaker stops asking a Redis that doesn't answer. After a few failures
+// in a row nobody asks for a second; then one request tries, and the
+// others go on without.
+type Breaker struct {
+	mu        sync.Mutex
+	failures  int
+	openUntil time.Time // zero: closed
+	now       func() time.Time
+}
+
+func (b *Breaker) Call(ask func() error) error {
+	b.mu.Lock()
+	if !b.openUntil.IsZero() {
+		if b.now().Before(b.openUntil) {
+			b.mu.Unlock()
+			return ErrOpen
+		}
+		// This one tries; the others go on without for another second.
+		b.openUntil = b.now().Add(breakerSeconds)
+	}
+	b.mu.Unlock()
+
+	err := ask()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err != nil {
+		if b.failures++; b.failures >= breakerFailures {
+			b.openUntil = b.now().Add(breakerSeconds)
+		}
+		return err
+	}
+	b.failures, b.openUntil = 0, time.Time{}
+	return nil
+}
+```
+
+```ts
+export class Open extends Error {}
+
+// Stops asking a Redis that doesn't answer. After a few failures in a
+// row nobody asks for a second; then one request tries, and the others
+// go on without.
+export class Breaker {
+  private failures = 0
+  private openUntil: number | null = null // ms; null: closed
+
+  constructor(private now: () => number = Date.now) {}
+
+  async call<T>(ask: () => Promise<T>): Promise<T> {
+    if (this.openUntil !== null) {
+      if (this.now() < this.openUntil) throw new Open()
+      // This one tries; the others go on without for another second.
+      this.openUntil = this.now() + BREAKER_MS
+    }
+    let result: T
+    try {
+      result = await ask()
+    } catch (err) {
+      if (++this.failures >= BREAKER_FAILURES) {
+        this.openUntil = this.now() + BREAKER_MS
+      }
+      throw err
+    }
+    this.failures = 0
+    this.openUntil = null
+    return result
+  }
+}
+```
+
+```rust
+/// Stops asking a Redis that doesn't answer. After a few failures in a
+/// row nobody asks for a second; then one request tries, and the others
+/// go on without.
+pub struct Breaker {
+    state: Mutex<(u32, Option<Instant>)>, // failures, open until
+}
+
+#[derive(Debug)]
+pub enum Refused<E> {
+    Open,
+    Failed(E),
+}
+
+impl Breaker {
+    pub async fn call<T, E, F>(&self, now: Instant, ask: F)
+        -> Result<T, Refused<E>>
+    where
+        F: Future<Output = Result<T, E>>,
+    {
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(until) = state.1 {
+                if now < until {
+                    return Err(Refused::Open);
+                }
+                // This one tries; the others go on without for a second.
+                state.1 = Some(now + BREAKER_TIME);
+            }
+        } // never hold the lock while waiting for Redis
+        let result = ask.await;
+        let mut state = self.state.lock().unwrap();
+        match result {
+            Ok(value) => {
+                *state = (0, None);
+                Ok(value)
+            }
+            Err(e) => {
+                state.0 += 1;
+                if state.0 >= BREAKER_FAILURES {
+                    state.1 = Some(now + BREAKER_TIME);
+                }
+                Err(Refused::Failed(e))
+            }
+        }
+    }
+}
+```
+
+```ruby
+# When Redis is away, every request would wait for its timeout, only to
+# learn what the one before it learned. After a few failures in a row
+# nobody asks for a second; then one request tries, and the others go
+# on without.
+class Breaker
+  class Open < StandardError; end
+
+  def initialize
+    @lock = Mutex.new
+    @failures = 0
+    @open_until = nil
+  end
+
+  def call
+    @lock.synchronize do
+      if @open_until
+        raise Open if Limits.now < @open_until
+
+        # This one tries; the others go on without for another second.
+        @open_until = Limits.now + SECONDS
+      end
+    end
+    begin
+      result = yield
+    rescue RedisClient::Error
+      @lock.synchronize do
+        @open_until = Limits.now + SECONDS if (@failures += 1) >= FAILURES
+      end
+      raise
+    end
+    @lock.synchronize { @failures, @open_until = 0, nil }
+    result
+  end
+end
+```
+
+</CodeTabs>
+
+All four versions run the same timeline, with a fake clock, and print the same:
+
+| Time | Redis | Result |
+|---|---|---|
+| 0.0 s, 0.1 s, 0.2 s | fails | asked, failed (three in a row: open) |
+| 0.5 s | | open: not asked |
+| 1.3 s | fails | asked (the one that tries), failed: open again |
+| 1.5 s | | open |
+| 2.4 s | answers | asked, ok: closed |
+| 2.5 s | answers | asked, ok |
+
+One more detail from the Ruby code: after a Redis restart, the connections in the pool are dead without knowing it. Each would fail once and let one request through unchecked, so a connection error (not a timeout) is retried once on a fresh connection.
+
+---
+
+## Who is asking?
+
+Most limiters aren't defeated in the algorithm. They're walked around in the part that decides who is asking:
+
+```mermaid
+flowchart TB
+    Q[request] --> K{"API key known?"}
+    K -- yes --> CK["count by the key's owner"]
+    K -- "no, or made up" --> IP{"the address"}
+    IP --> XF["X-Forwarded-For: only what<br/>our own proxies added"]
+    XF --> V6{"IPv6?"}
+    V6 -- yes --> P64["count the /64"]
+    V6 -- no --> P32["count the address"]
+    Q --> LG{"a login?"}
+    LG -- yes --> BOTH["count by address AND by account<br/>(normalized email)"]
+```
+
+- **An unknown API key isn't an identity.** Otherwise a made-up key per request is a fresh limit per request. Unknown keys count by address.
+- **`X-Forwarded-For` is what the client says,** except for what our own proxies appended. Rails' `remote_ip` also believes the `Client-IP` header from anybody; the first version used it, and a test got around every limit with that header.
+- **IPv6**: one customer can have 18 quintillion addresses, so the /64 counts as one.
+- **Logins** count by address *and* by account: one address trying many accounts, and many addresses trying one. `Ann@X.com ` and `ann@x.com` are one account. The price: somebody can lock Ann out for a while on purpose. Real systems ask for a captcha instead.
+
+---
+
+## Measured: the demo
+
+The app's demo starts three API processes and its own Redis, then runs 24 clients against them. My run:
+
+| Scenario | Result |
+|---|---|
+| exact limit across 3 processes | 2,400 requests, limit 500: 500 let through |
+| rate: 200 a second, 100 at once | 47,387 asked in 5 s, 1,099 let through (at most 1,100) |
+| leases | limit 3,000, 4,800 asked: 2,982 let through, Redis asked 153 times |
+| Redis frozen | all 30,340 let through (rule says `allow`); half within 2.3 ms, slowest 61 ms |
+| Redis answers again | 5 of 120 let through, limit 5 |
+| Redis gone, `local` | 300 of 720 let through, limit 300 |
+| Redis gone, login (`deny`) | 120 of 120 got `503` |
+| a new, empty Redis | 5 of 120 let through, limit 5 |
+
+The lease row shows the trade-off in both directions: Redis was asked 153 times instead of 4,800, and 18 requests fewer than the limit got through, because tokens leased to a process expired unused.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Processes racing on one counter | one Lua script; Redis runs one at a time |
+| The second rule refusing after the first counted | look at all rules first, count only if all say yes |
+| Clocks of API machines disagree | the script uses Redis's clock |
+| A counter that never expires | the script sets the expiry in the same step |
+| Hammering clients | refusals answered from memory |
+| Too many questions for Redis | leases |
+| A frozen Redis | 50 ms timeout and a circuit breaker |
+| Dead pooled connections after a restart | retry once on a fresh connection |
+| Made-up API keys | unknown keys count by address |
+| Spoofed forwarding headers | only what our proxies added counts |
+| Many IPv6 addresses | count the /64 |
+| Odd paths | rules attach to actions, not paths |
+| A memory flood from many callers | fixed-size memory for refusals and leases |
+
+---
+
+## When things break
+
+| Broken | What happens |
+|---|---|
+| Redis is gone | each rule does what it says: `deny` answers `503`, `allow` and `local` go on |
+| Redis hangs | the first three requests wait 50 ms, then the same as gone |
+| Redis restarts empty | everybody has a full limit again; for most rules nobody minds |
+| An API process dies | its leases are lost: slightly too few get through for a second |
+| It dies during a slow request | that concurrency place stays taken until the rule's time runs out |
+| A mistake in the rules file | the new file is refused; the old rules stay |
+
+What I'd watch: refusals per rule, how often rules answer from their fallback, the breaker's state, Redis latency at the 99th percentile, and shadow rules' "would have refused" counts before switching them on.
+
+---
+
+## Scaling further
+
+1. **Start earlier.** A flood has to stop at the CDN or load balancer; here every refused request still costs a process a moment. Both layers are needed: only the application knows accounts and plans.
+2. **Several Redis servers,** split by caller. One script can only see keys on one server, so a hash tag like `{caller}` keeps a caller's keys together. The counter for everyone doesn't fit that scheme and needs leases.
+3. **Several regions:** each region gets its own counters and a share of the limit. An exact worldwide limit would cost a trip around the world per request.
+4. **Fairness:** with one limit for everyone, one loud customer can use it all. Each customer needs their own limit below the shared one.
+5. **Cost by work, not by request:** count rows, or the tokens of a language model, and correct the estimate afterwards.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Counters in Redis | one limit across all processes | a network trip per request, and something that can fail |
+| All rules in one script | all or nothing | in a cluster, all keys must be on one server |
+| Remember refusals | attackers cost little | nothing, except for concurrency limits, which aren't remembered |
+| Leases | far fewer questions | unused tokens are lost |
+| `allow` by default | Redis is never the reason the shop is down | no limit during that time |
+| Rules on actions | no way around through odd paths | must run inside the application, after routing |
+
+---
+
+## Questions you might get
+
+**Which algorithm would you choose?** Token bucket for APIs, because people think in "so many on average, so many at once". Sliding window when only one number is wanted. Sliding log for logins.
+
+**What's wrong with a fixed window?** Twice the limit around the border, measured above. For "10,000 a day" it doesn't matter.
+
+**How do you limit across regions?** Give each region a share of the limit and move shares around now and then. An exact number needs one place to ask, and that place is far away for somebody.
+
+**What does a good client do after a 429?** Wait for `Retry-After` and add a little random time. Without the randomness, all refused clients come back at the same moment.
+
+**Where does the limiter live?** At the edge for floods and addresses, in the API for accounts and plans. Both.
+
+---
+
+## Looking back
+
+I expected the algorithms to be the interesting part, and they're the easy part: a few lines each, and a test against a naive implementation catches their mistakes. The interesting parts were the ones around them. The race that the script prevents is invisible in a test with one process. The `Client-IP` header made every limit decorative until a test tried it. And the question of what happens when Redis is gone has no single right answer; it has a right answer per rule, which is why it lives in the rules file.
+
+The race measurement is the one I'd show anyone who says "just use GET and INCR". On a limit of 100, up to 37 extra requests got through. On a login form, those are 37 extra password guesses.
