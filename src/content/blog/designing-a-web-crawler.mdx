@@ -1,0 +1,966 @@
+---
+title: "Designing a Web Crawler: Polite, Patient, and Hard to Fool"
+excerpt: "Fetch a page, follow its links, repeat: twenty lines of code. Then the real web arrives. Sites that fall over when you're fast, the same article under fifty addresses, calendars that never end, and links that point into your own network. A queue by website instead of by page, a hash that forgives small changes, and a guard that has to check the address it actually connects to."
+publishedAt: 2026-12-25T23:00:00Z
+readingTime: 15
+tags: ["system-design", "crawler", "postgres", "security"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A crawler is the first program many people write against the web. Fetch a page, find its links, put them in a queue, repeat. It fits on one screen, and for an afternoon it works.
+
+Then it meets the real web. A small shop's server falls over because you sent ten requests at once. The same article turns up under fifty addresses, with tracking parameters, a print version and a mobile version. A calendar has a "next month" link, forever. And somebody puts a link to `http://169.254.169.254/` on their page, which, from inside a cloud server, is the address that hands out its credentials.
+
+I built one with Rails and Postgres, plus three fake websites full of traps for it to walk into. This article goes through the design and measures the parts where the obvious idea is wrong.
+
+**The short version:** every address ever seen is a row in Postgres, and the rows with a due time are the queue. A worker doesn't claim a *page*, it claims a *website*. That makes politeness automatic: nobody else gets that site until it's handed back, after a pause. Each fetch has limits on time, size and where it may connect, copies are recognised by a hash that forgives small changes, and every page decides for itself how soon to come back.
+
+The code samples are trimmed to what matters, with a tab per language, and I ran all of them except one: the TypeScript version that talks to Postgres was only type-checked. The Ruby tab is the app's own code, trimmed. The SQL tab shows the tables and the queries.
+
+---
+
+## What it has to do
+
+- Start from a few pages, follow links, keep the text, make it searchable.
+- **Be polite:** obey `robots.txt`, one request at a time per site, with a pause in between.
+- Fetch every page once, however its address is written. Notice copies.
+- Don't get stuck in sites without an end.
+- Come back: often to pages that change, rarely to pages that don't.
+- Run for weeks. Stop, crash and restart without losing anything.
+
+Left out: running JavaScript (that needs a whole browser per page), images and PDFs.
+
+---
+
+## The numbers
+
+Say a billion pages a month:
+
+| | Calculation | Result |
+|---|---|---:|
+| Fetches | 1 billion / 30 days | ~400/s |
+| Traffic | 400/s × 100 KB | 40 MB/s |
+| Text kept | 1 billion × 10 KB | 10 TB a month |
+| Fetches in flight | 400/s × 1 s each | ~400, nearly all waiting |
+| Sites in progress | at one request per second per site | **at least 400** |
+
+The last line is the one that shapes everything. A crawler can't go faster by adding workers, because politeness is the limit, not the machines. Four hundred fetches a second means four hundred *different sites* at any moment. So the queue has to be organised by site, not by page.
+
+The rest is modest. 400 requests a second is a small number for one machine, as long as the waiting is cheap. Most of a fetch is waiting for somebody else's server.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    S["seeds"] --> D[("Postgres: sites, addresses,<br/>pages, links")]
+    D -- "claim a site" --> W["workers"]
+    W -- "robots.txt, then one page" --> WEB["the web"]
+    WEB --> W
+    W -- "text, new addresses,<br/>when to come back" --> D
+    D --> Q["search API"]
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Postgres | everything: the queue, the pages, the links | nothing is crawled; nothing is lost either |
+| Workers | claim a site, fetch, parse, store | the queue waits; a claimed site is free again after a minute |
+| Search API | words in, pages out | crawling goes on |
+
+There's no Redis and no job queue. The table of addresses *is* the queue, and that's a deliberate choice: a crawler runs for weeks, gets restarted and upgraded, and its queue is the work of all those weeks. It should live where backups and transactions are.
+
+### One step of one worker
+
+```mermaid
+flowchart TB
+    A["claim a site that may be asked now"] --> B["robots.txt fresh, address allowed,<br/>not a private network?"]
+    B --> E["fetch: 20 s and 2 MB at most"]
+    E -- "200" --> F["store the text, add its links<br/>(a copy keeps them to itself)"]
+    E -- "304, 3xx, 404, 500" --> X["mark the address,<br/>decide when to try again"]
+    F --> G["give the site back after a pause"]
+    X --> G
+```
+
+Every step can end early. A forbidden address is marked and skipped, and the site is handed back at once, since nothing was fetched.
+
+---
+
+## The API
+
+| Request | What it does |
+|---|---|
+| `POST /v1/seeds` | a page to start from |
+| `GET /v1/stats` | how far it is |
+| `GET /v1/search?q=` | find pages |
+| `GET /v1/pages/:id` | one page and its text |
+
+```text
+POST /v1/seeds {"url": "http://news.localhost:8108/"}
+202 {"id": 1, "url": "http://news.localhost:8108/", "status": "new"}
+```
+
+Search results are ordered by how well the words match, times how many *other* sites link to the page. That's a small cousin of PageRank: links from your own site don't count, because every site links to itself.
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    HOSTS ||--o{ URLS : "has"
+    URLS ||--o| PAGES : "has text"
+    URLS ||--o{ LINKS : "from, to"
+    HOSTS {
+        text origin "http://news.example"
+        timestamp next_fetch_at "polite, and a lease"
+    }
+    URLS {
+        text url_hash "unique"
+        int depth "clicks from a seed"
+        timestamp due_at "NULL: never again"
+    }
+    PAGES {
+        text text_hash "exact copy"
+        bigint simhash "near copy"
+        int_array bands "to find near ones"
+    }
+```
+
+`urls` and `pages` are separate on purpose. Most addresses never become a page: they're redirects, forbidden, broken or not HTML. And the queue should stay small and quick to search, without 100 KB of text in every row.
+
+The address is indexed by its hash and not by itself, because an address can be longer than an index entry may be.
+
+| Index | The question it answers |
+|---|---|
+| `hosts (next_fetch_at)` | which site may be asked now? |
+| `urls (host_id, depth, id) WHERE due_at IS NOT NULL` | that site's most important page. Finished pages aren't in it |
+| `urls (url_hash)`, unique | do we know this address? |
+| `pages (text_hash)`, GIN on `bands` | do we know this text, or nearly? |
+
+---
+
+## Politeness is a column
+
+The obvious queue hands out pages: "give me the next due URL". With ten workers, the next ten due URLs are often on the same site, because sites are crawled in bursts. Ten requests at once to a small shop is how crawlers get blocked, or worse, how small shops go down.
+
+So workers claim a **site**: one whose `next_fetch_at` has passed. Claiming moves that time a minute ahead, and that one column does three jobs at once:
+
+```mermaid
+sequenceDiagram
+    participant W1 as worker 1
+    participant H as hosts row: news
+    participant W7 as worker 7
+    W1->>H: next_fetch_at has passed: mine, until now + 1 min
+    W7->>H: not yet due: skip it
+    W1->>W1: fetch one page, 200 ms
+    W1->>H: done: next_fetch_at = now + pause
+    Note over H: the site rests
+    W7->>H: due again: mine
+```
+
+1. Nobody else gets the site while a fetch is running. **One request at a time.**
+2. Handing it back sets the time to "now plus the pause". **The pause.**
+3. If the worker dies, the minute runs out, and the site is free again. **A lease.**
+
+<CodeTabs>
+
+```go
+// Claim picks a site, not a page, and then that site's best page. ok is
+// false when nothing may be fetched right now.
+func Claim(ctx context.Context, db *sql.DB) (host, url int64, ok bool,
+	err error) {
+	err = db.QueryRowContext(ctx, `
+		UPDATE hosts SET next_fetch_at = now() + interval '1 minute'
+		 WHERE id = (
+		   SELECT id FROM hosts h WHERE next_fetch_at <= now()
+		      AND EXISTS (SELECT FROM urls u
+		                  WHERE u.host_id = h.id AND u.due_at <= now())
+		    ORDER BY next_fetch_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+		RETURNING id`).Scan(&host)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, false, nil
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	// Fewest clicks from a seed first.
+	err = db.QueryRowContext(ctx, `
+		SELECT id FROM urls WHERE host_id = $1 AND due_at <= now()
+		 ORDER BY depth, id LIMIT 1`, host).Scan(&url)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, false, nil // the lease runs out by itself
+	}
+	return host, url, err == nil, err
+}
+
+// GiveBack frees the site, after a pause.
+func GiveBack(ctx context.Context, db *sql.DB, host int64,
+	pause time.Duration) error {
+	_, err := db.ExecContext(ctx, `
+		UPDATE hosts SET next_fetch_at = now() + make_interval(secs => $2)
+		 WHERE id = $1`, host, pause.Seconds())
+	return err
+}
+```
+
+```ts
+// Picks a site, not a page, and then that site's best page.
+// null: nothing may be fetched right now.
+export async function claim(
+  db: Client,
+): Promise<{ host: string; url: string } | null> {
+  const hosts = await db.query<{ id: string }>(`
+    UPDATE hosts SET next_fetch_at = now() + interval '1 minute'
+     WHERE id = (
+       SELECT id FROM hosts h WHERE next_fetch_at <= now()
+          AND EXISTS (SELECT FROM urls u
+                      WHERE u.host_id = h.id AND u.due_at <= now())
+        ORDER BY next_fetch_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+    RETURNING id`)
+  if (hosts.rows.length === 0) return null
+
+  const host = hosts.rows[0].id
+  // Fewest clicks from a seed first.
+  const urls = await db.query<{ id: string }>(`
+    SELECT id FROM urls WHERE host_id = $1 AND due_at <= now()
+     ORDER BY depth, id LIMIT 1`, [host])
+  return urls.rows.length ? { host, url: urls.rows[0].id } : null
+}
+
+// Frees the site, after a pause.
+export async function giveBack(
+  db: Client, host: string, seconds: number,
+): Promise<void> {
+  await db.query(`
+    UPDATE hosts SET next_fetch_at = now() + make_interval(secs => $2)
+     WHERE id = $1`, [host, seconds])
+}
+```
+
+```rust
+/// Picks a site, not a page, and then that site's best page.
+/// None: nothing may be fetched right now.
+pub async fn claim(db: &PgPool) -> sqlx::Result<Option<(i64, i64)>> {
+    let host: Option<i64> = sqlx::query_scalar(
+        "UPDATE hosts SET next_fetch_at = now() + interval '1 minute'
+          WHERE id = (
+            SELECT id FROM hosts h WHERE next_fetch_at <= now()
+               AND EXISTS (SELECT FROM urls u
+                   WHERE u.host_id = h.id AND u.due_at <= now())
+             ORDER BY next_fetch_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+         RETURNING id")
+        .fetch_optional(db).await?;
+    let Some(host) = host else { return Ok(None) };
+
+    // Fewest clicks from a seed first.
+    let url: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM urls WHERE host_id = $1 AND due_at <= now()
+          ORDER BY depth, id LIMIT 1")
+        .bind(host).fetch_optional(db).await?;
+    Ok(url.map(|url| (host, url)))
+}
+
+/// Frees the site, after a pause.
+pub async fn give_back(db: &PgPool, host: i64, pause: f64)
+    -> sqlx::Result<()> {
+    sqlx::query("UPDATE hosts
+                    SET next_fetch_at = now() + make_interval(secs => $2)
+                  WHERE id = $1")
+        .bind(host).bind(pause).execute(db).await?;
+    Ok(())
+}
+```
+
+```ruby
+LEASE = 60 # seconds: much longer than one fetch may take
+
+CLAIM = <<~SQL
+  UPDATE hosts SET next_fetch_at = :lease WHERE id = (
+    SELECT id FROM hosts h WHERE next_fetch_at <= :now
+      AND EXISTS (SELECT FROM urls u
+                  WHERE u.host_id = h.id AND u.due_at <= :now)
+    ORDER BY next_fetch_at LIMIT 1 FOR UPDATE SKIP LOCKED
+  ) RETURNING *
+SQL
+
+# Returns [host, url], or nil when nothing may be fetched right now.
+def claim
+  now = Time.current
+  host = Host.find_by_sql([CLAIM, { now:, lease: now + LEASE }]).first
+  return unless host
+
+  url = host.urls.where(due_at: ..now).order(:depth, :id).first
+  [host, url] if url
+end
+
+# Done with this site: nobody gets it before the pause is over.
+def give_back(host, pause)
+  Host.where(id: host.id).update_all(next_fetch_at: pause.seconds.from_now)
+end
+```
+
+```sql
+CREATE TABLE hosts (
+  id            bigserial PRIMARY KEY,
+  origin        text NOT NULL UNIQUE,     -- http://news.example
+  next_fetch_at timestamp NOT NULL,       -- polite, and a lease
+  delay         float8 NOT NULL DEFAULT 1 -- seconds, from robots.txt
+);
+CREATE TABLE urls (
+  id       bigserial PRIMARY KEY,
+  host_id  bigint NOT NULL REFERENCES hosts,
+  url_hash text NOT NULL UNIQUE,  -- an address can be too long to index
+  depth    int NOT NULL,          -- clicks from a seed
+  due_at   timestamp              -- NULL: never again
+);
+CREATE INDEX ON hosts (next_fetch_at);
+CREATE INDEX ON urls (host_id, depth, id) WHERE due_at IS NOT NULL;
+
+-- Claim a site, not a page. Moving next_fetch_at a minute ahead keeps
+-- everybody else away, and frees it by itself if this worker dies.
+UPDATE hosts SET next_fetch_at = now() + interval '1 minute'
+ WHERE id = (
+   SELECT id FROM hosts h
+    WHERE next_fetch_at <= now()
+      AND EXISTS (SELECT FROM urls u
+                   WHERE u.host_id = h.id AND u.due_at <= now())
+    ORDER BY next_fetch_at
+    LIMIT 1
+      FOR UPDATE SKIP LOCKED
+ )
+RETURNING id, origin, delay;
+
+-- Its most important page: fewest clicks from a seed.
+SELECT id, url FROM urls
+ WHERE host_id = $1 AND due_at <= now()
+ ORDER BY depth, id
+ LIMIT 1;
+
+-- Done: give the site back, after a pause.
+UPDATE hosts SET next_fetch_at = now() + make_interval(secs => $2)
+ WHERE id = $1;
+```
+
+</CodeTabs>
+
+`FOR UPDATE SKIP LOCKED` lets many workers ask at the same moment without waiting for each other: a row that somebody is busy claiming is simply skipped.
+
+The pause is at least the site's `Crawl-delay`, and at least ten times as long as the last answer took. A slow answer means a struggling server, so the crawler backs off by itself when a site has a bad day.
+
+### Measured: pages versus sites
+
+Ten workers, three sites with 200 addresses each, a fetch that takes 50 ms, and a pause of 200 ms per site. The Go version, against Postgres, for ten seconds each:
+
+| Queue of | Fetches | At once, per site | Shortest gap on one site |
+|---|---:|---:|---:|
+| pages | 600 | 4 | 0.5 ms |
+| sites | 120 | 1 | 251 ms |
+
+The queue of pages got through all 600 addresses, and it's exactly the crawler you don't want to be: four requests at once on every site, half a millisecond apart. The queue of sites does what was promised, and its speed is what politeness allows: three sites, one fetch every 250 ms each.
+
+That's the numbers table again. To crawl faster, you need more sites, not more workers.
+
+---
+
+## Which page first?
+
+Fewest clicks from a seed, the `depth`. That's breadth-first: a site's front page and what it links to, before page 847 of its archive. Depth-first follows one site into its archive and may never come back up.
+
+Real crawlers also weigh how many sites link to a page, and how often it changes.
+
+---
+
+## One page, one address
+
+`HTTP://A.com:80/x/../b?utm_source=mail#top` and `http://a.com/b` are the same page. Before an address is hashed and stored, it's cleaned:
+
+| Written | Rule | Becomes |
+|---|---|---|
+| `HTTP://A.com` | scheme and name in lower case | `http://a.com/` |
+| `http://a.com:80/b` | the normal port is left out | `http://a.com/b` |
+| `http://a.com/x/../b` | resolve `..` | `http://a.com/b` |
+| `http://a.com/%7Eana` | undo escapes that aren't needed | `http://a.com/~ana` |
+| `http://a.com/b?utm_source=mail` | remove tracking | `http://a.com/b` |
+| `http://a.com/b?y=2&x=1` | sort the parameters | `http://a.com/b?x=1&y=2` |
+| `http://a.com/b#top` | the part after `#` never reaches the server | `http://a.com/b` |
+
+Then a unique index decides. When two workers find the same link at the same moment, both insert it, and one insert does nothing. They insert in sorted order, so that two batches never wait for each other in a circle.
+
+At billions of addresses, people put a Bloom filter in front of the database: about 1.2 GB for a billion addresses at 1% errors. It can say "definitely new" without a disk. The errors go one way only: 1% of new addresses look known, so those are checked in the database.
+
+---
+
+## Copies
+
+Exact copies are easy: the same SHA-256 of the text. Near copies are the problem: a print version, the same article with another date at the bottom, a page with a different "related articles" box.
+
+A normal hash changes completely when one letter does. A **simhash** is built the other way around:
+
+```mermaid
+flowchart TB
+    P["every 3 words in a row:<br/>a piece, hashed to 64 bits"] --> V["each bit position: more pieces<br/>with a 1, or with a 0? The majority wins"]
+    V --> R["one changed word changes 3 votes<br/>out of hundreds: most bits stay"]
+```
+
+Two texts whose simhashes differ in at most 3 of 64 bits count as copies.
+
+<CodeTabs>
+
+```go
+var word = regexp.MustCompile(`[\p{L}\p{Nd}]+`)
+
+const minWords = 50 // shorter texts are close to each other by accident
+
+// Simhash: similar texts get hashes with few different bits.
+func Simhash(text string) (uint64, bool) {
+	words := word.FindAllString(strings.ToLower(text), 5000)
+	if len(words) < minWords {
+		return 0, false
+	}
+	var votes [64]int
+	seen := map[string]bool{}
+	for i := 0; i+3 <= len(words); i++ {
+		three := strings.Join(words[i:i+3], " ")
+		// Each piece counts once: a menu that repeats "link link link"
+		// on every page would otherwise outvote the article.
+		if seen[three] {
+			continue
+		}
+		seen[three] = true
+		sum := md5.Sum([]byte(three))
+		hash := binary.LittleEndian.Uint64(sum[:8])
+		for bit := range 64 {
+			votes[bit] += int(hash>>bit&1)*2 - 1 // +1 or -1
+		}
+	}
+	var hash uint64
+	for bit, vote := range votes {
+		if vote > 0 {
+			hash |= 1 << bit
+		}
+	}
+	return hash, true
+}
+
+// Bands: a copy differs in at most 3 bits. Then at least one of these 4
+// pieces is equal, and an index can find an equal number.
+func Bands(hash uint64) [4]int32 {
+	var out [4]int32
+	for i := range 4 {
+		out[i] = int32(i<<16 | int(hash>>(i*16)&0xffff))
+	}
+	return out
+}
+
+func Distance(a, b uint64) int { return bits.OnesCount64(a ^ b) }
+```
+
+```ts
+import { createHash } from 'node:crypto'
+
+const MIN_WORDS = 50 // shorter texts are close to each other by accident
+
+// Similar texts get hashes with few different bits.
+export function simhash(text: string): bigint | null {
+  const words = (text.toLowerCase().match(/[\p{L}\p{Nd}]+/gu) ?? [])
+    .slice(0, 5000)
+  if (words.length < MIN_WORDS) return null
+
+  const votes = new Array<number>(64).fill(0)
+  // Each piece counts once: a menu that repeats "link link link" on
+  // every page would otherwise outvote the article.
+  const pieces = new Set<string>()
+  for (let i = 0; i + 3 <= words.length; i++) {
+    pieces.add(words.slice(i, i + 3).join(' '))
+  }
+  for (const three of pieces) {
+    const hash = createHash('md5').update(three).digest()
+      .readBigUInt64LE(0)
+    for (let bit = 0; bit < 64; bit++) {
+      votes[bit] += (hash >> BigInt(bit)) & 1n ? 1 : -1
+    }
+  }
+  return votes.reduce(
+    (hash, vote, bit) => vote > 0 ? hash | (1n << BigInt(bit)) : hash, 0n)
+}
+
+// A copy differs in at most 3 bits. Then at least one of these 4 pieces
+// is equal, and an index can find an equal number.
+export const bands = (hash: bigint): number[] =>
+  [0, 1, 2, 3].map((i) =>
+    (i << 16) | Number((hash >> BigInt(i * 16)) & 0xffffn))
+
+export const distance = (a: bigint, b: bigint): number =>
+  [...(a ^ b).toString(2)].filter((b) => b === '1').length
+```
+
+```rust
+use md5::{Digest, Md5};
+use std::collections::HashSet;
+
+const MIN_WORDS: usize = 50; // shorter texts are close by accident
+
+/// Similar texts get hashes with few different bits.
+pub fn simhash(text: &str) -> Option<u64> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_alphabetic() || c.is_ascii_digit()))
+        .filter(|w| !w.is_empty())
+        .take(5000)
+        .collect();
+    if words.len() < MIN_WORDS {
+        return None;
+    }
+    let mut votes = [0i32; 64];
+    // Each piece counts once: a menu that repeats "link link link" on
+    // every page would otherwise outvote the article.
+    let pieces: HashSet<String> =
+        words.windows(3).map(|three| three.join(" ")).collect();
+    for three in pieces {
+        let sum = Md5::digest(three.as_bytes());
+        let hash = u64::from_le_bytes(sum[..8].try_into().unwrap());
+        for (bit, vote) in votes.iter_mut().enumerate() {
+            *vote += if hash >> bit & 1 == 1 { 1 } else { -1 };
+        }
+    }
+    Some((0..64).filter(|&bit| votes[bit] > 0)
+        .fold(0, |hash, bit| hash | 1 << bit))
+}
+
+/// A copy differs in at most 3 bits. Then at least one of these 4
+/// pieces is equal, and an index can find an equal number.
+pub fn bands(hash: u64) -> [i32; 4] {
+    std::array::from_fn(|i| (i << 16 | (hash >> (i * 16)) as usize & 0xffff)
+        as i32)
+}
+
+pub fn distance(a: u64, b: u64) -> u32 { (a ^ b).count_ones() }
+```
+
+```ruby
+MIN_WORDS = 50 # shorter texts are close to each other by accident
+
+def simhash(text)
+  words = text.downcase.scan(/[[:alnum:]]+/).first(5000)
+  return if words.size < MIN_WORDS
+
+  votes = Array.new(64, 0)
+  # Each piece counts once: a menu that repeats "link link link" on
+  # every page would otherwise outvote the article.
+  words.each_cons(3).uniq.each do |three|
+    hash = Digest::MD5.digest(three.join(" ")).unpack1("Q<")
+    64.times { |bit| votes[bit] += hash[bit] == 1 ? 1 : -1 }
+  end
+  votes.each_with_index.sum { |vote, bit| vote.positive? ? 1 << bit : 0 }
+end
+
+# A copy differs in at most 3 bits. Then at least one of these 4 pieces is
+# equal, and an index can find an equal number.
+def bands(hash)
+  Array.new(4) { |i| (i << 16) | ((hash >> (i * 16)) & 0xffff) }
+end
+def distance(a, b) = (a ^ b).digits(2).sum
+```
+
+</CodeTabs>
+
+### Finding the near ones
+
+Comparing every new page with a billion others is not an option. The trick is in `bands`. Cut the 64 bits into 4 pieces of 16. If two hashes differ in at most 3 bits, those 3 differences can't touch all 4 pieces, so **at least one piece is identical**. And "identical" is exactly what an index is good at.
+
+```mermaid
+flowchart TB
+    A["3 bits differ: at most 3 of the 4 pieces change,<br/>so at least one piece is equal"] --> D["GIN index on the 4 pieces:<br/>candidates that share one"]
+    D --> E["count the bits for those few"]
+```
+
+Each piece is stored with its position, `(i << 16) | piece`, so that piece 0 of one page never matches piece 2 of another.
+
+I put a million random hashes in Postgres and looked for one that differs in two bits:
+
+| | Rows checked | Time |
+|---|---:|---:|
+| count the bits of every row | 1,000,000 | 52 ms, on several cores |
+| pieces in a GIN index, then count | 60 | 0.2 ms |
+
+The scan grows with the table: at a billion pages, it's a minute per page. The index stays in milliseconds. With real pages, the pieces are less evenly spread than random ones, so expect more candidates, but still a few hundred rather than a billion.
+
+### Measured: how forgiving is it?
+
+For real text, I cut the READMEs of my system-design apps into 163 pieces of 300 words, and then changed some words at random:
+
+| Words changed | Detected as a copy (≤ 3 bits), 300 words | 1,200 words |
+|---:|---:|---:|
+| 1 | 72% | 95% |
+| 5 | 18% | 70% |
+| 20 | 0% | 20% |
+
+And the 13,203 pairs of *different* texts were never close: at least 16 bits apart, 32 on average.
+
+So it's far less forgiving than its reputation, at least at 3 bits. One changed word in 300 is missed more than a quarter of the time. The longer the text, the better it works, and short pages are its weak spot. That's why texts under 50 words aren't given a simhash at all: only exact copies count for them.
+
+Is that bad? It's the safe side to be wrong on. A missed copy costs some disk and a few links followed twice. A page wrongly called a copy is *lost*: its text isn't searchable, and its links are never followed. You could allow 10 bits, which would catch 96% of the 5-word changes. But then 4 pieces no longer guarantee a match, and you need 11 smaller ones, with many more candidates each.
+
+### A bug worth knowing about
+
+The first demo run of the app called the front page of one fake site a copy of another, although the texts were completely different. Both had twenty links with the text "link". The piece "link link link" appeared eighteen times, voted eighteen times, and outvoted the article.
+
+I rebuilt that case with 40 pairs of different 60-word texts, each followed by the same 20 links:
+
+| Each piece votes | Called a copy |
+|---|---:|
+| as often as it appears | 38 of 40 |
+| once | 0 of 40 |
+
+Real sites have exactly this: a menu and a footer on every page. The fix is the `.uniq` in the Ruby tab. The specs hadn't found it. Crawling something that looked like a website did.
+
+---
+
+## Traps
+
+A calendar has a next month, and a next one after that. A shop has filters that combine without end. Four rules end them:
+
+1. **Links of a copy aren't followed.** An empty calendar month looks like the one before, so the walk stops there.
+2. **A maximum depth**: 6 clicks from a seed.
+3. **A maximum per site**: 1,000 addresses.
+4. **A maximum address length**: 1,000 characters.
+
+The first one does most of the work. In the demo, the endless calendar was fetched 4 times.
+
+---
+
+## Don't fetch your own network
+
+Anyone can put a link to `http://169.254.169.254/latest/meta-data/` on their page. From a server in the cloud, that's the address that hands out the machine's credentials. Or `http://10.0.0.5/admin`, a page that was never meant to be reachable from outside. The crawler fetches it from inside your network, and stores the answer where a search can find it. This attack is called **SSRF**, server-side request forgery.
+
+The defence sounds simple: look up the name, and refuse private addresses. The trap is in what happens next:
+
+```mermaid
+sequenceDiagram
+    participant C as crawler
+    participant D as attacker's DNS
+    participant M as 169.254.169.254
+    C->>D: evil.example?
+    D-->>C: 93.184.215.14, public: allowed
+    C->>D: the HTTP library asks again
+    D-->>C: 169.254.169.254
+    C->>M: GET /latest/meta-data/
+    M-->>C: credentials
+```
+
+If the check and the connection each look up the name, the attacker's DNS can give two different answers. This is called **DNS rebinding**. So the guard must check *the address the connection goes to*, and nothing else.
+
+<CodeTabs>
+
+```go
+var forbidden = []netip.Prefix{
+	pfx("0.0.0.0/8"), pfx("10.0.0.0/8"), pfx("100.64.0.0/10"),
+	pfx("127.0.0.0/8"), pfx("169.254.0.0/16"), pfx("172.16.0.0/12"),
+	pfx("192.168.0.0/16"), pfx("224.0.0.0/4"), pfx("240.0.0.0/4"),
+	pfx("::/128"), pfx("::1/128"), pfx("fc00::/7"), pfx("fe80::/10"),
+	pfx("ff00::/8"),
+}
+
+func pfx(s string) netip.Prefix { return netip.MustParsePrefix(s) }
+
+func Public(ip netip.Addr) bool {
+	ip = ip.Unmap() // ::ffff:10.0.0.5 is 10.0.0.5
+	for _, p := range forbidden {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// SafeClient checks the address it is about to connect to, after the
+// lookup. So a second, different answer from DNS can't get past it.
+func SafeClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout: 5 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil || !Public(ap.Addr()) {
+				return fmt.Errorf("refused: %s", address)
+			}
+			if p := ap.Port(); p != 80 && p != 443 {
+				return fmt.Errorf("refused: port %d", p)
+			}
+			return nil
+		},
+	}
+	return &http.Client{
+		Timeout: 20 * time.Second, // for everything, not per read
+		Transport: &http.Transport{
+			DialContext: dialer.DialContext,
+			Proxy:       nil,
+		},
+		// A redirect is a new address, with its own turn in the queue.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+```
+
+```ts
+import { BlockList, isIPv4 } from 'node:net'
+import { lookup } from 'node:dns/promises'
+import { get, type IncomingMessage } from 'node:http'
+
+const forbidden = new BlockList()
+for (const range of [
+  '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
+  '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4',
+  '240.0.0.0/4', '::/128', '::1/128', 'fc00::/7', 'fe80::/10', 'ff00::/8',
+]) {
+  const [net, bits] = range.split('/')
+  forbidden.addSubnet(net, Number(bits), isIPv4(net) ? 'ipv4' : 'ipv6')
+}
+
+export function isPublic(address: string): boolean {
+  const v4 = mappedV4(address) ?? (isIPv4(address) ? address : null)
+  if (v4) return !forbidden.check(v4, 'ipv4')
+  return !forbidden.check(address, 'ipv6')
+}
+
+// ::ffff:10.0.0.5, also written ::ffff:a00:5, is 10.0.0.5.
+function mappedV4(address: string): string | null {
+  const [, dotted, high, low] = address.toLowerCase()
+    .match(/^::ffff:(?:([\d.]+)|([\da-f]{1,4}):([\da-f]{1,4}))$/) ?? []
+  if (dotted) return dotted
+  if (!high) return null
+  const n = parseInt(high, 16) * 65536 + parseInt(low, 16)
+  return [24, 16, 8, 0].map((shift) => (n >>> shift) & 255).join('.')
+}
+
+// http only here: node:https takes the same lookup option.
+// Looks the name up once, and connects to exactly the address it
+// checked. Asking again could give another answer: DNS rebinding.
+export async function safeGet(url: URL): Promise<IncomingMessage> {
+  if (url.port !== '' && url.port !== '80') {
+    throw new Error(`refused: port ${url.port}`)
+  }
+  // An address like 169.254.169.254 comes back as it is, and is checked
+  // too. Node itself never looks those up.
+  const host = url.hostname.replace(/^\[(.*)\]$/, '$1') // [::1] is ::1
+  const addresses = await lookup(host, { all: true })
+  const checked = addresses.find((a) => isPublic(a.address))
+  if (!checked) throw new Error(`refused: ${host}`)
+
+  return new Promise((resolve, reject) => {
+    const request = get(url, {
+      timeout: 20_000,
+      lookup: (_host, options, done) => options.all
+        ? done(null, [checked])
+        : done(null, checked.address, checked.family),
+    }, resolve)
+    request.on('timeout', () => request.destroy(new Error('timeout')))
+    request.on('error', reject)
+  })
+}
+```
+
+```rust
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+const FORBIDDEN: &[(&str, u8)] = &[
+    ("0.0.0.0", 8), ("10.0.0.0", 8), ("100.64.0.0", 10), ("127.0.0.0", 8),
+    ("169.254.0.0", 16), ("172.16.0.0", 12), ("192.168.0.0", 16),
+    ("224.0.0.0", 4), ("240.0.0.0", 4), ("::", 128), ("::1", 128),
+    ("fc00::", 7), ("fe80::", 10), ("ff00::", 8),
+];
+
+pub fn is_public(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical(); // ::ffff:10.0.0.5 is 10.0.0.5
+    FORBIDDEN.iter().all(|&(net, bits)| {
+        match (ip, net.parse::<IpAddr>().unwrap()) {
+            (IpAddr::V4(a), IpAddr::V4(n)) => {
+                let mask = u32::MAX.checked_shl(32 - bits as u32)
+                    .unwrap_or(0);
+                u32::from(a) & mask != u32::from(n) & mask
+            }
+            (IpAddr::V6(a), IpAddr::V6(n)) => {
+                let mask = u128::MAX.checked_shl(128 - bits as u32)
+                    .unwrap_or(0);
+                u128::from(a) & mask != u128::from(n) & mask
+            }
+            _ => true, // another family: not this range
+        }
+    })
+}
+
+/// Looks the name up once, and connects to exactly the address it
+/// checked. Asking again could give another answer: DNS rebinding.
+pub fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    if port != 80 && port != 443 {
+        return Err(std::io::Error::other(format!("refused: port {port}")));
+    }
+    let checked: SocketAddr = (host, port).to_socket_addrs()?
+        .find(|address| is_public(address.ip()))
+        .ok_or_else(|| std::io::Error::other("refused: private address"))?;
+    TcpStream::connect_timeout(&checked, Duration::from_secs(5))
+}
+```
+
+```ruby
+FORBIDDEN = %w[
+  0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16
+  172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
+  ::/128 ::1/128 fc00::/7 fe80::/10 ff00::/8
+].map { |range| IPAddr.new(range) }
+
+def public?(address)
+  ip = IPAddr.new(address).native # ::ffff:10.0.0.5 is 10.0.0.5
+  FORBIDDEN.none? { |range| range.family == ip.family && range.include?(ip) }
+end
+
+# Look the name up once, and connect to exactly the address we checked.
+# Asking again could give another answer: DNS rebinding.
+def get(uri)
+  raise Refused, "port #{uri.port}" unless [80, 443].include?(uri.port)
+
+  addresses = Addrinfo.getaddrinfo(uri.hostname, nil, nil, :STREAM)
+                     .map(&:ip_address)
+  checked = addresses.find { |address| public?(address) }
+  raise Refused, "private address" unless checked
+
+  http = Net::HTTP.new(uri.hostname, uri.port, nil) # nil: no proxy
+  http.ipaddr = checked
+  http.use_ssl = uri.scheme == "https"
+  http.start { http.get(uri.request_uri) }
+end
+```
+
+</CodeTabs>
+
+Each language puts the check somewhere else. Ruby and Rust look up once and connect to the checked address. Go has a better place: the dialer's `Control` hook runs after the lookup, on the very address it's about to connect to, so there's nothing in between to fool. Note `::ffff:10.0.0.5` too: it's an IPv6 way of writing an IPv4 address, and without the unmapping step, it walks around an IPv4-only list.
+
+When I translated this to TypeScript, my first version checked addresses in a `lookup` function given to `http.get`, which looked right. It refused `localhost`. Then I tried `http://169.254.169.254/`, and the request went out: Node never calls `lookup` for an address that's already a number. A test with a host name would never have shown it. The version in the tab checks the result of its own lookup, which also returns numbers as they are, and then hands exactly that address to the connection.
+
+The app's list of forbidden ranges is a little longer than the one shown here.
+
+### The other limits
+
+A hostile or broken server can send one byte every nine seconds, or 5 GB of zeros compressed into 5 MB. So:
+
+- **20 seconds for the whole request**, not per read. A timeout per read never fires if the bytes keep trickling in.
+- **2 MB, counted after decompression**, piece by piece. A zip bomb stops at 2 MB too.
+- **Redirects aren't followed** by the HTTP library. The target is just a new address, with its own site, its own `robots.txt` and its own turn in the queue.
+
+---
+
+## Coming back
+
+News pages change every hour, an article from 2019 never does. Every page finds its own rhythm:
+
+- changed since last time: come back in **half** the time;
+- not changed: come back in **twice** the time;
+- never sooner than an hour, never later than 30 days.
+
+And with `If-None-Match`, the server can answer "304, same as before" without sending the page at all.
+
+---
+
+## Errors belong to a page, or to a site
+
+```mermaid
+flowchart TB
+    E["a fetch fails"] --> P["HTTP 500 on one page:<br/>try that page later, 3 times at most"]
+    E --> S["no connection at all:<br/>pause the whole site, 1, 2, 4 … minutes"]
+    E --> R["429 or 503:<br/>wait as long as it asks, up to an hour"]
+```
+
+The second line matters most. Without it, a site that's down makes every one of its thousand addresses wait for its own timeout, one by one, and holds a worker the whole time.
+
+And when `robots.txt` can't be read because the server is broken, nothing is fetched from that site. "Don't know" isn't "allowed". A missing `robots.txt` (a 404) is different: that means everything is allowed.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Two requests at once on one site | a worker claims the site; `next_fetch_at` is the lock |
+| A worker dies holding a site | the claim is a one-minute lease |
+| Two workers claim at the same moment | `FOR UPDATE SKIP LOCKED` |
+| Two workers add the same link | a unique index on the address hash |
+| Two inserts waiting on each other | rows are inserted in sorted order |
+| The same page under many addresses | addresses are cleaned before hashing |
+| A copy of a page | SHA-256 for exact, simhash for near copies |
+| A site without an end | copies' links aren't followed; depth and size limits |
+| A link into the private network | the address that is connected to is checked |
+| An endless or huge answer | 20 s for everything, 2 MB after decompression |
+
+---
+
+## When things break
+
+The app comes with three fake websites, served by the app itself: a news site, a shop and a mirror, with a trap, copies, a broken page, a redirect, a forbidden folder, a PDF, and links into the private network. My demo run, with ten worker threads:
+
+| What | Result |
+|---|---|
+| Addresses | 63 fetched, 6 skipped, 2 redirected, 1 gone |
+| Skipped | `169.254.169.254` (private address), `127.0.0.1:5432` (port), two `/admin` pages (robots.txt), two PDFs |
+| Pages | 33 originals, 30 copies |
+| The endless calendar | fetched 4 times |
+| Politeness | on each site, at least 0.18 s between requests (it asked for 0.1 s) |
+
+The 0.18 s comes from the rule that the pause is at least ten times as long as the answer took.
+
+| Broken | What happens |
+|---|---|
+| A worker is killed | its site is free again after a minute, and that page is fetched again |
+| The crawler stops for a week | the queue is in Postgres: it goes on, with many pages due at once, but still politely |
+| A site is down | it's left alone for 1, 2, 4 … minutes, up to a day |
+| A page is endless | cut off at 2 MB or 20 seconds, and skipped |
+
+What I'd watch: pages a second, the share of errors per site, how late due pages are, and the share of copies. A sudden rise in copies usually means a new trap.
+
+---
+
+## Scaling further
+
+1. **Split the sites over machines**, by a hash of the site's name, with [consistent hashing](/blog/designing-a-key-value-store) so that adding a machine moves few sites. A site's pause, `robots.txt` and queue are all on one machine, so politeness needs no coordination. Links to other sites are sent to their machine in batches.
+2. **Page text in object storage.** Postgres keeps the address and the hash.
+3. **Keep idle sites out of the way.** The claim checks free sites for due pages. With millions of sites, store "the first due page" on the site row.
+4. **A DNS cache.** At 400 fetches a second, lookups become the slowest part.
+5. **A real search index**, and PageRank instead of counting the sites that link.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| The queue in Postgres | survives everything, easy to look into | slower than memory; fine for hundreds a second |
+| Claim a site, not a page | polite without further rules | one site can never be crawled fast, even if it wouldn't mind |
+| Links of copies aren't followed | most traps end by themselves | a link that only exists on a copy is never found |
+| Simhash at 3 bits | cheap at any size, few false copies | many near copies slip through, short texts most |
+| No JavaScript | hundreds of pages a second on one machine | sites built in the browser look empty |
+
+---
+
+## Questions you might get
+
+**Depth first or breadth first?** Breadth. Depth first follows one site into its archive before it has seen the front page of the next.
+
+**How do you crawl a big news site often enough at one page a second?** That's 86,400 pages a day: enough, if you choose well. Its front page and its sitemap say what's new. For more, you need an agreement with the site.
+
+**How do you split the work over 100 machines?** By a hash of the site's name. Everything about a site lives on one machine, so politeness stays local.
+
+**Isn't a [rate limiter](/blog/designing-a-rate-limiter) enough for politeness?** A rate limiter refuses requests that come too fast. Here, a refused request would be a worker that holds a page and has nothing to do. Claiming a site means the worker never picks up work it isn't allowed to do yet.
+
+**Is this legal?** `robots.txt` is a request, not a law, and following it is the minimum. Copyright, terms of use and personal data are further questions, and not technical ones.
+
+---
+
+## Looking back
+
+The surprising part of a crawler isn't the crawling. It's that nearly every hard problem is about other people: their servers, their traps, their tracking parameters, their links into your network. The design answers each of them with something small. A column that's both a lock and a pause. A hash that forgives a little. A check placed on the one address that matters.
+
+The measurement I'll remember is the simhash table. "Near-duplicate detection" sounds like a solved problem, and at 3 bits on 300 words it misses more than a quarter of the copies that differ in a single word. That's acceptable, since a missed copy is cheaper than a lost page. But it's worth knowing before somebody promises that copies are taken care of.
