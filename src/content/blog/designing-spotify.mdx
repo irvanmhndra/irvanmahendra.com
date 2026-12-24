@@ -1,0 +1,1079 @@
+---
+title: "Paid Once, Even If Late: Designing Spotify"
+excerpt: "Playing a file is the easy half of a music service. The other half: counting plays that arrive twice or a week late, splitting the month's money to the rupiah, keeping stream farms out of it, and building thirty new songs for every listener in a job that can die halfway. A full walk through one I built."
+publishedAt: 2026-12-24T12:00:00Z
+readingTime: 35
+tags: ["system-design", "distributed-systems", "postgres", "engineering"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+When someone asks you to "design Spotify", the first thing that comes to mind is streaming: files, a CDN, a play button. That part matters, but it's mostly the same as any other service that sends media to people.
+
+What makes a music service its own problem is what happens *around* the play button:
+
+- Every play is worth money to somebody. How do you count it exactly once, when phones report plays late, twice, or from a plane?
+- How do you split a month of subscriptions between thousands of labels, so that it adds up to the last rupiah?
+- How do you keep someone from getting rich with three phones playing the same song all night?
+- How do you find thirty songs somebody has never heard and will probably like? And do that for everybody, every Monday?
+
+I built a working version to find out. It plays, searches, keeps playlists, downloads for offline listening, counts plays, pays rights holders and builds a Discover Weekly. Then I ran ten weeks of simulated listening through it and killed its batch jobs in the middle of their work.
+
+None of this depends on the language. What makes it hold up is a database, a few unique indexes and the order of a few statements. The code samples are trimmed to what matters, with a tab per language where it helps. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, TypeScript and Rust tabs are translations, checked to compile.
+
+---
+
+## What it has to do
+
+- Play a track, at the quality you ask for, starting anywhere in it.
+- Search tracks and artists, typos included.
+- Playlists, also ones that several people edit at the same time.
+- Downloads for listening without a connection, on up to 5 devices.
+- Discover Weekly: 30 tracks you've never played, every Monday.
+- Count plays, and once a month pay rights holders from the subscriptions.
+
+And how well:
+
+- **No play is paid twice, and none is lost.** A play that arrives late is still paid, once.
+- A statement is exact, and can be explained play by play.
+- Pressing play is fast and doesn't wait for a batch job, a report, or anything else that's slow.
+- The weekly build may crash. Listeners never see half a week.
+
+Left out on purpose: the free tier with ads, podcasts, lyrics, the social parts, and the encryption inside the app that protects downloaded files. The server's side of downloads is here.
+
+If you're preparing for an interview, this list is worth saying out loud before drawing anything. "Design Spotify" can mean the player, the recommendations, or the royalties, and those are three different systems. Ask which one they care about.
+
+---
+
+## The numbers
+
+I'll use round numbers, in the order of what Spotify has said publicly: 600 million listeners a month, about half of them on any day, 250 million paying.
+
+| | |
+|---|---|
+| Plays | 300 million people × 30 a day = 9 billion a day, about 100,000 a second |
+| Play events | ~150 bytes each: 1.4 TB a day, 40 TB a month |
+| Catalog | 100 million tracks, three qualities, ~15 MB together: 1.5 PB |
+| Streaming | 50 million people at once × 160 kbps = 8 Tbps |
+| Discover Weekly | 600 million lists × 30 tracks = 18 billion rows, every week |
+
+Two of these decide the shape of everything.
+
+**100,000 plays a second** means the request that reports a play can do almost nothing. It appends a row and answers. No counters, no totals, no "is this fraud?".
+
+**270 billion plays a month** means that anything that looks at *all* plays, like royalties or recommendations, is a batch job. It'll never be a request.
+
+So the system splits in two halves that barely talk to each other. One half answers people right now. The other half sits down once a week, or once a month, and thinks for a long time.
+
+The 8 Tbps is a big number too, but it isn't ours to carry. It belongs to a CDN, and the only thing we do is hand out links.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    app["The app<br/>phone, desktop, web"]
+    api["API server"]
+    pg[("PostgreSQL<br/>catalog, plays, playlists,<br/>licences, statements, lists")]
+    cdn["CDN edge"]
+    files[("Object storage<br/>one file per quality")]
+    month["Monthly settlement"]
+    week["Weekly build"]
+
+    app -- "plays, in batches" --> api
+    app -- "search, playlists, downloads" --> api
+    api --> pg
+    api -- "signed link" --> app
+    app -- "Range request" --> cdn --> files
+    pg <--> month
+    pg <--> week
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| The app | play, and remember what was played | plays wait on the phone |
+| API server | save plays, sign links, answer questions | music with a link already handed out keeps playing |
+| Postgres | remember | nothing new can start. The one part that needs a replica |
+| CDN | carry the bytes | no music |
+| Monthly settlement | decide which plays count, split the money | run it again |
+| Weekly build | 30 tracks per listener | everybody keeps last week's list |
+
+Look at the last two lines. Both jobs can be dead for hours and nobody listening to music will notice. That's a nice property, and it comes from never letting a request depend on them.
+
+Here's what happens to one play, by somebody on a train without reception:
+
+```mermaid
+sequenceDiagram
+    participant A as App
+    participant R as API server
+    participant P as Postgres
+    participant M as Monthly settlement
+    A->>A: a song ends: put {id, track, 192 s} in a queue
+    Note over A: no reception for an hour
+    A->>R: POST /v1/plays, 40 plays
+    R->>P: INSERT, skipping ids it already has
+    R--xA: 200, but the answer gets lost
+    A->>R: the same 40 plays again
+    R->>P: INSERT, skipping ids it already has
+    R-->>A: accepted 0, duplicates 40
+    Note over M,P: the month is over
+    M->>P: decide every unpaid play, in one transaction
+```
+
+Everything that can go wrong with a play is in that picture: late, lost on the way, and sent twice.
+
+---
+
+## The API
+
+```http
+POST /v1/plays
+{"plays": [{"id": "6f1c1e8a-…", "track_id": 832,
+            "started_at": "2026-12-24T08:00:00Z",
+            "ms_played": 192000, "reason": "finished"}]}
+
+200 {"accepted": 1, "duplicates": 0, "rejected": []}
+```
+
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/plays` | up to 500 plays at once |
+| `GET /v1/tracks/:id/stream?quality=normal` | a signed link, good for an hour |
+| `GET /v1/me/discover-weekly` | this week's list, with a reason per track |
+| `GET /v1/search?q=` | tracks and artists, best first |
+| `POST /v1/devices/:device/downloads` | licences and links for up to 50 tracks |
+| `POST /v1/devices/:device/check-in` | "I'm online": renew the licences, list what ran out |
+| `POST /v1/playlists/:id/items` | add a track before or after another *item* |
+| `PATCH /v1/playlists/:id/items/:item` | move it |
+| `GET /v1/statements/2026-11` | who gets what, for one month |
+
+Three details carry most of the design:
+
+- **The app makes the play's id**, not the server. More on that in a moment.
+- **`rejected` is a list, not an error.** If one play in a batch of 40 is broken, the other 39 are saved. The app learns which one was refused and why, and drops it, because sending it again won't help.
+- **Playlist edits name items, not positions.** "Put this after item 17", never "move index 3 to index 7".
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    rights_holders ||--o{ artists : represents
+    artists ||--o{ tracks : makes
+    users ||--o{ plays : reports
+    tracks ||--o{ plays : ""
+    statements ||--o{ plays : "settles"
+    statements ||--|{ statement_lines : "one per rights holder"
+    recommendation_runs ||--o{ track_neighbors : "one week"
+    recommendation_runs ||--o{ discover_weekly : "one week"
+    users ||--o{ offline_licenses : "per device and track"
+    users ||--o{ playlists : owns
+    playlists ||--o{ playlist_items : ""
+    plays {
+        uuid event_id "made by the app, unique per user"
+        timestamp started_at
+        int ms_played
+        text reason "finished, skipped, stopped"
+        bigint statement_id "empty until settled"
+        boolean counted
+        text not_counted_because
+    }
+    statements {
+        date month "unique"
+        bigint pool_idr
+        bigint late_streams
+    }
+    recommendation_runs {
+        date week
+        text status "building, done"
+        bigint next_user_id "where to go on"
+    }
+    playlist_items {
+        text rank "the order"
+    }
+    offline_licenses {
+        timestamp expires_at
+    }
+```
+
+Two columns here do an unreasonable amount of work.
+
+**`plays.statement_id`** says which monthly statement took this play. It's empty until then. A play has one such column, so it can belong to one statement, and "paid at most once" isn't something the code has to be careful about. There's simply no place to write a second one.
+
+**`recommendation_runs.status`** decides whether a week exists for listeners. Millions of rows can be written under a week that nobody can see yet.
+
+The indexes that matter:
+
+| Index | What it's for |
+|---|---|
+| `plays (user_id, event_id)` unique | the same play sent again |
+| `plays (started_at) WHERE statement_id IS NULL` | "what hasn't been settled?" Partial, so years of settled plays aren't in it |
+| `statements (month)` unique | one statement per month |
+| trigram indexes on titles and names | search with typos |
+
+---
+
+## Counting a play
+
+When should the app report a play? Not when it starts. At that point nobody knows whether you'll listen for three minutes or three seconds, and that difference decides whether it's paid. So the app reports a play when it *ends*: finished, skipped, or stopped.
+
+Until it can send them, plays sit in a queue on the phone. The app sends them in batches, and only removes them from the queue when the server has answered.
+
+And that's where doubles come from. The server saves the batch, the answer gets lost in a tunnel, and the app does the only sensible thing it can: it sends the batch again.
+
+If the server gave out the ids, the second batch would look like 40 new plays. So the app makes the id, once, at the moment the song ends. The database has a unique index on it, and saving becomes "insert the ones you don't have":
+
+<CodeTabs>
+
+```go
+// Store saves a batch of plays and returns how many of them were new.
+func Store(ctx context.Context, db *sql.DB, userID int64,
+	plays []Play) (int64, error) {
+	var ids, startedAt, reasons []string
+	var tracks, ms []int64
+	for _, p := range plays {
+		ids = append(ids, p.ID)
+		tracks = append(tracks, p.TrackID)
+		startedAt = append(startedAt, p.StartedAt.Format(time.RFC3339Nano))
+		ms = append(ms, p.MsPlayed)
+		reasons = append(reasons, p.Reason)
+	}
+
+	res, err := db.ExecContext(ctx, `
+		INSERT INTO plays
+		  (user_id, event_id, track_id, started_at, ms_played, reason)
+		SELECT $1, * FROM unnest($2::uuid[], $3::bigint[],
+		  $4::timestamptz[], $5::int[], $6::text[])
+		ON CONFLICT (user_id, event_id) DO NOTHING`,
+		userID, pq.Array(ids), pq.Array(tracks), pq.Array(startedAt),
+		pq.Array(ms), pq.Array(reasons))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+```
+
+```ts
+// Saves a batch of plays and returns how many of them were new.
+export async function store(userId: string, plays: Play[]) {
+  const { rowCount } = await db.query(
+    `INSERT INTO plays
+       (user_id, event_id, track_id, started_at, ms_played, reason)
+     SELECT $1, * FROM unnest($2::uuid[], $3::bigint[],
+       $4::timestamptz[], $5::int[], $6::text[])
+     ON CONFLICT (user_id, event_id) DO NOTHING`,
+    [
+      userId,
+      plays.map((p) => p.id),
+      plays.map((p) => p.trackId),
+      plays.map((p) => p.startedAt),
+      plays.map((p) => p.msPlayed),
+      plays.map((p) => p.reason),
+    ],
+  )
+  return rowCount ?? 0
+}
+```
+
+```rust
+/// Saves a batch of plays and returns how many of them were new.
+pub async fn store(
+    db: &PgPool,
+    user_id: i64,
+    plays: &[Play],
+) -> sqlx::Result<u64> {
+    let ids: Vec<&str> = plays.iter().map(|p| p.id.as_str()).collect();
+    let tracks: Vec<i64> = plays.iter().map(|p| p.track_id).collect();
+    let started: Vec<&str> =
+        plays.iter().map(|p| p.started_at.as_str()).collect();
+    let ms: Vec<i32> = plays.iter().map(|p| p.ms_played).collect();
+    let reasons: Vec<&str> =
+        plays.iter().map(|p| p.reason.as_str()).collect();
+
+    let result = sqlx::query(
+        "INSERT INTO plays
+           (user_id, event_id, track_id, started_at, ms_played, reason)
+         SELECT $1, * FROM unnest($2::text[]::uuid[], $3::bigint[],
+           $4::text[]::timestamptz[], $5::int[], $6::text[])
+         ON CONFLICT (user_id, event_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(ids)
+    .bind(tracks)
+    .bind(started)
+    .bind(ms)
+    .bind(reasons)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+```
+
+```ruby
+# Stores a batch of plays and returns how many of them were new.
+def store(user_id, plays)
+  rows = plays.map do |play|
+    { user_id:, event_id: play[:id], track_id: play[:track_id],
+      started_at: play[:started_at], ms_played: play[:ms_played],
+      reason: play[:reason] }
+  end
+
+  # ON CONFLICT DO NOTHING: only the rows that went in come back.
+  Play.insert_all(rows, unique_by: %i[user_id event_id],
+                        returning: [:id]).length
+end
+```
+
+</CodeTabs>
+
+The number that comes back is how many were new. The rest are duplicates, which is a normal answer and not an error.
+
+I sent the same batch of 50 plays from 20 threads at the same moment. 50 rows stored, 950 duplicates. There's no lock and no "check if it exists first" in the code. The index does it, whichever thread gets there first.
+
+If you've read [the article on notifications](/blog/designing-a-notification-system), this is the same idea as the idempotency key there: the side that retries has to be the side that makes the id, because it's the only one who knows it's a retry.
+
+Two small decisions around it:
+
+- **The id is unique per listener, not globally.** An app made it, and apps have bugs. If one phone hands out bad ids, it can only collide with itself, not swallow somebody else's plays.
+- **How late may a play be?** 30 days, and that number isn't a guess. Downloads stop playing after 30 days without a connection, so an honest play can't be older. In the code it's literally the same constant.
+
+---
+
+## What counts as a stream
+
+Not every play is paid. The usual rule in the industry is 30 seconds: play less than that, and it isn't a stream. The short ones are still stored, because a skip says something useful about your taste. We'll need it for Discover Weekly.
+
+Then there are plays that no person made. Think about what a stream is worth: a tiny bit of money that goes to whoever owns the track. So upload a 31-second track, let a few phones play it around the clock, and collect. That's a **stream farm**, and it's stealing from every other artist, because the pot everybody is paid from has a fixed size.
+
+I put in two simple rules:
+
+| Rule | Why this number |
+|---|---|
+| at most 10 paid plays of one track, by one person, in one day | fans do loop a song. The 11th play that day just isn't paid |
+| a day with more than 1,000 streams pays nothing at all | at 30 seconds or more each, that's over 8 hours of the shortest possible plays |
+
+The second one throws out the *whole* day, not only what's above 1,000. If an account is a machine, its first thousand plays weren't a person either.
+
+In the simulation, three accounts played a 31-second track for 18 hours a day. They made 30,375 plays and earned nothing. A real fan who looped one song 25 times a day, for ten days, had 100 plays paid and 150 not.
+
+Two rules don't make a fraud team. Real farms spread over thousands of accounts that each behave politely, and finding them means looking at many accounts together: when they were made, how they pay, which unknown track suddenly has listeners from nowhere. But whatever finds them has to run in the same place as my two rules: **on a whole month of plays, before the money is split.** Afterwards you'd be asking for money back. That's one more reason to pay in a monthly batch, instead of counting up live.
+
+---
+
+## Splitting the money
+
+Say 2,000 subscribers pay Rp 54,990 each, and 70% of that goes to rights holders. That's a pot of Rp 76,986,000. If a label's tracks had 3% of the month's streams, it gets 3% of the pot. This is called **pro rata**.
+
+Then the rounding starts. Split Rp 100 three ways and everybody gets 33.33. There's no such thing as a third of a rupiah, so round down: 33 + 33 + 33 = 99. One rupiah is gone. Round up and you've paid out money you don't have.
+
+The fix is an old one, from elections, where seats in a parliament have the same problem. It's called the **largest remainder**: round everybody down, then hand out what's left, one by one, to those who lost the most in the rounding.
+
+| | Exact | Rounded down | Remainder | Gets |
+|---|---|---|---|---|
+| Label A, 1 stream | 1.67 | 1 | **0.67** | 2 |
+| Label B, 2 streams | 3.33 | 3 | 0.33 | 3 |
+| Label C, 3 streams | 5.00 | 5 | 0.00 | 5 |
+| Together | 10 | 9 | | **10** |
+
+In code:
+
+<CodeTabs>
+
+```go
+// Apportion splits a whole number of rupiah in proportion to the weights.
+// The parts add up to exactly the total.
+func Apportion(total uint64, weights map[int64]uint64) map[int64]uint64 {
+	type share struct {
+		key       int64
+		remainder uint64
+	}
+	var sum uint64
+	for _, w := range weights {
+		sum += w
+	}
+
+	parts := make(map[int64]uint64, len(weights))
+	shares := make([]share, 0, len(weights))
+	left := total
+	for key, w := range weights {
+		// total * w doesn't fit in 64 bits for a big service, so
+		// multiply into 128 and divide that.
+		hi, lo := bits.Mul64(total, w)
+		part, remainder := bits.Div64(hi, lo, sum)
+		parts[key] = part
+		shares = append(shares, share{key, remainder})
+		left -= part
+	}
+
+	// What the rounding lost goes to the largest remainders, ties by key.
+	slices.SortFunc(shares, func(a, b share) int {
+		return cmp.Or(cmp.Compare(b.remainder, a.remainder),
+			cmp.Compare(a.key, b.key))
+	})
+	for _, s := range shares[:left] {
+		parts[s.key]++
+	}
+	return parts
+}
+```
+
+```ts
+// Splits a whole number of rupiah in proportion to the weights. The parts
+// add up to exactly the total. bigint, because total * weight is far past
+// what a number can hold exactly.
+export function apportion(total: bigint, weights: Map<number, bigint>) {
+  const sum = [...weights.values()].reduce((a, b) => a + b, 0n)
+
+  const parts = new Map<number, bigint>()
+  const shares: { key: number; remainder: bigint }[] = []
+  let left = total
+  for (const [key, w] of weights) {
+    const part = (total * w) / sum // bigint division rounds down
+    parts.set(key, part)
+    shares.push({ key, remainder: (total * w) % sum })
+    left -= part
+  }
+
+  // What the rounding lost goes to the largest remainders, ties by key.
+  shares.sort((a, b) =>
+    a.remainder === b.remainder
+      ? a.key - b.key
+      : a.remainder > b.remainder ? -1 : 1,
+  )
+  for (const { key } of shares.slice(0, Number(left))) {
+    parts.set(key, parts.get(key)! + 1n)
+  }
+  return parts
+}
+```
+
+```rust
+/// Splits a whole number of rupiah in proportion to the weights. The
+/// parts add up to exactly the total. u128, because total * weight
+/// doesn't fit in 64 bits for a big service.
+pub fn apportion(
+    total: u128,
+    weights: &BTreeMap<i64, u128>,
+) -> BTreeMap<i64, u128> {
+    let sum: u128 = weights.values().sum();
+    let mut parts: BTreeMap<i64, u128> =
+        weights.iter().map(|(&key, w)| (key, total * w / sum)).collect();
+
+    // What the rounding lost goes to the largest remainders, ties by key.
+    let left = total - parts.values().sum::<u128>();
+    let mut keys: Vec<i64> = weights.keys().copied().collect();
+    keys.sort_by_key(|key| (Reverse(total * weights[key] % sum), *key));
+    for key in keys.into_iter().take(left as usize) {
+        *parts.get_mut(&key).unwrap() += 1;
+    }
+    parts
+}
+```
+
+```ruby
+# Splits a whole number of rupiah in proportion to the weights. The
+# parts add up to exactly the total.
+def apportion(total, weights)
+  sum = weights.values.sum
+  exact = weights.transform_values { |w| Rational(total * w, sum) }
+  parts = exact.transform_values(&:floor)
+
+  # What the rounding lost goes to the largest remainders, ties by key.
+  left = total - parts.values.sum
+  exact.sort_by { |key, value| [-(value - value.floor), key] }
+       .first(left)
+       .each { |key, _| parts[key] += 1 }
+  parts
+end
+```
+
+</CodeTabs>
+
+The tie at the end is broken by the label's id. It looks like a detail, but without it, the same month could be split two different ways on two different runs, and you don't want to explain that to an accountant.
+
+There's a trap in there that only shows at scale. To stay exact, the code multiplies first and divides after. With the demo's numbers that's fine. With Spotify's, a pot of around 9.6 trillion rupiah times billions of streams doesn't fit in a 64-bit integer any more. Ruby and TypeScript's `bigint` don't care. In Go and Rust you'd have to know, so those two multiply into 128 bits.
+
+### The other way to split it
+
+Pro rata has a side effect most people don't know about. Imagine two subscribers who each put Rp 100 into the pot. Ana plays pop all day, 90 streams. Budi plays one jazz album in the evening, 10 streams.
+
+| | Pop gets | Jazz gets |
+|---|---|---|
+| Pro rata: one pot, split by streams | 180 | 20 |
+| User-centric: each person's money goes to what they played | 100 | 100 |
+
+Under pro rata, most of Budi's money goes to music Budi never listened to. The **user-centric** model fixes that, and it's been debated in the industry for years. My statements show both numbers side by side. For the ten labels in the demo, the biggest difference was Rp 563,444 more for one, and Rp 332,147 less for another.
+
+Which one to pay isn't an engineering decision. It's in the contracts. But it's good to know the alternative exists, and that in code the difference is small: divide per listener first, then add up.
+
+---
+
+## Settling a month, exactly once
+
+Now the part I spent the most time on. On the first of the month, a job goes through all unpaid plays and settles them. It has to survive being killed, being started twice, and plays that show up after it's done.
+
+All of it happens in **one transaction**:
+
+1. Take a lock, so only one settlement runs at a time.
+2. If this month already has a statement, return it and stop.
+3. Create the statement.
+4. Give every unsettled play a verdict, and this statement's id.
+5. Add up per label, split the pot, write the lines.
+
+Step 4 is one big `UPDATE`. Trimmed down, it looks like this:
+
+```sql
+WITH candidates AS (
+  SELECT id, user_id, track_id, started_at, ms_played,
+         date_trunc('day', started_at) AS day
+  FROM plays
+  WHERE statement_id IS NULL        -- nobody has settled it yet
+    AND started_at < :month_end     -- this month, or any month before
+),
+ranked AS (
+  SELECT *,
+         row_number() OVER (
+           PARTITION BY user_id, track_id, day, ms_played >= 30000
+           ORDER BY started_at, id
+         ) AS repeat
+  FROM candidates
+)
+UPDATE plays p
+SET statement_id = :statement_id,
+    counted = v.because IS NULL,
+    not_counted_because = v.because
+FROM (
+  SELECT r.id,
+         CASE
+           WHEN r.ms_played < 30000 THEN 'too_short'
+           WHEN m.user_id IS NOT NULL THEN 'machine_like_day'
+           WHEN r.repeat > 10 THEN 'over_daily_repeats'
+         END AS because
+  FROM ranked r
+  LEFT JOIN machine_days m USING (user_id, day)
+) v
+WHERE p.id = v.id;
+```
+
+(`machine_days` is the list of accounts and days with over 1,000 streams. The full query also counts repeats that an earlier statement already paid for, so a late play can't squeeze in as "the first of that day".)
+
+**What if it dies halfway?** Then nothing happened. That's the whole point of one transaction. In the demo I killed the process with `kill -9` while it was in the middle. No statement, no play marked. I started it again, and it settled the month as if nothing had been wrong.
+
+**What if it runs twice?** The second one waits for the lock, finds the statement of the first, and returns it. The unique index on the month is there in case somebody removes the lock one day.
+
+### The play that comes late
+
+Look at the condition again: `started_at < :month_end`. It says nothing about the *start* of the month. That's on purpose, and it's my favourite line in the whole project. Here's a play made offline at the end of October:
+
+| When | What happens | `statement_id` |
+|---|---|---|
+| 30 October | played on a plane, waits on the phone | *not on the server* |
+| 1 November | October is settled | *not on the server* |
+| 3 November | the phone is online, the play arrives | *empty* |
+| 1 December | November is settled: "all unsettled plays before 1 December" | **November** |
+| 1 January | December is settled. This play already has a statement | November |
+
+There's no code for late plays. No correction run, no reopening of October. An unsettled play is simply picked up by whichever statement comes next. The statement does say how many of its streams were late, because a label will ask why November contains October plays.
+
+In the demo, 600 such plays came in after October was closed. November paid all of them, and every play up to then belonged to exactly one statement.
+
+### The month that wasn't over
+
+This design had a hole, and I only found it while writing the demo. I called "settle December" while it was still December, and it worked.
+
+Nothing crashed, and strictly speaking nothing was even paid wrong. But December would have been closed with some of its plays missing, and the rest would've gone to January, labelled as "late". The subscribers' money for the whole month would have been split by the streams of half of it.
+
+Now it refuses a month that isn't over, and also a month that comes before one that's already settled. Both are one `if`. Neither had occurred to me, because in my head the job always ran on the first of the month, in order. A job will run whenever somebody runs it.
+
+### What it costs
+
+October in the demo was about 293,000 plays, and took 15 seconds on my laptop. Deciding took about 3.5 seconds of that. Writing the verdicts took about 6: every play is an updated row, and every updated row also touches the indexes.
+
+The first run took 33 seconds. Same data, same query. I had just inserted 700,000 rows, and the database's statistics about the table were still from when it was almost empty, so it picked a bad plan. One `ANALYZE` cut the time in half. If you've ever had a query that was slow right after a big import and fine the next morning, that's a likely reason.
+
+This grows with the number of plays, and 270 billion of them won't be updated one row at a time in Postgres. At that size the plays live as files in a data warehouse, the verdicts get their own table instead of being written back into the plays, and "one transaction" turns into "write the statement as the very last step". The rules stay the same.
+
+---
+
+## Discover Weekly
+
+Every Monday, 30 tracks you've never played. How does it know?
+
+The simplest version that works doesn't look at the music at all. No tempo, no mood, not even the genre. It only looks at **who listens to what**: if the people who like song A also tend to like song B, then A and B are alike. So if you like A and haven't heard B, B is a good guess. It's called **item-to-item collaborative filtering**.
+
+You could just count the people two songs have in common. The trouble is the huge hit, which has listeners in common with everything. So the count is divided by how popular both songs are:
+
+```
+                         people who like both
+similarity(A, B) = ──────────────────────────────
+                    √(likes of A × likes of B)
+```
+
+With small numbers:
+
+| Song | Liked by | In common with A | Similarity to A |
+|---|---|---|---|
+| **A** | Ana, Budi, Citra | | |
+| **B** | Ana, Budi | 2 | 2 / √(3 × 2) = **0.82** |
+| **The hit** | all 100 people | 3 | 3 / √(3 × 100) = **0.17** |
+
+The hit shares *more* listeners with A than B does, and still ends up far behind, because it shares listeners with everybody. That says little about A.
+
+This is where the plays from earlier come back. "Likes" means: in the last 90 days, you streamed it more often than you skipped it. And in SQL, the heart of it is a table joined with itself:
+
+```sql
+WITH counts AS (
+  SELECT track_id, count(*) AS n FROM liked GROUP BY track_id
+),
+pairs AS (
+  -- every two songs that the same person likes
+  SELECT a.track_id, b.track_id AS neighbor_id, count(*) AS together
+  FROM liked a
+  JOIN liked b ON b.user_id = a.user_id AND b.track_id <> a.track_id
+  GROUP BY a.track_id, b.track_id
+  HAVING count(*) >= 2              -- one person is a coincidence
+)
+SELECT p.track_id, p.neighbor_id,
+       p.together / sqrt(ca.n * cb.n) AS similarity
+FROM pairs p
+JOIN counts ca ON ca.track_id = p.track_id
+JOIN counts cb ON cb.track_id = p.neighbor_id;
+```
+
+Every song keeps its 50 closest neighbours. To make your list, take the songs you like, collect all their neighbours, add up the similarities, and remove everything you've ever played.
+
+That join has a danger in it. Somebody who likes 3,000 songs makes 9 million pairs, all alone. So each person only brings their 50 most played songs. It keeps the query small, and it also keeps a few very heavy listeners from deciding what everybody's songs are similar to.
+
+### From scores to a good list
+
+The top 30 by score isn't a good playlist yet. A few things needed help:
+
+- **One artist everywhere.** If you love a band, its other songs score highest, and you get thirty songs by the same band. At most 2 per artist.
+- **Skips.** A song you skip more than you play counts against its neighbours, at half weight.
+- **A song from last Friday** has no listeners yet, so it has nothing in common with anything, and this method will never find it. New releases by artists you like get two fixed places instead, third and eighth.
+- **Somebody who joined yesterday** has no taste on record. They get what's popular in the genres they picked when signing up.
+
+The last two are both called the **cold start problem**, once for songs and once for people. If an interviewer asks what's wrong with collaborative filtering, that's the answer they're waiting for.
+
+### Is it any good?
+
+It's easy to look at a list and find it convincing. I wanted a number.
+
+So the simulation gives 2,000 listeners a hidden taste. Each belongs to one or two small "scenes" of six artists and mostly plays those, with some popular songs from elsewhere mixed in. The recommender is never told about scenes. It gets ten weeks of plays and builds everybody's list. Then the listeners live through one more week, and I check: did the list contain a song that this person went on to discover by themselves?
+
+| | At least one hit | Share of all new discoveries |
+|---|---|---|
+| Discover Weekly | **77.0%** of listeners | 43.9% |
+| The 30 most popular songs they hadn't heard | 3.3% | 1.0% |
+
+Now a warning about my own number: this world is kind to the algorithm. I made listeners who cluster into neat groups, and finding groups is exactly what it does. Real people are messier, and 77% isn't what you'd get with them. What the test can tell me is whether the thing works at all, whether it beats the obvious cheap alternative, and which settings are better than others.
+
+That last one turned out to be the useful part. I'd started with 20 neighbours per song, because it sounded reasonable:
+
+| Neighbours per song | At least one hit | Time to build |
+|---|---|---|
+| 20 | 64.8% | 6.5 s |
+| **50** | **77.0%** | 7.7 s |
+| 100 | 79.7% | 11.8 s |
+
+With 20, most of a song's neighbours were songs the listener already knew. After removing those, there was hardly anything left to recommend. I'd never have guessed that from reading the code.
+
+The real Discover Weekly combines several methods, and this is one family of them. Others learn a list of numbers for every song and every listener, or listen to the audio itself, which helps with songs nobody has played yet. But this one is a single query, you can explain it in a sentence, and it's a good place to start.
+
+---
+
+## A weekly job that can die
+
+2,000 lists take a few seconds. 600 million take hours, and over hours, something will go wrong: a deploy, a full disk, a machine that disappears. Starting over each time isn't an option, and neither is a Monday where half the people have a new list and the other half have nothing.
+
+So the build works in batches of 500 listeners, and each batch is one transaction that does two things: write the lists, and write down how far it got.
+
+```sql
+BEGIN;
+SELECT next_user_id FROM recommendation_runs
+ WHERE week = :week FOR UPDATE;
+-- work out the lists for the next 500 users after that id
+INSERT INTO discover_weekly (week, user_id, position, track_id, because)
+VALUES …;
+UPDATE recommendation_runs SET next_user_id = :last_of_the_500
+ WHERE week = :week;
+COMMIT;
+```
+
+The two belong together. If the lists were saved but not the position, a restart would write them twice. The other way round, it would skip 500 people, and nobody would ever notice except them. In one transaction, either both happened or neither did. It's the same trick the campaigns use in the notification article.
+
+And nobody sees any of it until the end:
+
+```mermaid
+stateDiagram-v2
+    [*] --> building
+    building --> building: 500 more listeners, position saved
+    building --> building: killed, started again
+    building --> done: everybody has a list
+    note right of building: listeners still get last week's list
+    note right of done: one UPDATE, and the new week is there for all
+```
+
+The app always asks for the newest week that's `done`. Changing that one word is what publishes 600 million playlists.
+
+I killed it with `kill -9` after 1,000 of the 2,000 lists. The week stayed invisible. Started again, it did the other 1,000 in 3.3 seconds, and everybody had exactly one list.
+
+One bug hid here for a while. If somebody has no list for this week, the API falls back to "popular in your genres", meant for people who signed up after the build. But there's another way to have no list: you've been around for ages, and the build found nothing for you. Those people were shown popular songs *they had already played*, under the title "Discover". The fallback now checks when you signed up. "There's no row" had two meanings, and I'd only thought of one.
+
+---
+
+## Playing a track
+
+This part is deliberately thin. How to encode video in ten sizes and steer millions of people to the right server is a system of its own, and I built those separately. A music player needs surprisingly little of it.
+
+Audio is small. Three minutes at 160 kbps is 3.6 MB. There's no need to cut that into segments or switch quality in the middle of a song. There's one file per quality, and the app picks one per track.
+
+When you press play, the API server doesn't send any music. It hands out a **signed link**:
+
+```
+/audio/832/160-9f3ac21b.opus?exp=1798110000&sig=5be0c4…
+```
+
+The signature is made from the path, the expiry time and a secret. An edge server that knows the secret can check it by itself, without asking our database anything. That's what lets it answer from a building near you, and keep doing it while our API is down.
+
+The browser then asks with a `Range` header, "from byte 1,000,000 on", and gets a `206 Partial Content`. That's all that's needed to jump to the middle of a song, or to resume a broken download.
+
+**Why an hour?** The app fetches the *next* track's link while the current one is playing, so there's no gap between them. You might also pause to make coffee. An hour covers that, and a link someone posts in a group chat is dead by the evening.
+
+**Files are never changed.** A new master gets a new random name, so caches can keep a file forever without ever being wrong. What I got wrong was the old file. I deleted it as soon as it was replaced, and forgot that links to it were still out there, good for up to an hour, and for downloads up to six. Somebody would've been cut off in the middle of a song. Now a clean-up job deletes old files once no link to them can still be valid. If you give somebody a promise with a time on it, you have to keep your side until the time is up.
+
+---
+
+## Downloads are licences
+
+"Download" sounds like you get the file and it's yours. What you really get is two things: the file, encrypted, and a **licence** that says this phone may play it until a certain date.
+
+- Every time the app is online, it checks in, and all licences on that phone are good for another 30 days.
+- Offline for longer than that, and they stop working. This is how a service can let you download 10,000 songs, and still stop you from keeping them after you cancel.
+- When a phone comes back after 31 days, its expired licences aren't renewed. The server lists them, and the app deletes those files.
+
+The limit is 5 devices per person. It sounds like the easiest rule in the whole system: count the devices, and if it's fewer than 5, add this one.
+
+But two phones can do that at the same moment. Both count 4, both think there's room, and now there are 6. It's the same race as two people buying the last seat in [the ticket sale](/blog/designing-a-ticket-sale). There, the seat was a row that could be locked. Here there's no row for "the free slot", because it's a *count*, and you can't lock something that doesn't exist yet. So lock something that does, the listener:
+
+<CodeTabs>
+
+```go
+// Download gives this device a licence for each track, if there is room
+// for it.
+func Download(ctx context.Context, db *sql.DB, userID int64,
+	deviceID string, trackIDs []int64) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Downloads of one listener take turns. Other listeners don't wait.
+	if _, err := tx.ExecContext(ctx,
+		`SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, userID); err != nil {
+		return err
+	}
+
+	var others int
+	err = tx.QueryRowContext(ctx, `
+		SELECT count(DISTINCT device_id) FROM offline_licenses
+		WHERE user_id = $1 AND device_id <> $2 AND expires_at > now()`,
+		userID, deviceID).Scan(&others)
+	if err != nil {
+		return err
+	}
+	if others >= maxDevices {
+		return ErrTooManyDevices
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO offline_licenses
+		  (user_id, device_id, track_id, expires_at)
+		SELECT $1, $2, id, now() + interval '30 days'
+		FROM unnest($3::bigint[]) AS id
+		ON CONFLICT (user_id, device_id, track_id)
+		DO UPDATE SET expires_at = excluded.expires_at`,
+		userID, deviceID, pq.Array(trackIDs))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+```
+
+```ts
+// Gives this device a licence for each track, if there is room for it.
+export async function download(
+  userId: string, deviceId: string, trackIds: string[],
+) {
+  await transaction(async (tx) => {
+    // Downloads of one listener take turns. Other listeners don't wait.
+    await tx.query(
+      'SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId],
+    )
+
+    const { rows } = await tx.query<{ others: number }>(
+      `SELECT count(DISTINCT device_id)::int AS others
+       FROM offline_licenses
+       WHERE user_id = $1 AND device_id <> $2 AND expires_at > now()`,
+      [userId, deviceId],
+    )
+    if (rows[0].others >= MAX_DEVICES) throw new TooManyDevices()
+
+    await tx.query(
+      `INSERT INTO offline_licenses
+         (user_id, device_id, track_id, expires_at)
+       SELECT $1, $2, id, now() + interval '30 days'
+       FROM unnest($3::bigint[]) AS id
+       ON CONFLICT (user_id, device_id, track_id)
+       DO UPDATE SET expires_at = excluded.expires_at`,
+      [userId, deviceId, trackIds],
+    )
+  })
+}
+```
+
+```rust
+/// Gives this device a licence for each track, if there is room for it.
+pub async fn download(
+    db: &PgPool,
+    user_id: i64,
+    device_id: &str,
+    track_ids: &[i64],
+) -> Result<(), DownloadError> {
+    let mut tx = db.begin().await?;
+
+    // Downloads of one listener take turns. Other listeners don't wait.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let others: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT device_id) FROM offline_licenses
+         WHERE user_id = $1 AND device_id <> $2 AND expires_at > now()",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if others >= MAX_DEVICES {
+        return Err(DownloadError::TooManyDevices); // drops tx: rollback
+    }
+
+    sqlx::query(
+        "INSERT INTO offline_licenses
+           (user_id, device_id, track_id, expires_at)
+         SELECT $1, $2, id, now() + interval '30 days'
+         FROM unnest($3::bigint[]) AS id
+         ON CONFLICT (user_id, device_id, track_id)
+         DO UPDATE SET expires_at = excluded.expires_at",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .bind(track_ids)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+```
+
+```ruby
+# Gives this device a licence for each track, if there is room for it.
+def download(user, device_id, track_ids)
+  User.transaction do
+    # Downloads of one listener take turns. Other listeners don't wait.
+    user.lock!
+
+    devices = OfflineLicense.active.where(user:)
+                            .distinct.pluck(:device_id)
+    if !devices.include?(device_id) && devices.size >= MAX_DEVICES
+      raise TooManyDevices
+    end
+
+    expires_at = 30.days.from_now
+    OfflineLicense.upsert_all(
+      track_ids.map do |track_id|
+        { user_id: user.id, device_id:, track_id:, expires_at: }
+      end,
+      unique_by: %i[user_id device_id track_id],
+      update_only: %i[expires_at]
+    )
+  end
+end
+```
+
+</CodeTabs>
+
+In the demo, 20 new phones download at the same moment. 5 get in, 15 are told there are too many.
+
+I was curious how bad it would be without the lock, so I took `FOR UPDATE` out of the Go version and ran the same 20 phones three times. Twice, exactly 5 got in. Once, 6 did. I find that more worrying than if it had failed every time. A test for this could be green for weeks.
+
+The lock is cheap, because it's per listener. Nobody ever waits for a stranger.
+
+---
+
+## Playlists that several people edit
+
+You and four friends are building a playlist for a road trip. You drag a song from position 3 to position 7. In the same second, somebody deletes the song at position 1. What does "position 7" mean now?
+
+That's why edits never talk about positions. They talk about items: "put item 41 after item 17". That means the same thing no matter what anybody else just did.
+
+It leaves the question of how to store the order. With numbers, 1, 2, 3, moving a song to the top means renumbering everything below it. So each item has a **rank**, which is a piece of text, and the list is sorted by it:
+
+| Item | Rank |
+|---|---|
+| Bohemian Rhapsody | `00010000` |
+| *a new song goes here* | `0001i` |
+| Africa | `00020000` |
+
+`0001i` sorts between the two, so the new song is one inserted row, and nothing else changes. You can always find a text between two others, because you can always make it longer, just as there's always a decimal between 0.12 and 0.13. Jira orders its boards this way, under the name LexoRank.
+
+"Always longer" has an end in practice. I kept inserting into the same gap, and after 141 times a rank was over the 32 characters I allow. Then the whole playlist gets fresh, evenly spaced ranks in one `UPDATE`, and it starts over.
+
+Edits to one playlist take turns, with a lock on the playlist. That sounds slow until you think about who's waiting: even a playlist with a million listeners only has a few people editing it. In return the limit of 10,000 songs is exact, and every edit raises a version number, so an app knows when its copy is old. 20 people adding a song after the same song, at the same moment: all 20 were kept.
+
+### The bug that only existed inside requests
+
+That "fresh ranks in one `UPDATE`" gave me the strangest bug of the project. In a console it worked. In a request, it never came back.
+
+The code reads the two neighbours, sees there's no room, spaces everything out, and tries again. On the second try it should find plenty of room. But the framework remembers the results of queries during a request, and gives you the remembered answer if you ask the same thing twice. Normally it forgets them as soon as you write something. I had used a low-level method for the `UPDATE` that skips that step.
+
+So the code spaced the list out, asked again, got the *old* answer, decided there was still no room, spaced the list out, asked again…
+
+The fix was one word, a different method. What I took from it is that a retry loop trusts that the world looks different the second time. If something in between caches the world, it won't.
+
+---
+
+## Search that forgives typos
+
+People type "bohemain rapsody" and expect Queen. Postgres can do that with **trigrams**: cut every word into pieces of three letters, and compare how many pieces two texts share. A typo breaks a few pieces, and the rest still match. With an index on those pieces, a search over the demo's catalog took 9 ms.
+
+I got two things wrong, and both looked like they worked.
+
+**The threshold I didn't know about.** "bohemain rapsody" scores 0.46 against the real title, and I had set my limit at 0.4. It should have been found, and it wasn't. The search operator that uses the index has a limit of its own, 0.6 by default, and it filtered the song out before my limit was ever looked at.
+
+**Popular beats correct.** When several songs match equally well, the one everybody plays should come first. So I *added* a bonus for popularity. Then somebody typed almost the exact title of a quiet song, and got a hit that matched worse. Adding means that enough popularity can make up for any mismatch. Now it *multiplies*, gently: ten times as many plays is worth about 7%. That's enough to decide between two equal matches, and not enough to beat a better one.
+
+With 100 million tracks, this moves to a real search engine. The two lessons would come along.
+
+---
+
+## Every lock and guard
+
+| Where | What | Protects against |
+|---|---|---|
+| saving plays | unique index on listener + play id | the same batch sent again |
+| settling | one lock for all settlements | two settlements at once |
+| settling | unique index on the month | anything that gets past the lock |
+| settling | `WHERE statement_id IS NULL` | paying a play twice |
+| weekly build | row lock on the week | two builds, the same 500 people |
+| weekly build | position saved with the lists | dying between the two |
+| downloads | row lock on the listener | two phones, one free slot |
+| playlists | row lock on the playlist | two edits, one gap |
+
+---
+
+## The demo in numbers
+
+2,000 listeners, 1,959 tracks and ten weeks of listening, 709,389 plays, on my laptop:
+
+| | |
+|---|---|
+| October settled, after being killed once | 15.2 s, 217,355 streams paid |
+| Not paid | 44,904 too short, 30,375 from machine-like days, 170 over the daily repeats |
+| The lines of the statement, added up | Rp 76,986,000: the pot, exactly |
+| Late plays, paid by the next statement | 600 of 600 |
+| Discover Weekly, killed at half, finished | 3.3 s for the other half |
+| One batch of 50 plays, sent 20 times at once | 50 stored |
+| 20 new phones at once | 5 get in |
+| 20 people adding to one spot in a playlist | all 20 kept |
+| Search | 9 ms typical, 16 ms at worst |
+
+---
+
+## When things break
+
+| Broken | Effect |
+|---|---|
+| the API is down | songs with a link keep playing. Plays wait on the phones |
+| the answer to a batch of plays is lost | the app sends it again: all duplicates |
+| a phone is offline for two weeks | its plays are late, and paid by the next statement |
+| a phone is offline for five weeks | its downloads stopped after 30 days |
+| settlement dies | nothing happened. Run it again |
+| settlement runs twice | the second one gets the first one's statement |
+| the weekly build dies | everybody keeps last week's list. The next run goes on |
+| this week's lists turn out bad | last week's are still there, to go back to |
+| a link leaks | one file, for an hour at most |
+| Postgres is down | no new songs start, and nothing is lost: plays are on the phones |
+
+What I'd watch:
+
+| Number | The question behind it |
+|---|---|
+| plays per minute, compared to the same time last week | did an app release stop reporting? Nobody will complain, but it's money |
+| share of duplicates | are our answers getting lost? |
+| share of plays not counted, per reason | did a rule, or a farm, just change? |
+| late streams per statement | are phones holding plays back for too long? |
+| listeners done in the weekly build, on Sunday evening | will it be ready on Monday? |
+
+The first is the scary one. When playback breaks, you hear about it in minutes. When *reporting* breaks, the music plays on, everybody is happy, and artists quietly aren't paid.
+
+---
+
+## Scaling further
+
+1. **Plays go to Kafka first**, split by listener. A consumer removes duplicates by id and writes them out as files, an hour at a time. The API only appends.
+2. **Settlement becomes a warehouse job** (Spark, BigQuery) over those files. Same rules, verdicts in their own table, the statement written last.
+3. **The neighbours are computed from a sample.** You don't need every play to learn that two songs are alike.
+4. **The lists go to a key-value store**, by listener. The app reads exactly one key.
+5. **Playlists are split by playlist id.** They share nothing with each other, and one lock per playlist works the same on any number of machines.
+
+What stays the same through all of it: the app makes the id, a play belongs to one statement, and nothing is visible before it's complete.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| the app makes the play's id | it can retry as often as it likes | a buggy app can lose its own plays |
+| late plays go to the next statement | no corrections, no reopened months | a statement isn't exactly "the plays of that month" |
+| a machine-like day pays nothing | a farm earns nothing | a real person with a stuck app loses that day |
+| pro rata | what the contracts say | small artists' fans pay for hits |
+| recommendations from listening only | one query, easy to explain | blind to songs nobody has played |
+| a week appears all at once | never half a week | if it's late, it's late for everybody |
+| one file per quality | simple, and cached forever | no switching in the middle of a song |
+| one lock per playlist | exact limits and versions | thousands of editors on one playlist would queue |
+
+---
+
+## Questions you might get
+
+**Why not just add 1 to a counter on the track?** A hit gets thousands of plays a second, and they'd all wait for the same row. A retry would count twice. And when a label asks where their number comes from, you'd have nothing to show but the number. Keep the plays, and make the totals from them.
+
+**A label says streams are missing. What do you do?** Every play has the statement that took it, and the reason if it wasn't paid. It's a query.
+
+**Why build Discover Weekly ahead, and not when somebody opens it?** Because it's expensive to make and cheap to read, and it only changes once a week. The other way round, everybody would open it on Monday morning, and you'd be computing it at the busiest moment.
+
+**How would you know a change to the recommendations is better?** First like here: build from the past, compare with what came after. It's cheap, and it throws out bad ideas. Then an A/B test with real people, looking at what they save and what they skip.
+
+**Couldn't somebody hack the app and keep playing offline forever?** Probably. The date is checked by the app, and the app is in their hands. What the server can do is stop renewing, take back the device's slot, and refuse plays that are too old.
+
+---
+
+## Looking back
+
+I expected the recommendations to be the hard part. They turned out to be one query and a lot of measuring. The hard part was the money, and not because the maths is difficult. It's because the plays keep arriving when you think you're done.
+
+My first instinct with late plays was to treat them as an exception: detect them, correct the old month, issue a difference. All of that went away once I stopped asking "which month is this play from?" and asked "has anybody paid for it yet?" instead. A late play isn't a special case of that question. It's just a play that nobody has paid for.
+
+The other thing I noticed is how many of my bugs were about something being true a moment too long, or too early. A link that outlived its file. A cached answer that outlived the update. A month that was closed before it ended. Every one of those pieces worked fine in a test that looked at a single moment. They only broke when time passed in between.
+
+So that's the question I'd now ask first, of any system like this. Not only "is this right?", but "how long does it stay right, and who's still counting on it after that?"
