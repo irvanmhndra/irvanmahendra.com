@@ -1,0 +1,680 @@
+---
+title: "MVCC and Isolation Levels: How Transactions Stay Out of Each Other's Way"
+excerpt: "Postgres never changes a row. An UPDATE writes a new version next to the old one, so readers and writers don't have to wait for each other. I built a small MVCC store, ran a million random schedules through three isolation levels to count what goes wrong at each, and then watched Postgres lose 92% of the updates it had confirmed, entirely by the rules."
+publishedAt: 2026-12-26T15:00:00Z
+readingTime: 13
+tags: ["databases", "mvcc", "transactions", "postgres"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Here's a counter in Postgres, and 16 connections adding to it. Each one starts a transaction, reads the number, adds one, writes it back, and commits. Together they do that 3,200 times. Every commit succeeds. No errors, no warnings.
+
+The counter says 252.
+
+Nothing is broken. That's Postgres at its default isolation level, doing exactly what the documentation says. The other 2,948 updates were overwritten by someone who had read the same number a moment too early.
+
+To understand why this is allowed, and what to do about it, you have to look at how a database lets many transactions work on the same rows at once. Most of them use the same mechanism: **multi-version concurrency control**, or MVCC.
+
+**The short version:** an update doesn't overwrite a row, it adds a new version. Each version says which transaction made it and which one replaced it. A transaction reads through a **snapshot**, a note of who had committed at that moment, and picks the version that fits. So readers never wait for writers, and writers never wait for readers. The isolation level decides how long you keep one snapshot, and what happens if someone else changed a row in the meantime: *read committed* carries on, *repeatable read* gives an error, and *serializable* also catches the cases where two transactions never touched the same row. The price is old versions, which somebody has to clean up.
+
+I built a small MVCC store in Go to see each of these parts work: three isolation levels, a vacuum, and a test that runs random transactions in random order and checks whether the outcome makes sense. The code samples below are simplified from it, with a tab per language. The first two gave identical results in all four languages. The third talks to a real Postgres in Go, Rust and Ruby; the TypeScript one was type-checked and run against a fake connection.
+
+This is part 3 of a series on how databases work inside, after [storage engines](/blog/b-trees-and-lsm-trees) and [the write-ahead log](/blog/write-ahead-log).
+
+---
+
+## The problem: two people at the same row
+
+If transactions ran one at a time, there'd be nothing to explain. That's called **serial**, and it's correct and slow: a report that takes a minute would block every order for a minute.
+
+The classic way to do better is locking. Readers take a shared lock, writers an exclusive one. It's correct too, but a long read still blocks writes, and a write blocks reads. In most applications nearly every transaction reads, so everyone ends up waiting for everyone.
+
+MVCC starts from a different question: what if the old value was still there? Then a reader could just use that one.
+
+---
+
+## Rows have versions
+
+You can watch Postgres do it. Every row has hidden columns: `xmin` is the id of the transaction that made this version, and `xmax` the one that replaced or deleted it. I inserted an account with 100, updated it to 50, and looked at what's really on the page:
+
+```text
+ version | xmin    | xmax    | balance
+---------+---------+---------+--------
+ (0,1)   | 4111812 | 4111813 | 100      <- replaced
+ (0,2)   | 4111813 | 0       | 50       <- current
+```
+
+Both are there. The update wrote a second row and put its own id in the first one's `xmax`. A delete does even less: it only sets `xmax`. And if the transaction rolls back, nothing is undone. Its id is marked as aborted, and everyone ignores what it wrote.
+
+```mermaid
+flowchart LR
+  A["balance 100<br/>made by 12<br/>replaced by 13"] --> B["balance 50<br/>made by 13<br/>replaced by 17"] --> C["balance 20<br/>made by 17<br/>replaced by nobody"]
+```
+
+So "the value of a row" depends on who's asking.
+
+---
+
+## Snapshots: which version is yours
+
+A snapshot isn't a copy of the data. It's a few numbers: the next transaction id to be given out, and the ids that were still running. With those you can judge any version. A transaction counts as finished *for you* if it had committed before your snapshot was taken.
+
+A version is visible if the transaction that made it counts, and the one that replaced it doesn't.
+
+<CodeTabs>
+
+```go
+// Version is one version of a row: made by transaction Xmin, replaced or
+// deleted by Xmax (0: by nobody).
+type Version struct {
+	Val        int64
+	Xmin, Xmax uint64
+}
+
+// Snapshot is a moment in time: ids below Next had started, and those in
+// Active had not finished yet.
+type Snapshot struct {
+	Next   uint64
+	Active map[uint64]bool
+}
+
+// sees: had transaction id committed when the snapshot was taken?
+func (s Snapshot) sees(id uint64, committed map[uint64]bool) bool {
+	return id != 0 && id < s.Next && !s.Active[id] && committed[id]
+}
+
+// visible picks the version that transaction me should see, or nil. A
+// transaction also sees its own changes, committed or not.
+func visible(row []*Version, me uint64, s Snapshot,
+	committed map[uint64]bool) *Version {
+	for i := len(row) - 1; i >= 0; i-- { // newest first
+		v := row[i]
+		made := v.Xmin == me || s.sees(v.Xmin, committed)
+		gone := v.Xmax == me || s.sees(v.Xmax, committed)
+		if made && !gone {
+			return v
+		}
+	}
+	return nil
+}
+```
+
+```ts
+// One version of a row: made by transaction xmin, replaced or deleted by
+// xmax (0: by nobody).
+type Version = { val: number; xmin: number; xmax: number };
+
+// A moment in time: ids below next had started, and those in active had
+// not finished yet.
+type Snapshot = { next: number; active: Set<number> };
+
+// sees: had transaction id committed when the snapshot was taken?
+function sees(s: Snapshot, id: number, committed: Set<number>): boolean {
+  return id !== 0 && id < s.next && !s.active.has(id) && committed.has(id);
+}
+
+// visible picks the version that transaction me should see, if any. A
+// transaction also sees its own changes, committed or not.
+function visible(
+  row: Version[],
+  me: number,
+  s: Snapshot,
+  committed: Set<number>,
+): Version | undefined {
+  return row.findLast((v) => {
+    const made = v.xmin === me || sees(s, v.xmin, committed);
+    const gone = v.xmax === me || sees(s, v.xmax, committed);
+    return made && !gone;
+  });
+}
+```
+
+```rust
+// One version of a row: made by transaction xmin, replaced or deleted by
+// xmax (0: by nobody).
+struct Version {
+    val: i64,
+    xmin: u64,
+    xmax: u64,
+}
+
+// A moment in time: ids below next had started, and those in active had
+// not finished yet.
+struct Snapshot {
+    next: u64,
+    active: HashSet<u64>,
+}
+
+impl Snapshot {
+    // sees: had transaction id committed when the snapshot was taken?
+    fn sees(&self, id: u64, committed: &HashSet<u64>) -> bool {
+        id != 0
+            && id < self.next
+            && !self.active.contains(&id)
+            && committed.contains(&id)
+    }
+}
+
+// visible picks the version that transaction me should see, if any. A
+// transaction also sees its own changes, committed or not.
+fn visible<'a>(
+    row: &'a [Version],
+    me: u64,
+    s: &Snapshot,
+    committed: &HashSet<u64>,
+) -> Option<&'a Version> {
+    row.iter().rfind(|v| {
+        let made = v.xmin == me || s.sees(v.xmin, committed);
+        let gone = v.xmax == me || s.sees(v.xmax, committed);
+        made && !gone
+    })
+}
+```
+
+```ruby
+# One version of a row: made by transaction xmin, replaced or deleted by
+# xmax (0: by nobody).
+Version = Struct.new(:val, :xmin, :xmax)
+
+# A moment in time: ids below next_id had started, and those in active
+# had not finished yet.
+Snapshot = Struct.new(:next_id, :active) do
+  # Had transaction id committed when the snapshot was taken?
+  def sees?(id, committed)
+    id != 0 && id < next_id && !active.include?(id) && committed.include?(id)
+  end
+end
+
+# visible picks the version that transaction me should see, or nil. A
+# transaction also sees its own changes, committed or not.
+def visible(row, me, snapshot, committed)
+  row.reverse_each.find do |v| # newest first
+    made = v.xmin == me || snapshot.sees?(v.xmin, committed)
+    gone = v.xmax == me || snapshot.sees?(v.xmax, committed)
+    made && !gone
+  end
+end
+```
+
+```sql
+-- Postgres keeps xmin and xmax on every row, and lets you select them.
+CREATE TABLE accounts (id int PRIMARY KEY, balance int);
+INSERT INTO accounts VALUES (1, 100);
+UPDATE accounts SET balance = 50 WHERE id = 1;
+
+SELECT ctid, xmin, xmax, * FROM accounts;
+
+-- That shows the version you can see. This shows all of them:
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+SELECT lp, t_ctid, t_xmin, t_xmax
+FROM heap_page_items(get_raw_page('accounts', 0));
+
+-- And this is your snapshot, as next:oldest active:active ids.
+SELECT pg_current_snapshot();
+```
+
+</CodeTabs>
+
+That's the core of MVCC, and it's short. Note what's missing: there's no lock. A reader looks at versions, and nothing a writer does afterwards can change its answer.
+
+```mermaid
+sequenceDiagram
+  participant R as Report
+  participant D as Row
+  participant W as Payment
+  Note over D: 100
+  R->>D: take snapshot, read: 100
+  W->>D: write a new version: 50
+  W->>W: commit
+  R->>D: read again: still 100
+  Note over R: a new snapshot would say 50
+```
+
+Committing is cheap as well. No row has to be touched, however many were changed. The transaction's status goes from "running" to "committed", in one place, and from then on every new snapshot counts all its versions at once.
+
+---
+
+## When two writers want the same row
+
+Reading is solved, but two transactions can't both replace the same version. The second one has to wait until the first is finished. Then there are two cases:
+
+- The first **rolled back**. The second one goes ahead as if nothing happened.
+- The first **committed**. Now the second has a problem: it's about to replace a version it has never seen.
+
+Here the isolation levels part ways. **Read committed** shrugs, and continues with the newest version. **Repeatable read** refuses: "could not serialize access due to concurrent update". The sample shows the strict one.
+
+<CodeTabs>
+
+```go
+// update adds a new version, unless someone else got to the row first:
+// "wait" if that transaction is still running, "conflict" if it committed
+// after our snapshot, because we would overwrite what we never saw.
+func update(row *[]*Version, val int64, me uint64, s Snapshot,
+	committed, aborted map[uint64]bool) string {
+	var last *Version // the newest version that wasn't rolled back
+	for _, v := range *row {
+		if !aborted[v.Xmin] {
+			last = v
+		}
+	}
+	for _, id := range []uint64{last.Xmin, last.Xmax} {
+		if id == 0 || id == me || aborted[id] {
+			continue
+		}
+		if !committed[id] {
+			return "wait"
+		}
+		if !s.sees(id, committed) {
+			return "conflict"
+		}
+	}
+	last.Xmax = me // the old version stays, for older snapshots
+	*row = append(*row, &Version{Val: val, Xmin: me})
+	return "ok"
+}
+```
+
+```ts
+// update adds a new version, unless someone else got to the row first:
+// "wait" if that transaction is still running, "conflict" if it committed
+// after our snapshot, because we would overwrite what we never saw.
+function update(
+  row: Version[],
+  val: number,
+  me: number,
+  s: Snapshot,
+  committed: Set<number>,
+  aborted: Set<number>,
+): "ok" | "wait" | "conflict" {
+  // the newest version that wasn't rolled back
+  const last = row.findLast((v) => !aborted.has(v.xmin))!;
+  for (const id of [last.xmin, last.xmax]) {
+    if (id === 0 || id === me || aborted.has(id)) continue;
+    if (!committed.has(id)) return "wait";
+    if (!sees(s, id, committed)) return "conflict";
+  }
+  last.xmax = me; // the old version stays, for older snapshots
+  row.push({ val, xmin: me, xmax: 0 });
+  return "ok";
+}
+```
+
+```rust
+#[derive(Debug, PartialEq)]
+enum Update {
+    Ok,
+    Wait,
+    Conflict,
+}
+
+// update adds a new version, unless someone else got to the row first:
+// Wait if that transaction is still running, Conflict if it committed
+// after our snapshot, because we would overwrite what we never saw.
+fn update(
+    row: &mut Vec<Version>,
+    val: i64,
+    me: u64,
+    s: &Snapshot,
+    committed: &HashSet<u64>,
+    aborted: &HashSet<u64>,
+) -> Update {
+    let last = row
+        .iter_mut()
+        .rfind(|v| !aborted.contains(&v.xmin))
+        .expect("a version that wasn't rolled back");
+    for id in [last.xmin, last.xmax] {
+        if id == 0 || id == me || aborted.contains(&id) {
+            continue;
+        }
+        if !committed.contains(&id) {
+            return Update::Wait;
+        }
+        if !s.sees(id, committed) {
+            return Update::Conflict;
+        }
+    }
+    last.xmax = me; // the old version stays, for older snapshots
+    row.push(Version {
+        val,
+        xmin: me,
+        xmax: 0,
+    });
+    Update::Ok
+}
+```
+
+```ruby
+# update adds a new version, unless someone else got to the row first:
+# :wait if that transaction is still running, :conflict if it committed
+# after our snapshot, because we would overwrite what we never saw.
+def update(row, val, me, snapshot, committed, aborted)
+  # the newest version that wasn't rolled back
+  last = row.reverse_each.find { |v| !aborted.include?(v.xmin) }
+  [last.xmin, last.xmax].each do |id|
+    next if id.zero? || id == me || aborted.include?(id)
+    return :wait unless committed.include?(id)
+    return :conflict unless snapshot.sees?(id, committed)
+  end
+  last.xmax = me # the old version stays, for older snapshots
+  row << Version.new(val, me, 0)
+  :ok
+end
+```
+
+</CodeTabs>
+
+### Measured: the counter
+
+Back to the counter, with 16 connections doing 200 increments each:
+
+| Approach | Counter (should be 3,200) | Retries | Time |
+|---|---|---|---|
+| Read committed: `SELECT`, add one, `UPDATE` | **252** | 0 | 360 ms |
+| Read committed: `SET n = n + 1` | 3,200 | 0 | 325 ms |
+| Read committed: `SELECT … FOR UPDATE` first | 3,200 | 0 | 499 ms |
+| Repeatable read, retry on error | 3,200 | 1,113 | 614 ms |
+| Serializable, retry on error | 3,200 | 1,196 | 612 ms |
+
+The first row is the **lost update**:
+
+```mermaid
+sequenceDiagram
+  participant A
+  participant D as Counter
+  participant B
+  A->>D: read: 7
+  B->>D: read: 7
+  A->>D: write 8, commit
+  B->>D: write 8, commit
+  Note over D: two increments, one counted
+```
+
+The second row fixes it without any ceremony. With `n = n + 1` the database does the arithmetic itself, and it does it *after* waiting for the lock, on the newest version. If your change can be written that way, that's the best option. It's also the fastest one here.
+
+If your code really needs to look at the value first, lock the row with `FOR UPDATE`, or use a stricter level and retry. All of them work. The only wrong option is the one that looks the most natural, and that any ORM will happily write for you: load an object, change a field, save it.
+
+---
+
+## Isolation levels, by what goes wrong
+
+The SQL standard defines the levels by the anomalies they allow. That's hard to remember, so here's how Postgres implements them instead:
+
+| Level | Snapshot | If someone changed the row you want to write |
+|---|---|---|
+| Read committed (default) | a new one for every statement | continue with the newest version |
+| Repeatable read | one for the whole transaction | error, retry |
+| Serializable | one for the whole transaction | error, retry; and also if what you *read* was changed |
+
+*Read uncommitted* exists in the standard, but Postgres treats it as read committed. With versions around, there's never a reason to show someone uncommitted data.
+
+A new snapshot per statement has a consequence that's easy to miss: at read committed, two `SELECT`s in the same transaction can disagree. A report that first sums the orders and then counts them may be looking at two different moments.
+
+The same names mean different things elsewhere, which causes real confusion. MySQL's default is repeatable read, but it *doesn't* give an error when the row has changed, so the counter above still loses updates there if you read first with a plain `SELECT`. And what Oracle calls serializable is what Postgres calls repeatable read.
+
+---
+
+## Write skew: when snapshots aren't enough
+
+Repeatable read looks safe. You see one consistent moment, and nobody can overwrite your rows behind your back. There's still a hole.
+
+A hospital wants at least one doctor on call. Two are. Both feel sick, and both ask to be taken off at the same moment. Each transaction checks that there are two doctors on call, sees that there are, and removes *its own*.
+
+```mermaid
+flowchart TB
+  A["Transaction A<br/>reads: 2 on call"] --> C["A takes doctor 1 off"]
+  B["Transaction B<br/>reads: 2 on call"] --> D["B takes doctor 2 off"]
+  C --> E["Nobody is on call"]
+  D --> E
+```
+
+They wrote different rows, so there was no conflict to detect. Each was right on its own. This is **write skew**: two transactions read the same thing, then each changes a different part of it.
+
+I ran this 500 times on Postgres, with both transactions starting together:
+
+| Level | Nobody on call | Refused |
+|---|---|---|
+| Read committed | 500 of 500 | 0 |
+| Repeatable read | 500 of 500 | 0 |
+| Serializable | 0 | 500, one in each round |
+| Read committed, `SELECT … FOR UPDATE` | 0 | 0 |
+
+The same shape is hiding in many ordinary features. No two bookings may overlap. A discount code works once. The total of all withdrawals stays under a limit. Each time, the decision rests on rows that the transaction reads but doesn't change.
+
+### How serializable catches it
+
+It doesn't use more locks. Postgres runs the transactions on snapshots as before, but also remembers **who read what**. If A read something that B then changed, A has to come before B in any order that makes sense. With the doctors, A must come before B, and B before A. That's a circle, so no order works, and one of them has to go.
+
+Looking for full circles would be slow. There's a shortcut: every such circle contains a transaction with one of these dependencies coming in *and* one going out. So the database just watches for that pattern, and aborts when it shows up. Sometimes there wasn't a real circle, and the abort wasn't needed. That's the deal: a few unnecessary retries, never a wrong result.
+
+### Measured: a million schedules
+
+How often do these anomalies really happen? To find out, I let my store run random programs: three transactions, each with two to four steps that read, write, delete or scan three rows, interleaved at random. Afterwards, a checker tries every possible serial order of the transactions that committed. If none of them gives the same reads and the same final rows, it's an anomaly.
+
+| Level | Schedules | Anomalies | Transactions aborted |
+|---|---|---|---|
+| Read committed | 1,000,000 | 41.0% | 1.3% |
+| Snapshot (Postgres's repeatable read) | 1,000,000 | 15.0% | 31.6% |
+| Serializable | 1,000,000 | **0** | 42.1% |
+
+These programs fight over three rows on purpose, so don't read them as rates for a real application. The proportions are what matter. The stricter snapshot removes most of the anomalies, but far from all, and only serializable removes them completely, in exchange for more retries.
+
+The checker also earned its keep. On its first run, it found a bug in my serializable level within a second. A transaction had deleted a row that didn't exist. I treated that as doing nothing. But it isn't nothing: it's *reading* that the row isn't there, and another transaction was just inserting it. It's an easy case to miss when you write tests by hand.
+
+---
+
+## Retrying is part of the deal
+
+At repeatable read and serializable, errors aren't a failure of your code. They're how these levels work, so every transaction needs something around it that tries again.
+
+<CodeTabs>
+
+```go
+// Serializable runs f in a serializable transaction, and runs it again
+// from the start when Postgres refuses it. f must do its reads inside:
+// what it read the last time is exactly what was wrong.
+func Serializable(ctx context.Context, db *sql.DB,
+	f func(*sql.Tx) error) error {
+	const attempts = 20
+	opts := &sql.TxOptions{Isolation: sql.LevelSerializable}
+	for i := 0; ; i++ {
+		err := try(ctx, db, opts, f)
+		var pg *pq.Error
+		// 40001: serialization failure, 40P01: deadlock
+		again := errors.As(err, &pg) &&
+			(pg.Code == "40001" || pg.Code == "40P01")
+		if !again || i == attempts-1 {
+			return err
+		}
+		// a random pause, so the same two don't collide again
+		most := int64(time.Millisecond) << min(i, 6)
+		time.Sleep(time.Duration(rand.Int64N(most)))
+	}
+}
+
+func try(ctx context.Context, db *sql.DB, opts *sql.TxOptions,
+	f func(*sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // does nothing after a commit
+	if err := f(tx); err != nil {
+		return err
+	}
+	return tx.Commit() // this can fail with 40001 too
+}
+```
+
+```ts
+// serializable runs f in a serializable transaction, and runs it again
+// from the start when Postgres refuses it. f must do its reads inside:
+// what it read the last time is exactly what was wrong.
+async function serializable<T>(
+  pool: Pool,
+  f: (tx: PoolClient) => Promise<T>,
+  attempts = 20,
+): Promise<T> {
+  for (let i = 0; ; i++) {
+    const tx = await pool.connect();
+    try {
+      await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+      const result = await f(tx);
+      await tx.query("COMMIT"); // this can fail with 40001 too
+      return result;
+    } catch (err) {
+      await tx.query("ROLLBACK");
+      const { code } = err as { code?: string };
+      // 40001: serialization failure, 40P01: deadlock
+      const again = code === "40001" || code === "40P01";
+      if (!again || i === attempts - 1) throw err;
+    } finally {
+      tx.release();
+    }
+    // a random pause, so the same two don't collide again
+    await setTimeout(Math.random() * 2 ** Math.min(i, 6));
+  }
+}
+```
+
+```rust
+// serializable runs f in a serializable transaction, and runs it again
+// from the start when Postgres refuses it. f must do its reads inside:
+// what it read the last time is exactly what was wrong.
+async fn serializable<T>(
+    pool: &PgPool,
+    f: impl AsyncFn(&mut PgConnection) -> sqlx::Result<T>,
+) -> sqlx::Result<T> {
+    const ATTEMPTS: u32 = 20;
+    let mut i = 0;
+    loop {
+        let err = match attempt(pool, &f).await {
+            Ok(result) => return Ok(result),
+            Err(err) => err,
+        };
+        // 40001: serialization failure, 40P01: deadlock
+        let code = err.as_database_error().and_then(|e| e.code());
+        let again = matches!(code.as_deref(), Some("40001" | "40P01"));
+        i += 1;
+        if !again || i == ATTEMPTS {
+            return Err(err);
+        }
+        // a random pause, so the same two don't collide again
+        let most = 1000 << i.min(6);
+        let pause = Duration::from_micros(rand::random_range(0..most));
+        tokio::time::sleep(pause).await;
+    }
+}
+
+async fn attempt<T>(
+    pool: &PgPool,
+    f: &impl AsyncFn(&mut PgConnection) -> sqlx::Result<T>,
+) -> sqlx::Result<T> {
+    let begin = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+    let mut tx = pool.begin_with(begin).await?; // rolls back when dropped
+    let result = f(&mut tx).await?;
+    tx.commit().await?; // this can fail with 40001 too
+    Ok(result)
+}
+```
+
+```ruby
+# serializable runs the block in a serializable transaction, and runs it
+# again from the start when Postgres refuses it. The block must do its
+# reads inside: what it read the last time is exactly what was wrong.
+def serializable(conn, attempts: 20)
+  tries = 0
+  begin
+    conn.transaction do # rolls back if the block, or the commit, fails
+      conn.exec("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+      yield conn
+    end
+  rescue PG::TRSerializationFailure, PG::TRDeadlockDetected
+    tries += 1
+    raise if tries == attempts
+
+    # a random pause, so the same two don't collide again
+    sleep(rand * 0.001 * 2**[tries, 6].min)
+    retry
+  end
+end
+```
+
+```sql
+-- The transaction that goes in there: at least one doctor stays on call.
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT count(*) FROM doctors WHERE on_call;
+-- if that was 2 or more:
+UPDATE doctors SET on_call = false WHERE id = 1;
+COMMIT;
+
+-- Without serializable: lock what the decision depends on.
+BEGIN;
+SELECT id FROM doctors WHERE on_call ORDER BY id FOR UPDATE;
+-- if that returned 2 or more rows:
+UPDATE doctors SET on_call = false WHERE id = 1;
+COMMIT;
+```
+
+</CodeTabs>
+
+Three details are easy to get wrong:
+
+- **Run all of it again, reads included.** Repeating only the last `UPDATE` with the old values is the lost update all over again.
+- **`COMMIT` can fail too.** With serializable, that's often where it happens. Until it has succeeded, don't act on anything you read.
+- **Nothing irreversible inside.** If the function sends an email, a retry sends it twice. Write it to a table and send it after the commit.
+
+So which one should you use? For most transactions, read committed is fine, provided that you write changes as `n = n + 1`, take a `FOR UPDATE` lock when a decision depends on a row, and let unique constraints do the rest. That's how rooms are kept from being overbooked in [the hotel reservation system](/blog/designing-a-hotel-reservation-system). Serializable is for when the rule spans many rows and you can't easily say which ones to lock. It works best if *every* transaction touching that data uses it, because Postgres can only track the readers that take part.
+
+---
+
+## The bill: old versions
+
+All those old versions take up space. Once no snapshot can see a version any more, it's garbage, and in Postgres **vacuum** collects it. Usually autovacuum does this in the background and you never notice.
+
+The catch is in "no snapshot can see". One transaction that stays open keeps its snapshot, and everything that was replaced since then has to stay, *in every table*, because Postgres can't know what that transaction will read next.
+
+```mermaid
+flowchart LR
+  A["v1<br/>can go"] --> B["v2<br/>the oldest open<br/>snapshot sees it"] --> C["v3<br/>has to stay"] --> D["v4<br/>current"]
+```
+
+I took a table of 10,000 rows, and updated all of them 50 times with a vacuum after each round. Then I did it again while another connection sat idle in a transaction, having read one row from a *different* table:
+
+| | Size | Versions | `sum()` over the table |
+|---|---|---|---|
+| At the start | 1.5 MB | 10,000 | 0.30 ms |
+| After 50 rounds | 2.9 MB | 10,000 | 0.33 ms |
+| After 50 rounds, old transaction open | **72.1 MB** | 510,000 | 6.9 ms |
+| Transaction closed, vacuumed | 72.1 MB | 10,000 | 1.1 ms |
+
+One forgotten transaction, and the table is 25 times larger and 20 times slower to read. The last row is worth a second look: after the cleanup the versions are gone, but the file is still 72 MB. Vacuum makes the space available for new rows. It rarely gives it back to the operating system.
+
+That's why "idle in transaction" is one of the first things to check when Postgres gets slow, and why it's worth setting `idle_in_transaction_session_timeout`. Common culprits are a debugger or console left open, a job that calls an external API in the middle of a transaction, and a long report on the primary.
+
+Other databases pay the same bill in another place. InnoDB updates the row in place, and keeps the old values in an undo log that readers follow backwards. The table stays compact, but a long transaction makes the undo log grow, and old readers slow down. LSM-based databases like CockroachDB write versioned keys, and compaction clears them out.
+
+---
+
+## Questions you might get
+
+**Does MVCC mean there are no locks?** No. Readers and writers don't block each other, but two writers of the same row still do. There are also deadlocks: A holds row 1 and wants row 2, B the other way around. The database notices and aborts one. Always locking rows in the same order prevents most of them.
+
+**What's the difference between repeatable read and serializable?** Repeatable read protects the rows you write. Serializable also protects what you read to make the decision. If two transactions can break a rule while changing different rows, you need the second one, or an explicit lock.
+
+**Isn't serializable too slow?** In the counter test, it took as long as repeatable read. The cost is mostly in the retries, so it depends on how much your transactions overlap. Keep them short, and it's often fine. With a few very popular rows, a lock is cheaper than failing over and over.
+
+**What about optimistic locking with a version column?** It's the same idea in your own code: `UPDATE … WHERE id = 1 AND version = 7`, and if no row was changed, someone was faster. It works at any isolation level, and across requests too, where a database transaction can't stay open. I used it for tickets in [the Jira design](/blog/designing-jira).
+
+**What is transaction id wraparound?** Postgres's transaction ids have 32 bits, so after some billions they start over, and very old rows would suddenly seem to be from the future. Vacuum prevents that by marking old versions as "frozen": visible to everyone. If vacuum is blocked for too long, Postgres will eventually refuse new writes to protect the data.
+
+---
+
+## Looking back
+
+It's tempting to see isolation levels as a safety setting, where higher is safer and slower. After building them, I'd put it differently. They're answers to two small questions: when do I take my snapshot, and what do I do if the world has moved on since?
+
+The result I keep coming back to is the 252. There's no bug in that code that a review would obviously catch, no error in any log, and with one user it works every time. The database kept its promise. It was just a smaller promise than the code assumed.
+
+Next in the series: the query planner. How a database decides between using your index and ignoring it, and why it's sometimes right to ignore it.
