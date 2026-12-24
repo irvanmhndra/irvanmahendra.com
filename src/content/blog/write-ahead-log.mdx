@@ -1,0 +1,757 @@
+---
+title: "The Write-Ahead Log: How Databases Survive a Crash"
+excerpt: "A commit is a promise that has to hold even if the power goes out a millisecond later. I built a small store with a write-ahead log and killed it hundreds of times to see what keeps that promise: log records, checksums, fsync, group commit, checkpoints and full-page images. Then I did the same to Postgres, and found two bugs in my own recovery on the way."
+publishedAt: 2026-12-26T13:00:00Z
+readingTime: 16
+tags: ["databases", "wal", "postgres", "durability"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Move 50 from Alice to Bob. In a file, that's two writes: Alice's balance goes down, Bob's goes up. Now pull the plug between them. Alice has paid, Bob has nothing, and 50 has left the world.
+
+I tried it. A tiny bank, ten accounts, balances overwritten in place in a file, and a script that kills the process at a random moment. After 200 kills, the money no longer added up in 74 of them.
+
+Databases have a standard answer, and nearly all of them use the same one: before changing anything, write down what you're about to do. That's the **write-ahead log**, or WAL. Postgres calls it that. MySQL's InnoDB has the redo log, MongoDB the journal, Redis the append-only file, and Cassandra the commit log. They differ in the details, but not in the idea.
+
+**The short version:** a transaction is committed when its record in the log is on disk, not when the data is. The log is one file that only grows at the end, so making it durable takes one sequential write and one `fsync`, however many pages the transaction touched. The data pages are written later, whenever it suits. After a crash, the database reads the log from the last checkpoint and redoes every committed change. Most of the cost is the `fsync`, and most of the cleverness is in sharing it between transactions.
+
+To see it work, I built a small key-value store with a log in Go: about 460 lines, with recovery, checkpoints and group commit, and a harness that kills it with `kill -9`. The code samples below are simplified from it, with a tab per language. The first two ran in all four languages on the same input with identical results; the third is about timing, so there I checked that every commit reached the disk. The Postgres numbers come from a throwaway Postgres 18 on the same laptop.
+
+This is part 2 of a series on how databases work inside. [Part 1](/blog/b-trees-and-lsm-trees) was about where the data lives. This one is about not losing it.
+
+---
+
+## The rule: log first, data later
+
+The rule fits in one sentence: **a change reaches the log on disk before it reaches the data on disk, and a commit is confirmed only once its log record is on disk.**
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant D as Database memory
+  participant L as Log on disk
+  participant P as Data pages on disk
+  C->>D: move 50, commit
+  D->>L: append changes + commit record
+  D->>L: fsync
+  L-->>D: it's on disk
+  D-->>C: committed
+  Note over D,P: seconds or minutes later
+  D->>P: checkpoint writes the changed pages
+```
+
+Now look at a crash at each step:
+
+- **Before the commit record is on disk:** recovery finds no commit, so nothing happened. Nobody was told otherwise.
+- **After it, before the pages are written:** the data on disk is old, but the log has everything needed to redo the change.
+- **Halfway through writing the pages:** the same. The log still has it.
+
+There's no moment where half a transfer survives. The two writes became one: whether the commit record is there or not.
+
+It's also faster, which surprises people, since everything is now written twice. But a transaction that changes ten rows may touch ten pages scattered over the disk. Making those durable at every commit means ten random page writes. The log needs one small write at the end of a file. The pages can wait, and a page that changes a thousand times before the next checkpoint is written once.
+
+---
+
+## A record, and where the log ends
+
+After a crash, the end of the log can't be trusted. The last write may have been cut short, or some of its disk sectors made it and others didn't. So recovery needs to answer one question: **where does the good part end?**
+
+Every record therefore starts with its length and a checksum of its content. Recovery reads records until one doesn't add up, and stops there.
+
+```mermaid
+flowchart TB
+  A["Read the next<br/>record"] --> B{"Complete, and<br/>checksum right?"}
+  B -->|yes| D["Keep it"]
+  D --> A
+  B -->|no| E["The log ends here:<br/>cut off the rest"]
+```
+
+<CodeTabs>
+
+```go
+// A record on disk: the body's length, a CRC-32 of the body, the body.
+func encode(body string) []byte {
+	b := binary.LittleEndian.AppendUint32(nil, uint32(len(body)))
+	b = binary.LittleEndian.AppendUint32(b, crc32.ChecksumIEEE([]byte(body)))
+	return append(b, body...)
+}
+
+// scan reads records until the first one that is cut short or fails
+// its CRC: that one never fully reached the disk, nor did anything
+// after it. end is where the good part of the log stops.
+func scan(log []byte) (bodies []string, end int) {
+	for end+8 <= len(log) {
+		n := int(binary.LittleEndian.Uint32(log[end:]))
+		if n == 0 || end+8+n > len(log) {
+			break // zeros, or cut short
+		}
+		body := log[end+8 : end+8+n]
+		sum := binary.LittleEndian.Uint32(log[end+4:])
+		if crc32.ChecksumIEEE(body) != sum {
+			break // half written, or damaged
+		}
+		bodies = append(bodies, string(body))
+		end += 8 + n
+	}
+	return bodies, end
+}
+```
+
+```ts
+// A record on disk: the body's length, a CRC-32 of the body, the body.
+function encode(body: string): Buffer {
+  const b = Buffer.from(body);
+  const head = Buffer.alloc(8);
+  head.writeUInt32LE(b.length, 0);
+  head.writeUInt32LE(crc32(b), 4);
+  return Buffer.concat([head, b]);
+}
+
+// scan reads records until the first one that is cut short or fails
+// its CRC: that one never fully reached the disk, nor did anything
+// after it. end is where the good part of the log stops.
+function scan(log: Buffer): { bodies: string[]; end: number } {
+  const bodies: string[] = [];
+  let end = 0;
+  while (end + 8 <= log.length) {
+    const n = log.readUInt32LE(end);
+    if (n === 0 || end + 8 + n > log.length) break; // zeros, or cut short
+    const body = log.subarray(end + 8, end + 8 + n);
+    if (crc32(body) !== log.readUInt32LE(end + 4)) {
+      break; // half written, or damaged
+    }
+    bodies.push(body.toString());
+    end += 8 + n;
+  }
+  return { bodies, end };
+}
+```
+
+```rust
+// A record on disk: the body's length, a CRC-32 of the body, the body.
+fn encode(body: &str) -> Vec<u8> {
+    let mut b = (body.len() as u32).to_le_bytes().to_vec();
+    b.extend(crc32fast::hash(body.as_bytes()).to_le_bytes());
+    b.extend(body.as_bytes());
+    b
+}
+
+fn u32_at(log: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(log[at..at + 4].try_into().unwrap()) as usize
+}
+
+// scan reads records until the first one that is cut short or fails
+// its CRC: that one never fully reached the disk, nor did anything
+// after it. end is where the good part of the log stops.
+fn scan(log: &[u8]) -> (Vec<String>, usize) {
+    let (mut bodies, mut end) = (Vec::new(), 0);
+    while end + 8 <= log.len() {
+        let n = u32_at(log, end);
+        if n == 0 || end + 8 + n > log.len() {
+            break; // zeros, or cut short
+        }
+        let body = &log[end + 8..end + 8 + n];
+        if crc32fast::hash(body) as usize != u32_at(log, end + 4) {
+            break; // half written, or damaged
+        }
+        bodies.push(String::from_utf8_lossy(body).into_owned());
+        end += 8 + n;
+    }
+    (bodies, end)
+}
+```
+
+```ruby
+# A record on disk: the body's length, a CRC-32 of the body, the body.
+def encode(body)
+  [body.bytesize, Zlib.crc32(body)].pack("VV") + body
+end
+
+# scan reads records until the first one that is cut short or fails
+# its CRC: that one never fully reached the disk, nor did anything
+# after it. end_at is where the good part of the log stops.
+def scan(log)
+  bodies = []
+  end_at = 0
+  while end_at + 8 <= log.bytesize
+    n, crc = log.byteslice(end_at, 8).unpack("VV")
+    break if n.zero? || end_at + 8 + n > log.bytesize # zeros, or cut short
+
+    body = log.byteslice(end_at + 8, n)
+    break if Zlib.crc32(body) != crc # half written, or damaged
+
+    bodies << body
+    end_at += 8 + n
+  end
+  [bodies, end_at]
+end
+```
+
+```sql
+-- Postgres shows its own log records through pg_walinspect.
+CREATE EXTENSION IF NOT EXISTS pg_walinspect;
+
+SELECT pg_current_wal_lsn() AS before \gset
+BEGIN;
+UPDATE pgbench_accounts SET abalance = abalance - 10 WHERE aid = 1;
+UPDATE pgbench_accounts SET abalance = abalance + 10 WHERE aid = 2;
+COMMIT;
+
+SELECT start_lsn, resource_manager, record_type, record_length,
+       fpi_length
+FROM pg_get_wal_records_info(:'before', pg_current_wal_lsn());
+```
+
+</CodeTabs>
+
+Stopping is safe, because of the rule. If a record didn't fully reach the disk, its `fsync` never returned, so nobody was told that transaction had committed. Everything before the last `fsync` is whole.
+
+The bodies here are text, like `P 7 acct-3 940`, to keep the sample readable. Real logs are binary. The SQL tab shows what Postgres writes for the same transfer:
+
+```text
+ resource_manager |   record_type   | record_length
+------------------+-----------------+---------------
+ Heap2            | PRUNE_ON_ACCESS |            68
+ Heap             | HOT_UPDATE      |            71
+ Heap             | HOT_UPDATE      |            71
+ Transaction      | COMMIT          |            34
+```
+
+Two updates, one commit, and a bit of housekeeping: 244 bytes. The 34-byte `COMMIT` is the whole difference between "it happened" and "it didn't".
+
+### Measured: is the checksum needed?
+
+I ran 200 crashes per row, damaging the log in different ways before recovery:
+
+| What happens to the log | Checksum | Acknowledged commits lost | Money wrong |
+|---|---|---|---|
+| Process killed | yes | 0 | 0 |
+| Unsynced tail torn: sectors zeroed, file cut | yes | 0 | 0 |
+| Same | no | 0 | 0 |
+| One byte flipped in the synced part | yes | 200 | 0 |
+| Same | no | 50 | 49 |
+
+The third row wasn't what I expected: a torn tail did no harm even without checksums. A zeroed sector gives a record of length 0 or one that doesn't parse, and the structure alone catches that. My simulation is kind, though. Real disks can also leave old data behind, and Postgres reuses old log files, so what follows the end can look like perfectly valid records.
+
+The last two rows show what a checksum really buys. With one flipped byte and no checksum, recovery happily replays a wrong balance, and the money is off in 49 of 200 runs. With a checksum, it stops at the damage. The balances are consistent, but every commit after that point is gone, every time. A checksum detects damage; it doesn't repair it. For that you need another copy, which is why backups and replicas exist.
+
+---
+
+## Recovery: do it again
+
+With the good part of the log in hand, recovery replays it. One catch: a transaction's changes may be in the log without its commit. So changes are held back until the commit record shows up, and dropped if it never does.
+
+<CodeTabs>
+
+```go
+// replay applies the changes of committed transactions in log order.
+// "P 7 acct-3 940" sets acct-3 to 940 in transaction 7; "C 7" commits
+// it. Changes wait until their commit shows up. If the log ends first,
+// the transaction never happened.
+func replay(bodies []string, state map[string]int64) (lastTx int) {
+	pending := map[string][][]string{}
+	for _, b := range bodies {
+		f := strings.Fields(b)
+		switch f[0] {
+		case "P":
+			pending[f[1]] = append(pending[f[1]], f[2:])
+		case "C":
+			for _, kv := range pending[f[1]] {
+				state[kv[0]], _ = strconv.ParseInt(kv[1], 10, 64)
+			}
+			delete(pending, f[1])
+			lastTx, _ = strconv.Atoi(f[1])
+		}
+	}
+	return lastTx
+}
+```
+
+```ts
+// replay applies the changes of committed transactions in log order.
+// "P 7 acct-3 940" sets acct-3 to 940 in transaction 7; "C 7" commits
+// it. Changes wait until their commit shows up. If the log ends first,
+// the transaction never happened.
+function replay(bodies: string[], state: Map<string, number>): number {
+  const pending = new Map<string, string[][]>();
+  let lastTx = 0;
+  for (const b of bodies) {
+    const [kind, tx, ...kv] = b.split(" ");
+    if (kind === "P") {
+      pending.set(tx, [...(pending.get(tx) ?? []), kv]);
+    } else if (kind === "C") {
+      for (const [k, v] of pending.get(tx) ?? []) state.set(k, Number(v));
+      pending.delete(tx);
+      lastTx = Number(tx);
+    }
+  }
+  return lastTx;
+}
+```
+
+```rust
+// replay applies the changes of committed transactions in log order.
+// "P 7 acct-3 940" sets acct-3 to 940 in transaction 7; "C 7" commits
+// it. Changes wait until their commit shows up. If the log ends first,
+// the transaction never happened.
+fn replay(bodies: &[String], state: &mut HashMap<String, i64>) -> u64 {
+    let mut pending: HashMap<&str, Vec<(&str, i64)>> = HashMap::new();
+    let mut last_tx = 0;
+    for b in bodies {
+        let f: Vec<&str> = b.split(' ').collect();
+        match f[0] {
+            "P" => {
+                let change = (f[2], f[3].parse().unwrap());
+                pending.entry(f[1]).or_default().push(change);
+            }
+            "C" => {
+                for (k, v) in pending.remove(f[1]).unwrap_or_default() {
+                    state.insert(k.to_string(), v);
+                }
+                last_tx = f[1].parse().unwrap();
+            }
+            _ => {}
+        }
+    }
+    last_tx
+}
+```
+
+```ruby
+# replay applies the changes of committed transactions in log order.
+# "P 7 acct-3 940" sets acct-3 to 940 in transaction 7; "C 7" commits
+# it. Changes wait until their commit shows up. If the log ends first,
+# the transaction never happened.
+def replay(bodies, state)
+  pending = Hash.new { |h, tx| h[tx] = [] }
+  last_tx = 0
+  bodies.each do |b|
+    kind, tx, key, value = b.split
+    case kind
+    when "P" then pending[tx] << [key, Integer(value)]
+    when "C"
+      pending.delete(tx)&.each { |k, v| state[k] = v }
+      last_tx = Integer(tx)
+    end
+  end
+  last_tx
+end
+```
+
+</CodeTabs>
+
+Note what a record says: "acct-3 *is* 940", not "take 50 off acct-3". That makes replay **idempotent**: doing it twice gives the same result as once. It matters, because the database can crash during recovery and start over, and because some data pages may already contain changes from the log. Where a record isn't safe to repeat, databases use another trick: Postgres stamps every page with the log position of its last change, and skips records the page already has.
+
+Real databases also differ in what they do with unfinished transactions:
+
+- **Mine** holds changes back in memory. Simple, but a transaction has to fit there.
+- **InnoDB** redoes everything, committed or not, then undoes the unfinished ones using its undo log.
+- **Postgres** redoes everything and undoes nothing. An update writes a new version of the row next to the old one, and a version whose transaction never committed is just invisible. That's MVCC, the next article.
+
+### Two bugs that my tests missed
+
+My first tests looked thorough. One cut the log at every possible byte and checked that recovery gave exactly the committed transactions. All green. Then I reviewed the code, and found this.
+
+**The reused transaction id.** A crash leaves the changes of transaction 8 in the log, without a commit. Recovery drops them, sees that 7 was the last commit, and gives the next transaction number 8. When *that* one commits, the next recovery finds two sets of changes under the number 8 and one commit, and applies them all.
+
+```mermaid
+flowchart TB
+  A["P 8 acct-0 = 1<br/>(crash, no commit)"] --> B["restart: 7 was the last<br/>commit, so next is 8"]
+  B --> C["P 8 acct-1 = 995<br/>P 8 acct-2 = 1005<br/>C 8"]
+  C --> D["next recovery: C 8<br/>commits all three"]
+```
+
+Recovery itself was right every time. The damage came from *writing again* after it, which my test never did. The fix is small: continue from the highest id seen in the log, not the highest committed. I also changed the crash harness to keep one bank alive through all 200 crashes instead of starting fresh each time. With the bug put back, the money is wrong after 181 of 200 simulated power cuts. With the fix, zero.
+
+The second one is about `fsync`, and it needs its own section.
+
+---
+
+## fsync, and what it really costs
+
+Writing to a file doesn't write to the disk. It copies bytes to the operating system's cache, which goes to disk when it feels like it. If only the process dies, that cache survives. If the machine loses power, it doesn't. `fsync` is the call that says: come back when it's really there.
+
+It's expensive. A 100-byte append, 300 times:
+
+| | Time per write |
+|---|---|
+| write only | 0.006 ms |
+| write + `fsync` as macOS does it | 0.047 ms |
+| write + `F_FULLFSYNC` | 2.6 ms |
+
+The middle row is a trap. On macOS, plain `fsync` hands the data to the drive but doesn't ask the drive to empty its own cache, so a power cut can still lose it. `F_FULLFSYNC` does ask, and costs 50 times more. Postgres on macOS uses a cheap method by default, so a benchmark on a Mac laptop shows commit speeds that no honest disk delivers. All Postgres numbers below use `wal_sync_method = fsync_writethrough`, the honest one. On Linux, `fsync` does ask the drive.
+
+### When fsync fails
+
+This was my second bug. My first version returned an error if `fsync` failed, which sounds right. But another transaction waiting in line would then try again, and the second `fsync` would *succeed*. It reported success for data that was never written.
+
+The reason is that after a failed write, the kernel may mark those pages as clean anyway. The next `fsync` has nothing left to write, so it says OK. Postgres had the same problem for about twenty years, until it was discovered in 2018 and became known as "fsyncgate". The fix is blunt: treat a failed `fsync` as fatal. Postgres now crashes on purpose and recovers from the log. My store refuses every commit from then on, until it's reopened.
+
+---
+
+## Group commit: one fsync for everyone
+
+At 2.6 ms per `fsync`, one connection can commit about 400 times per second. That sounds like a hard limit for the whole database, but it isn't, because one `fsync` covers everything written before it. If 50 transactions are waiting, one call can make them all durable.
+
+```mermaid
+sequenceDiagram
+  participant A
+  participant B
+  participant C
+  participant L as Log
+  A->>L: append, start fsync 1
+  B->>L: append, wait
+  C->>L: append, wait
+  L-->>A: fsync 1 done: A is committed
+  B->>L: start fsync 2, for B and C
+  L-->>B: done: B is committed
+  L-->>C: done: C is committed
+```
+
+Nobody has to set a batch size. While one `fsync` runs, the others queue up, and the queue is the next batch. The busier it gets, the bigger the batches.
+
+<CodeTabs>
+
+```go
+// Log makes appends durable with as few fsyncs as possible: whoever
+// asks while a sync is running waits for it, then one of the waiters
+// syncs everything that arrived in the meantime, for all of them.
+type Log struct {
+	mu           sync.Mutex
+	done         *sync.Cond
+	f            *os.File
+	buf          []byte
+	end, durable int // byte offsets
+	syncing      bool
+	failed       error
+	Syncs        int
+}
+
+func (l *Log) Commit(rec []byte) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.buf = append(l.buf, rec...)
+	l.end += len(rec)
+	mine := l.end // durable once the log is on disk up to here
+	for l.durable < mine {
+		if l.failed != nil {
+			return l.failed // for good: that data may be gone
+		}
+		if l.syncing {
+			l.done.Wait() // someone else is syncing; check again after
+			continue
+		}
+		l.syncing = true // lead: write everything buffered, then sync
+		batch, upTo := l.buf, l.end
+		l.buf = nil
+		l.mu.Unlock()
+		_, err := l.f.Write(batch)
+		if err == nil {
+			err = l.f.Sync()
+		}
+		l.mu.Lock()
+		l.syncing, l.Syncs = false, l.Syncs+1
+		if l.failed = err; err == nil {
+			l.durable = upTo
+		}
+		l.done.Broadcast()
+	}
+	return nil
+}
+```
+
+```ts
+// Log makes appends durable with as few fsyncs as possible. Node runs
+// one thing at a time, so there is no lock: commits that arrive while
+// a sync is running wait for it, and the next sync covers them all.
+class Log {
+  private buf: Buffer[] = [];
+  private end = 0;
+  private durable = 0;
+  private syncing: Promise<void> | null = null;
+  private failed: unknown = null;
+  private fh: FileHandle;
+  syncs = 0;
+
+  constructor(fh: FileHandle) {
+    this.fh = fh;
+  }
+
+  async commit(rec: Buffer): Promise<void> {
+    this.buf.push(rec);
+    this.end += rec.length;
+    const mine = this.end; // durable once the log is on disk up to here
+    while (this.durable < mine) {
+      if (this.failed) throw this.failed; // for good: data may be gone
+      // Join the sync that is running, or lead the next one for all.
+      this.syncing ??= this.flush();
+      await this.syncing;
+    }
+  }
+
+  private async flush(): Promise<void> {
+    const batch = Buffer.concat(this.buf);
+    const upTo = this.end;
+    this.buf = [];
+    try {
+      await this.fh.appendFile(batch);
+      await this.fh.sync();
+      this.durable = upTo;
+    } catch (err) {
+      this.failed = err;
+    }
+    this.syncs++;
+    this.syncing = null;
+  }
+}
+```
+
+```rust
+// Log makes appends durable with as few fsyncs as possible: whoever
+// asks while a sync is running waits for it, then one of the waiters
+// syncs everything that arrived in the meantime, for all of them.
+struct State {
+    buf: Vec<u8>,
+    end: usize, // byte offsets
+    durable: usize,
+    syncing: bool,
+    failed: bool,
+    syncs: usize,
+}
+
+struct Log {
+    state: Mutex<State>,
+    done: Condvar,
+    file: File,
+}
+
+impl Log {
+    fn commit(&self, rec: &[u8]) -> io::Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.buf.extend_from_slice(rec);
+        s.end += rec.len();
+        let mine = s.end; // durable once the log is on disk up to here
+        while s.durable < mine {
+            if s.failed {
+                // for good: that data may be gone
+                return Err(io::Error::other("the log failed to sync"));
+            }
+            if s.syncing {
+                // someone else is syncing; check again after
+                s = self.done.wait(s).unwrap();
+                continue;
+            }
+            s.syncing = true; // lead: write everything buffered, then sync
+            let (batch, up_to) = (std::mem::take(&mut s.buf), s.end);
+            drop(s);
+            let res = (&self.file)
+                .write_all(&batch)
+                .and_then(|_| self.file.sync_all());
+            s = self.state.lock().unwrap();
+            s.syncing = false;
+            s.syncs += 1;
+            match res {
+                Ok(()) => s.durable = up_to,
+                Err(_) => s.failed = true,
+            }
+            self.done.notify_all();
+        }
+        Ok(())
+    }
+}
+```
+
+```ruby
+# Log makes appends durable with as few fsyncs as possible: whoever
+# asks while a sync is running waits for it, then one of the waiters
+# syncs everything that arrived in the meantime, for all of them.
+class Log
+  attr_reader :syncs
+
+  def initialize(file)
+    @file = file
+    @mu = Mutex.new
+    @done = ConditionVariable.new
+    @buf = String.new
+    @end = @durable = @syncs = 0 # byte offsets, and a count
+    @syncing = false
+    @failed = nil
+  end
+
+  def commit(rec)
+    @mu.synchronize do
+      @buf << rec
+      @end += rec.bytesize
+      mine = @end # durable once the log is on disk up to here
+      while @durable < mine
+        raise @failed if @failed # for good: that data may be gone
+        if @syncing
+          @done.wait(@mu) # someone else is syncing; check again after
+          next
+        end
+        @syncing = true # lead: write everything buffered, then sync
+        batch, up_to, error = @buf, @end, nil
+        @buf = String.new
+        @mu.unlock
+        begin
+          @file.write(batch)
+          @file.fsync
+        rescue SystemCallError => e
+          error = e
+        ensure
+          @mu.lock
+        end
+        @syncing = false
+        @syncs += 1
+        error ? @failed = error : @durable = up_to
+        @done.broadcast
+      end
+    end
+  end
+end
+```
+
+```sql
+-- Postgres groups commits on its own: a backend that finds its commit
+-- already flushed by another skips its fsync. commit_delay waits a
+-- little longer to collect more, when commit_siblings others are busy.
+SET commit_delay = 100;  -- microseconds
+
+-- A write you can afford to lose in a crash can skip the wait, for
+-- this one transaction only:
+BEGIN;
+SET LOCAL synchronous_commit = off;
+INSERT INTO page_views (page, viewed_at) VALUES ('/pricing', now());
+COMMIT;
+```
+
+</CodeTabs>
+
+The important detail is that the lock is released during the `fsync`. Otherwise nobody could append while it runs, and there would never be a batch.
+
+### Measured: commits per second
+
+| Connections | My store | Commits per fsync | Time per commit | Postgres |
+|---|---|---|---|---|
+| 1 | 437/s | 1 | 2.3 ms | 318/s |
+| 4 | 1,385/s | 2.5 | 2.9 ms | 655/s |
+| 16 | 4,105/s | 8.5 | 3.9 ms | 2,643/s |
+| 64 | 15,943/s | 32 | 4.0 ms | 10,380/s |
+
+Same disk, same `fsync`, 36 times more commits. Each one waits a bit longer, at most for the `fsync` in progress plus its own, and then it levels off. Postgres does far more work per transaction, but its curve has the same shape, because the same thing limits it.
+
+That's also why a loop that inserts 1,000 rows with a commit each is so slow, and why wrapping it in one transaction helps so much: 1,000 `fsync`s become one.
+
+### Not waiting at all
+
+Postgres lets you skip the wait. With `synchronous_commit = off`, a commit returns immediately and the log is written a moment later. One connection goes from 318 to 10,673 commits per second. What does it cost? I had 8 connections insert rows and note every id they were told was committed, killed every Postgres process at once, restarted, and compared. Five times each:
+
+| `synchronous_commit` | Acknowledged per run | Lost after the crash |
+|---|---|---|
+| on | about 2,600 | 0, every time |
+| off | 53,000 to 67,000 | 65 to 4,782 |
+
+That's a fraction of a second of commits that clients had been told were safe. What's left is still consistent: it's as if the crash came slightly earlier. For page views, that's a fine trade. For payments, it isn't. You can choose per transaction, as the SQL tab above shows, so a database doesn't have to be one or the other.
+
+There was something else in the "on" runs: after each crash the table had two or three *more* rows than the clients knew about. They were committed, but the server died before it could say so. A client that gets a connection error during a commit can't know whether it happened. Retrying blindly may do it twice, and that's what idempotency keys are for, as in [the payment system](/blog/designing-a-payment-system).
+
+---
+
+## Checkpoints: so the log can end
+
+A log that only grows has two problems: it fills the disk, and recovery takes longer and longer. A **checkpoint** solves both. It writes all changed pages to disk and notes the log position they include. Recovery starts from there, and everything older can be deleted or reused.
+
+```mermaid
+flowchart TB
+  subgraph log [The log]
+    direction LR
+    A["older records<br/>(can go)"] --> B["checkpoint"] --> C["newer records<br/>(up to the crash)"]
+  end
+  log --> E["load the data as of<br/>the checkpoint"]
+  E --> F["replay the<br/>newer records"]
+```
+
+The order matters here too. The log has to be on disk up to the checkpoint's position before the checkpoint counts, and a crash *during* a checkpoint must leave the old one usable. My store writes a new file, syncs it, and renames it over the old one, since a rename is all or nothing. Postgres writes the pages first, and only then records in a small control file that the checkpoint is complete.
+
+Recovery time follows the amount of log since the last checkpoint:
+
+| | Log to replay | Recovery |
+|---|---|---|
+| My store, 100,000 transfers | 8 MB | 32 ms |
+| My store, 1,000,000 transfers | 80 MB | 323 ms |
+| Same, after a checkpoint | 0 | 17 ms |
+| Postgres | 200 MB | 0.45 s |
+| Postgres | 398 MB | 1.8 s |
+| Postgres | 807 MB | 4.2 s |
+
+So why not checkpoint every few seconds? Because each one writes out every changed page, and pages that change often are then written again and again. In Postgres, `checkpoint_timeout` (5 minutes by default) and `max_wal_size` (1 GB) set the balance between recovery time and write load. There's one more cost to frequent checkpoints, and it's a big one.
+
+---
+
+## Torn pages, and why the log is so large
+
+There's a hole in the story so far. Postgres pages are 8 KB, but disks usually promise to write only 4 KB, or even 512 bytes, in one piece. A power cut in the middle of a page write can leave half a new page and half an old one: a **torn page**. A log record that says "change this row on page 12" can't repair that, because it assumes the rest of the page makes sense.
+
+Postgres's answer: the first time a page changes after a checkpoint, it puts **the whole page** in the log. Recovery then doesn't care what's on disk. It starts from the copy in the log and applies the later records to it.
+
+```mermaid
+flowchart TB
+  A[Page 12 changes] --> B{First change since<br/>the last checkpoint?}
+  B -->|yes| C[Log the whole page: 8 KB]
+  B -->|no| D[Log only the change: 71 bytes]
+  C --> E["Recovery starts from<br/>the logged page"]
+  D --> E
+```
+
+You can watch it happen. The same transfer as before, run right after a checkpoint, wrote 8,203 bytes of log. Run again, it wrote 244.
+
+For a larger test, I updated about 20,000 random rows in a table of a million (134 MB), right after a checkpoint, and then another 20,000:
+
+| `full_page_writes` | First 20,000 updates | Next 20,000 |
+|---|---|---|
+| on (default) | 110.7 MB | 35.9 MB |
+| off | 3.2 MB | 2.8 MB |
+
+98% of the log in that first round was page copies. The second round is cheaper because most pages had already been copied. This is why Postgres's log volume jumps after every checkpoint, why checkpointing too often makes it worse, and why random UUID keys were so expensive in [part 1](/blog/b-trees-and-lsm-trees): they touch many different pages, and each one gets copied.
+
+Don't turn it off to save space, unless your storage guarantees that 8 KB writes can't tear. InnoDB has the same problem and solves it elsewhere: it first writes pages to a separate area, the doublewrite buffer, and then to their real place, so one of the two copies is always whole.
+
+---
+
+## What else the log is good for
+
+Once you have an ordered list of every change, it turns out to be useful for more than crashes:
+
+- **Replication:** send the log to another server that keeps replaying it, and you have a replica. In effect it's a server that never finishes recovering.
+- **Point-in-time recovery:** a backup plus the log since then can be replayed up to any moment, like one second before someone ran `DELETE` without a `WHERE`.
+- **Change data capture:** tools like Debezium read the log and turn it into a stream of events for other systems.
+
+The same idea shows up outside databases, too. [Kafka](/blog/designing-kafka) is a log you can subscribe to, and [Raft](/blog/designing-raft) is a way for several machines to agree on one.
+
+---
+
+## Questions you might get
+
+**Why is writing twice faster than writing once?** Because the log write is small and sequential, and it's the only one a commit waits for. The page writes happen later, in the background, and many changes to one page become one write.
+
+**What exactly is guaranteed when `COMMIT` returns?** That the commit record, and everything before it in the log, is on disk. It doesn't mean the tables on disk have been updated. If the disk itself dies, that's beyond what a local log can promise; you need a replica that confirms too.
+
+**What if it crashes during recovery?** It starts again from the same checkpoint. Replay gives the same result however many times it runs.
+
+**Is `synchronous_commit = off` the same as `fsync = off`?** No, and the difference matters. The first can lose the last moments of commits, but the database stays consistent. The second gives up all ordering between log and data, and a power cut can corrupt the whole database. Use it only for data you can throw away.
+
+**Does an LSM tree need a log?** Yes, for the part that's still in memory. The files it writes never change, so there are no torn pages to repair, and the log can be deleted as soon as the memtable is written out.
+
+**Why does my Postgres disk fill up with WAL?** Usually because something still needs it: a replication slot nobody reads from any more, or an archive command that keeps failing. Postgres keeps the log until they've had it.
+
+---
+
+## Looking back
+
+The idea is small enough for one sentence, and the first working version took very little code. What I got wrong was everything around it: which id comes next after a crash, and what it means when `fsync` fails. Neither bug showed up in a normal run, or in a test that recovered once and stopped. They needed a crash, a recovery, *more writes*, and another crash.
+
+That's what I'd take from this one. If you test recovery, don't stop when the data is back. Keep using it, and crash it again.
+
+Next in the series: MVCC and isolation. How a database lets many transactions read and write the same rows at once, what each isolation level really allows, and why an update in Postgres never updates anything.
