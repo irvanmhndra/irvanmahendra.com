@@ -1,0 +1,1199 @@
+---
+title: "Designing Google Docs: Two People Typing in the Same Sentence"
+excerpt: "Saving the whole document loses somebody's work, and locking makes everyone wait. Operational transformation lets everybody type at once and still end with the same text: one order per document, changes rewritten to fit after the ones they missed, and a browser that keeps three layers of text. With a measured run where a server without transform refused 77% of the changes."
+publishedAt: 2026-12-25T07:00:00Z
+readingTime: 17
+tags: ["system-design", "postgres", "websockets", "algorithms"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Ana types at the top of a document while Budi deletes a word at the bottom. Neither waits for the other, both see their own typing at once, and in the end both have exactly the same text.
+
+That sounds like a feature. It's actually the whole problem. The obvious designs fail at it. Save the whole document, last one wins: somebody's typing is gone. Lock the paragraph: somebody goes to lunch with the lock. Send "insert *hi* at position 5": by the time it arrives, position 5 is somewhere else, because the other person typed in front of it.
+
+Google Docs solves this with **operational transformation** (OT). I built a small version: a Rails API, Postgres, a WebSocket for live updates, and a browser editor that keeps working offline. This article is about how it keeps everybody's text the same.
+
+**The short version:** a change is a small instruction made on a known revision: "keep 5, insert *hi*, keep 7". The server puts all changes to a document in one order, under a row lock. A change that arrives late, made on an older revision, is rewritten to fit after the ones it didn't know about: that rewriting is called *transform*. Every browser does the same with other people's changes. So everyone ends with the same text, and the list of changes, not the text, is the truth.
+
+The code samples are trimmed to what matters, with a tab per language. For the server, the Ruby tab is the app's own code, the one that ran in the tests; Go, TypeScript and Rust are translations. For the browser part, the TypeScript tab is the app's own JavaScript with types added, and the others are translations. All of them were run on the same inputs and print the same results, except the TypeScript server code, which was type-checked against the shape of the node-postgres client but not run. The SQL tab shows the tables and the statements the code sends, run against Postgres.
+
+---
+
+## What it has to do
+
+- Several people edit one text at the same time. Your own typing never waits for the network.
+- **Everybody ends up with exactly the same text, and nobody's typing is lost.**
+- Keep typing while offline; merge when you're back.
+- See who else is there, and where their cursor is.
+- Every old version can be read and restored.
+- Owners, editors and viewers.
+
+Left out: login, bold and headings, comments, and undo of only your own changes. (How undo would work is in the questions at the end.)
+
+---
+
+## The numbers
+
+10 million people editing at the same time at peak:
+
+| | Calculation | Result |
+|---|---|---:|
+| Changes | one every ~2 s each (keystrokes are bundled) | ~5M a second in total |
+| Per document | rarely more than 10 people | ~5 a second |
+| Storage | 5M/s × 100 bytes | ~500 MB/s at that peak |
+| Open connections | 10M WebSockets at ~50,000 per server | ~200 servers |
+
+Huge in total, tiny per document. And documents have nothing to do with each other. That shapes the whole design: **one strict order per document**, and documents spread over as many machines as needed. Nothing ever needs an order across documents.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    A["Ana's browser<br/>text + OT"] -- "1. my change, made on revision 7<br/>(HTTP POST)" --> API[API]
+    API -- "2. lock the document, transform,<br/>append as revision 9" --> PG[(Postgres:<br/>documents, operations,<br/>snapshots)]
+    PG -- "3. NOTIFY after commit" --> WS[WebSocket server]
+    WS -- "4. revision 9" --> A
+    WS -- "4. revision 9" --> B["Budi's browser<br/>text + OT"]
+    B -. "missed one? GET operations?since=8" .-> API
+```
+
+Changes go **up** by HTTP, because every request gets an answer: saved, refused, or "you're too far behind". They come **down** by WebSocket, because the browser can't know when to ask.
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Browser | shows your typing at once; transforms other people's changes to fit | — |
+| API | puts each change into the one order | typing continues locally; sent when it's back |
+| Postgres | the list of changes, the current text, snapshots | nothing can be saved |
+| WebSocket server | tells every open tab about new revisions | tabs notice within 5 seconds by asking |
+
+Two changes made at the same moment:
+
+```mermaid
+sequenceDiagram
+    participant A as Ana
+    participant S as Server
+    participant B as Budi
+    Note over A,B: everyone has "hello", revision 1
+    A->>A: types: "oh, hello"
+    B->>B: types: "hello!"
+    A->>S: on revision 1: ["oh, ", 5]
+    S->>S: revision 2
+    B->>S: on revision 1: [5, "!"]
+    S->>S: one behind: move it past revision 2<br/>[9, "!"] is revision 3
+    S-->>B: revision 2, moved past his own "!"
+    S-->>A: revision 3: [9, "!"]
+    Note over A,B: everyone has "oh, hello!"
+```
+
+---
+
+## The API
+
+| Method | Path | Notes |
+|---|---|---|
+| GET, POST | `/v1/documents`, `GET /v1/documents/:id` | list, create, open |
+| POST | `/v1/documents/:id/operations` | send a change; safe to repeat |
+| GET | `/v1/documents/:id/operations?since=` | what did I miss? |
+| GET, POST | `/v1/documents/:id/revisions/:n`, `…/restore` | old versions |
+| PUT | `/v1/documents/:id/shares` | who may do what |
+| WS | `/cable`, `DocumentChannel` | changes and cursors, live |
+
+```text
+POST /v1/documents/7/operations
+{"client_id": "5b0c…", "seq": 12, "base_revision": 40, "ops": [5, "hi", 7]}
+
+201 {"revision": 43, "client_id": "5b0c…", "seq": 12, "ops": [9, "hi", 7]}
+```
+
+Read it as: "my 12th change in this tab, made on revision 40". Two other changes got in between, so it became revision 43, and its position moved from 5 to 9.
+
+| Answer | Meaning |
+|---|---|
+| `201` | saved; also when it repeats a change the server already has |
+| `403` | you may read, not write |
+| `404` | no such document, or not yours: the two look the same on purpose |
+| `409 too_far_behind` | over 2,000 revisions missed: load the document again |
+| `422 invalid_operation` | it doesn't fit the text, or isn't an operation |
+
+---
+
+## The data model
+
+```mermaid
+erDiagram
+    users ||--o{ documents : owns
+    documents ||--o{ shares : "shared with"
+    users ||--o{ shares : "can open"
+    documents ||--o{ operations : "every change, in order"
+    documents ||--o{ snapshots : "every 100th revision"
+    documents {
+        text content "as of revision"
+        int revision
+    }
+    operations {
+        int revision "1, 2, 3, no gaps"
+        uuid client_id "one browser tab"
+        int seq "its 1st, 2nd, 3rd change"
+        jsonb ops
+    }
+    snapshots {
+        int revision
+        text content
+    }
+```
+
+**The operations are the truth.** The current `content` and the snapshots could be calculated from them; they exist only for speed. This is **event sourcing**: store what happened, derive what is.
+
+| Key | What it does |
+|---|---|
+| `operations (document_id, revision)`, primary | the order itself: two changes can't both be revision 9, and "what did I miss since 7?" is one range scan |
+| `operations (document_id, client_id, seq)`, unique | a repeated request is recognised |
+| `snapshots (document_id, revision)`, primary | "the newest snapshot before 90,123" is one lookup |
+| `shares (document_id, user_id)`, primary | one role per person |
+
+`content` changes in the same transaction as the new operation, so the text and the list can never disagree.
+
+---
+
+## An operation, and transform
+
+An operation walks through the *whole* text, start to end: a positive number keeps that many characters, a string inserts, a negative number deletes. `[5, " you", -6]` on `hello world` gives `hello you`.
+
+Why the whole text, and not "insert at position 5"? Because one change can touch several places, and because the total length is a free check: an operation made for 11 characters can't be applied to a text of 12. A mistake shows up at once, as a refused change, not as a scrambled document an hour later.
+
+Here's what goes wrong if changes are applied as they were made, without adjusting them:
+
+```mermaid
+flowchart TB
+    S["both have: hello"] --> A["Ana: insert 'oh, ' at 0<br/>her screen: oh, hello"]
+    S --> B["Budi: insert '!' at 5<br/>his screen: hello!"]
+    A --> X["Budi's change arrives unchanged:<br/>'!' at 5 gives oh, h!ello"]
+    B --> Y["Ana's change arrives unchanged:<br/>'oh, ' at 0 gives oh, hello!"]
+    X --> Z["two screens, two different texts"]
+    Y --> Z
+```
+
+**Transform** takes two operations made on the same text and rewrites both, so that each fits *after* the other:
+
+```text
+text + first + second'  ==  text + second + first'
+```
+
+It walks through both operations at once. For `hello`, with Ana's `["oh, ", 5]` and Budi's `[5, "!"]`:
+
+| Step | Ana | Budi | Ana, to go after Budi | Budi, to go after Ana |
+|---|---|---|---|---|
+| Ana inserts `oh, ` | insert 4 | — | `"oh, "` | keep 4 (step over it) |
+| both keep `hello` | keep 5 | keep 5 | keep 5 | keep 5 |
+| Budi inserts `!` | — | insert 1 | keep 1 | `"!"` |
+| result | | | `["oh, ", 6]` | `[9, "!"]` |
+
+Both orders give `oh, hello!`.
+
+<CodeTabs>
+
+```go
+// Op is one step through the text: keep N characters (N > 0),
+// delete -N (N < 0), or insert Text.
+type Op struct {
+	N    int
+	Text string
+}
+
+func (o Op) insert() bool { return o.Text != "" }
+
+// Apply walks through the whole text. Positions count code points.
+func Apply(text string, ops []Op) (string, error) {
+	in := []rune(text)
+	if baseLength(ops) != len(in) {
+		return "", errors.New("the operation doesn't fit this text")
+	}
+	var out strings.Builder
+	pos := 0
+	for _, op := range ops {
+		switch {
+		case op.insert():
+			out.WriteString(op.Text)
+		case op.N > 0:
+			out.WriteString(string(in[pos : pos+op.N]))
+			pos += op.N
+		default:
+			pos -= op.N
+		}
+	}
+	return out.String(), nil
+}
+
+// Transform takes two operations made on the same text and returns
+// both, changed so that each can go AFTER the other:
+//   text + first + second'  ==  text + second + first'
+// Both insert at the same place? first comes first.
+func Transform(first, second []Op) ([]Op, []Op, error) {
+	a := slices.Clone(first)
+	b := slices.Clone(second)
+	var newFirst, newSecond []Op
+	for len(a) > 0 || len(b) > 0 {
+		if len(a) > 0 && a[0].insert() {
+			newFirst = append(newFirst, a[0])
+			// step over what the other one inserted
+			newSecond = append(newSecond, Op{N: runes(a[0].Text)})
+			a = a[1:]
+			continue
+		}
+		if len(b) > 0 && b[0].insert() {
+			newFirst = append(newFirst, Op{N: runes(b[0].Text)})
+			newSecond = append(newSecond, b[0])
+			b = b[1:]
+			continue
+		}
+		if len(a) == 0 || len(b) == 0 {
+			return nil, nil, errors.New("made on different texts")
+		}
+		// Both are numbers now: handle the part they have in common.
+		size := min(abs(a[0].N), abs(b[0].N))
+		keepA, keepB := a[0].N > 0, b[0].N > 0
+		switch {
+		case keepA && keepB:
+			newFirst = append(newFirst, Op{N: size})
+			newSecond = append(newSecond, Op{N: size})
+		case keepB: // first deletes, second keeps
+			newFirst = append(newFirst, Op{N: -size})
+		case keepA:
+			newSecond = append(newSecond, Op{N: -size})
+		} // both delete the same: already gone, nothing left to do
+		a, b = useUp(a, size), useUp(b, size)
+	}
+	return build(newFirst), build(newSecond), nil
+}
+
+func useUp(list []Op, size int) []Op {
+	left := abs(list[0].N) - size
+	if left == 0 {
+		return list[1:]
+	}
+	if list[0].N < 0 {
+		left = -left
+	}
+	list[0] = Op{N: left}
+	return list
+}
+```
+
+```ts
+// A step through the text: keep n (n > 0), delete -n, or insert a string.
+type Op = number | string
+
+// Count code points, as Ruby does: "🥚".length is 2 in JavaScript.
+const chars = (s: string) => [...s]
+const baseLength = (ops: Op[]) => ops.reduce<number>(
+  (n, op) => typeof op === 'number' ? n + Math.abs(op) : n, 0)
+
+export function apply(text: string, ops: Op[]): string {
+  const input = chars(text)
+  if (baseLength(ops) !== input.length) {
+    throw new Error("the operation doesn't fit this text")
+  }
+  let pos = 0
+  let out = ''
+  for (const op of ops) {
+    if (typeof op === 'string') out += op
+    else if (op > 0) out += input.slice(pos, pos + op).join('')
+    if (typeof op === 'number') pos += Math.abs(op)
+  }
+  return out
+}
+
+// Two operations made on the same text, changed so that each can go
+// AFTER the other:  text + first + second'  ==  text + second + first'
+// Both insert at the same place? `first` comes first.
+export function transform(first: Op[], second: Op[]): [Op[], Op[]] {
+  const a = [...first]
+  const b = [...second]
+  const newFirst: Op[] = []
+  const newSecond: Op[] = []
+  while (a.length || b.length) {
+    if (typeof a[0] === 'string') {
+      newSecond.push(chars(a[0]).length) // step over what the other inserted
+      newFirst.push(a.shift()!)
+      continue
+    }
+    if (typeof b[0] === 'string') {
+      newFirst.push(chars(b[0]).length)
+      newSecond.push(b.shift()!)
+      continue
+    }
+    if (!a.length || !b.length) throw new Error('made on different texts')
+    // Both are numbers now: handle the part they have in common.
+    const x = a[0] as number
+    const y = b[0] as number
+    const size = Math.min(Math.abs(x), Math.abs(y))
+    if (x > 0 && y > 0) {
+      newFirst.push(size)
+      newSecond.push(size)
+    } else if (y > 0) { // first deletes, second keeps
+      newFirst.push(-size)
+    } else if (x > 0) {
+      newSecond.push(-size)
+    } // both delete the same: already gone, nothing left to do
+    useUp(a, size)
+    useUp(b, size)
+  }
+  return [build(newFirst), build(newSecond)]
+}
+
+function useUp(list: Op[], size: number): void {
+  const n = list[0] as number
+  const left = Math.abs(n) - size
+  if (left === 0) list.shift()
+  else list[0] = n > 0 ? left : -left
+}
+```
+
+```rust
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Keep(usize),
+    Delete(usize),
+    Insert(String),
+}
+
+/// Walks through the whole text. Positions count code points.
+pub fn apply(text: &str, ops: &[Op]) -> Result<String, Invalid> {
+    let input: Vec<char> = text.chars().collect();
+    if base_length(ops) != input.len() {
+        return Err(Invalid("the operation doesn't fit this text"));
+    }
+    let (mut out, mut pos) = (String::new(), 0);
+    for op in ops {
+        match op {
+            Op::Insert(s) => out.push_str(s),
+            Op::Keep(n) => {
+                out.extend(&input[pos..pos + n]);
+                pos += n;
+            }
+            Op::Delete(n) => pos += n,
+        }
+    }
+    Ok(out)
+}
+
+/// Two operations made on the same text, changed so that each can go
+/// AFTER the other: text + first + second' == text + second + first'.
+/// Both insert at the same place? `first` comes first.
+pub fn transform(first: &[Op], second: &[Op])
+    -> Result<(Vec<Op>, Vec<Op>), Invalid> {
+    let mut a: VecDeque<Op> = first.iter().cloned().collect();
+    let mut b: VecDeque<Op> = second.iter().cloned().collect();
+    let (mut new_first, mut new_second) = (vec![], vec![]);
+    loop {
+        match (a.front().cloned(), b.front().cloned()) {
+            (None, None) => break,
+            (Some(Op::Insert(s)), _) => {
+                // step over what the other one inserted
+                new_second.push(Op::Keep(s.chars().count()));
+                new_first.push(Op::Insert(s));
+                a.pop_front();
+            }
+            (_, Some(Op::Insert(s))) => {
+                new_first.push(Op::Keep(s.chars().count()));
+                new_second.push(Op::Insert(s));
+                b.pop_front();
+            }
+            (Some(x), Some(y)) => {
+                // Both keep or delete: handle the part they have in common.
+                let size = len(&x).min(len(&y));
+                match (&x, &y) {
+                    (Op::Keep(_), Op::Keep(_)) => {
+                        new_first.push(Op::Keep(size));
+                        new_second.push(Op::Keep(size));
+                    }
+                    // first deletes, second keeps
+                    (Op::Delete(_), Op::Keep(_)) => {
+                        new_first.push(Op::Delete(size))
+                    }
+                    (Op::Keep(_), Op::Delete(_)) => {
+                        new_second.push(Op::Delete(size))
+                    }
+                    _ => {} // both delete the same: already gone
+                }
+                use_up(&mut a, size);
+                use_up(&mut b, size);
+            }
+            _ => return Err(Invalid("made on different texts")),
+        }
+    }
+    Ok((build(new_first), build(new_second)))
+}
+
+fn use_up(list: &mut VecDeque<Op>, size: usize) {
+    match list.front_mut() {
+        Some(Op::Keep(n) | Op::Delete(n)) if *n > size => *n -= size,
+        _ => {
+            list.pop_front();
+        }
+    }
+}
+```
+
+```ruby
+# An operation walks through the whole text, start to end:
+#   5 keeps 5 characters, "hi" inserts "hi", -3 deletes 3.
+def self.apply(text, ops)
+  if base_length(ops) != text.length
+    raise Invalid, "the operation doesn't fit this text"
+  end
+
+  position = 0
+  ops.each_with_object(+"") do |op, result|
+    next result << op if op.is_a?(String)
+
+    result << text[position, op] if op.positive?
+    position += op.abs
+  end
+end
+
+# `first` and `second` were made at the same time, on the same text.
+# Returns both, changed so that each can go AFTER the other:
+#   text + first + second'  ==  text + second + first'
+# Both insert at the same place? `first` comes first.
+def self.transform(first, second)
+  a, b = first.dup, second.dup
+  new_first, new_second = [], []
+
+  until a.empty? && b.empty?
+    if a.first.is_a?(String)
+      new_first << a.first
+      new_second << a.shift.length # step over what the other inserted
+      next
+    elsif b.first.is_a?(String)
+      new_first << b.first.length
+      new_second << b.shift
+      next
+    end
+    raise Invalid, "made on different texts" if a.empty? || b.empty?
+
+    # Both are numbers now: handle the part they have in common.
+    size = [a.first.abs, b.first.abs].min
+    keep_a, keep_b = a.first.positive?, b.first.positive?
+    if keep_a && keep_b
+      new_first << size
+      new_second << size
+    elsif keep_b # first deletes, second keeps
+      new_first << -size
+    elsif keep_a
+      new_second << -size
+    end # both delete the same: already gone, nothing left to do
+    [a, b].each { |list| use_up(list, size) }
+  end
+  [build(new_first), build(new_second)]
+end
+
+def self.use_up(list, size)
+  left = list.first.abs - size
+  left.zero? ? list.shift : list[0] = (list.first.positive? ? left : -left)
+end
+```
+
+</CodeTabs>
+
+All four versions print the same for four cases, and agree on 2,000 random pairs (random texts with emoji and accented letters, random inserts and deletes):
+
+| Text | First | Second | First' | Second' | Both orders give |
+|---|---|---|---|---|---|
+| `hello` | `["oh, ", 5]` | `[5, "!"]` | `["oh, ", 6]` | `[9, "!"]` | `oh, hello!` |
+| `hello world` | `[5, -6]` | `[5, -6]` | `[5]` | `[5]` | `hello` |
+| `ab` | `[1, "X", 1]` | `[1, "Y", 1]` | `[1, "X", 2]` | `[2, "Y", 1]` | `aXYb` |
+| `🥚 egg` | `[2, "big ", 3]` | `[-2, 3]` | `["big ", 3]` | `[-2, 7]` | `big egg` |
+
+The second row is the "both delete the same word" case: the second deletion finds nothing left, so nothing is deleted twice. The third is "both insert at the same place": the one the server had first comes first. Any rule works there, as long as the server and every browser use the same one.
+
+### What is a character?
+
+`"🥚".length` is 1 in Ruby and **2 in JavaScript**, which counts UTF-16 units. If the server and the browser count differently, the first emoji anybody types breaks the document for everyone: every operation after it is off by one, and the length check refuses them all. So both sides count Unicode code points. The app has a test that runs 1,000 random operations through both the Ruby and the JavaScript implementation and compares the results. The last case in the table above exists for the same reason.
+
+---
+
+## The server decides the order
+
+The server's job is short: lock the document row, move the change past everything newer than the revision it was made on, append it as the next revision.
+
+```mermaid
+flowchart TB
+    A["change made on revision 7"] --> L["lock the document row: it's at 9"]
+    L --> D{"same client_id and seq<br/>already saved?"}
+    D -- yes --> R["return that one, change nothing"]
+    D -- no --> B{"more than 2,000 behind?"}
+    B -- yes --> E["409: load it again"]
+    B -- no --> T["transform past 8, then past 9"]
+    T --> S["apply, save as revision 10;<br/>every 100th also as a snapshot"]
+    S --> C["commit, then tell everybody"]
+```
+
+<CodeTabs>
+
+```go
+const maxBehind = 2000 // revisions
+
+// Submit puts a change into the document's one official order and
+// returns its revision. Safe to repeat with the same clientID and seq.
+func Submit(ctx context.Context, db *sql.DB, docID int64,
+	clientID string, seq, baseRevision int, ops []Op) (int, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	// One writer at a time per document. That gives the order, and
+	// revisions without gaps. Documents don't wait for each other.
+	var content string
+	var revision int
+	err = tx.QueryRowContext(ctx, `SELECT content, revision
+		FROM documents WHERE id = $1 FOR UPDATE`, docID).
+		Scan(&content, &revision)
+	if err != nil {
+		return 0, err
+	}
+
+	// The answer got lost and the client sent the same change again.
+	var existing int
+	err = tx.QueryRowContext(ctx, `SELECT revision FROM operations
+		WHERE document_id = $1 AND client_id = $2 AND seq = $3`,
+		docID, clientID, seq).Scan(&existing)
+	if err == nil {
+		return existing, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if revision-baseRevision > maxBehind {
+		return 0, ErrTooFarBehind
+	}
+
+	// Made on revision 7, the document is at 9: move it past 8 and 9.
+	rows, err := tx.QueryContext(ctx, `SELECT ops FROM operations
+		WHERE document_id = $1 AND revision > $2 ORDER BY revision`,
+		docID, baseRevision)
+	if err != nil {
+		return 0, err
+	}
+	var missed [][]Op
+	for rows.Next() {
+		var raw []byte
+		var theirs []Op
+		if err := rows.Scan(&raw); err != nil {
+			return 0, err
+		}
+		if err := json.Unmarshal(raw, &theirs); err != nil {
+			return 0, err
+		}
+		missed = append(missed, theirs)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for _, theirs := range missed {
+		if _, ops, err = Transform(theirs, ops); err != nil {
+			return 0, err
+		}
+	}
+
+	if content, err = Apply(content, ops); err != nil {
+		return 0, err
+	}
+	revision++
+	raw, _ := json.Marshal(ops)
+	if _, err := tx.ExecContext(ctx, `UPDATE documents
+		SET content = $2, revision = $3 WHERE id = $1`,
+		docID, content, revision); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO operations
+		(document_id, revision, client_id, seq, ops)
+		VALUES ($1, $2, $3, $4, $5)`,
+		docID, revision, clientID, seq, raw); err != nil {
+		return 0, err
+	}
+	// The app also saves a snapshot every 100, and announces the
+	// change after the commit, so whoever hears it can read it.
+	return revision, tx.Commit()
+}
+```
+
+```ts
+const MAX_BEHIND = 2000 // revisions
+
+// Puts a change into the document's one official order and returns its
+// revision. Safe to repeat with the same clientId and seq.
+export async function submit(
+  db: Client, docId: number, clientId: string, seq: number,
+  baseRevision: number, ops: Op[],
+): Promise<number> {
+  await db.query('BEGIN')
+  try {
+    // One writer at a time per document. That gives the order, and
+    // revisions without gaps. Documents don't wait for each other.
+    const doc = (await db.query<{ content: string; revision: number }>(
+      `SELECT content, revision FROM documents WHERE id = $1 FOR UPDATE`,
+      [docId])).rows[0]
+
+    // The answer got lost and the client sent the same change again.
+    const existing = (await db.query<{ revision: number }>(
+      `SELECT revision FROM operations
+       WHERE document_id = $1 AND client_id = $2 AND seq = $3`,
+      [docId, clientId, seq])).rows[0]
+    if (existing) {
+      await db.query('COMMIT')
+      return existing.revision
+    }
+    if (doc.revision - baseRevision > MAX_BEHIND) throw new TooFarBehind()
+
+    // Made on revision 7, the document is at 9: move it past 8 and 9.
+    const missed = await db.query<{ ops: Op[] }>(
+      `SELECT ops FROM operations
+       WHERE document_id = $1 AND revision > $2 ORDER BY revision`,
+      [docId, baseRevision])
+    for (const theirs of missed.rows) ops = transform(theirs.ops, ops)[1]
+
+    const content = apply(doc.content, ops)
+    const revision = doc.revision + 1
+    await db.query(
+      `UPDATE documents SET content = $2, revision = $3 WHERE id = $1`,
+      [docId, content, revision])
+    await db.query(
+      `INSERT INTO operations (document_id, revision, client_id, seq, ops)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [docId, revision, clientId, seq, JSON.stringify(ops)])
+    await db.query('COMMIT')
+    // The app also saves a snapshot every 100, and announces the
+    // change after the commit, so whoever hears it can read it.
+    return revision
+  } catch (err) {
+    await db.query('ROLLBACK')
+    throw err
+  }
+}
+```
+
+```rust
+const MAX_BEHIND: i32 = 2000; // revisions
+
+/// Puts a change into the document's one official order and returns
+/// its revision. Safe to repeat with the same client_id and seq.
+pub async fn submit(db: &PgPool, doc_id: i64, client_id: &str, seq: i32,
+                    base_revision: i32, mut ops: Vec<Op>)
+    -> Result<i32, AppError> {
+    let mut tx = db.begin().await?;
+
+    // One writer at a time per document. That gives the order, and
+    // revisions without gaps. Documents don't wait for each other.
+    let (content, revision): (String, i32) = sqlx::query_as(
+        "SELECT content, revision FROM documents WHERE id = $1 FOR UPDATE",
+    ).bind(doc_id).fetch_one(&mut *tx).await?;
+
+    // The answer got lost and the client sent the same change again.
+    let existing: Option<i32> = sqlx::query_scalar(
+        "SELECT revision FROM operations WHERE document_id = $1
+         AND client_id = $2::uuid AND seq = $3",
+    ).bind(doc_id).bind(client_id).bind(seq)
+        .fetch_optional(&mut *tx).await?;
+    if let Some(revision) = existing {
+        return Ok(revision);
+    }
+    if revision - base_revision > MAX_BEHIND {
+        return Err(AppError::TooFarBehind);
+    }
+
+    // Made on revision 7, the document is at 9: move it past 8 and 9.
+    let missed: Vec<String> = sqlx::query_scalar(
+        "SELECT ops::text FROM operations
+         WHERE document_id = $1 AND revision > $2 ORDER BY revision",
+    ).bind(doc_id).bind(base_revision).fetch_all(&mut *tx).await?;
+    for theirs in missed {
+        ops = transform(&from_json(&theirs)?, &ops)?.1;
+    }
+
+    let content = apply(&content, &ops)?;
+    let revision = revision + 1;
+    sqlx::query("UPDATE documents SET content = $2, revision = $3
+                 WHERE id = $1")
+        .bind(doc_id).bind(&content).bind(revision)
+        .execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO operations
+                 (document_id, revision, client_id, seq, ops)
+                 VALUES ($1, $2, $3::uuid, $4, $5::jsonb)")
+        .bind(doc_id).bind(revision).bind(client_id).bind(seq)
+        .bind(to_json(&ops)).execute(&mut *tx).await?;
+    // The app also saves a snapshot every 100, and announces the
+    // change after the commit, so whoever hears it can read it.
+    tx.commit().await?;
+    Ok(revision)
+}
+```
+
+```ruby
+MAX_BEHIND = 2000 # revisions
+
+def self.call(document:, user:, client_id:, seq:, base_revision:, ops:)
+  operation, created = Document.transaction do
+    # One writer at a time per document. That gives the order, and
+    # revisions without gaps. Documents don't wait for each other.
+    locked = Document.lock.find(document.id)
+
+    # The answer got lost and the client sent the same change again.
+    existing = Operation.find_by(document_id: locked.id, client_id:, seq:)
+    next [existing, false] if existing
+
+    mine = catch_up(locked, base_revision, Ot.build(ops))
+    [append(locked, user:, client_id:, seq:, ops: mine), true]
+  end
+  operation.announce if created # after the commit, so listeners can read it
+  operation
+end
+
+# Made on revision 7, the document is at 9: move it past 8 and 9.
+def self.catch_up(document, base_revision, ops)
+  behind = document.revision - base_revision
+  raise AppError.new("too_far_behind", …, :conflict) if behind > MAX_BEHIND
+
+  Operation.where(document_id: document.id, revision: (base_revision + 1)..)
+           .order(:revision).pluck(:ops)
+           .reduce(ops) { |mine, theirs| Ot.transform(theirs, mine).last }
+end
+
+def self.append(document, user:, client_id:, seq:, ops:)
+  content = Ot.apply(document.content, ops)
+  document.update!(content:, revision: document.revision + 1)
+  if (document.revision % Snapshot::EVERY).zero?
+    Snapshot.create!(document_id: document.id,
+                     revision: document.revision, content:)
+  end
+  Operation.create!(document:, revision: document.revision, user:,
+                    client_id:, seq:, ops:)
+end
+```
+
+```sql
+CREATE TABLE documents (
+  id       bigint PRIMARY KEY,
+  content  text    NOT NULL DEFAULT '',
+  revision integer NOT NULL DEFAULT 0
+);
+
+CREATE TABLE operations (
+  document_id bigint  NOT NULL REFERENCES documents,
+  revision    integer NOT NULL,  -- 1, 2, 3, no gaps
+  client_id   uuid    NOT NULL,  -- one browser tab
+  seq         integer NOT NULL,  -- its 1st, 2nd, 3rd change
+  ops         jsonb   NOT NULL,
+  PRIMARY KEY (document_id, revision),
+  UNIQUE (document_id, client_id, seq)  -- a repeat is recognised
+);
+
+CREATE TABLE snapshots (
+  document_id bigint  NOT NULL REFERENCES documents,
+  revision    integer NOT NULL,
+  content     text    NOT NULL,
+  PRIMARY KEY (document_id, revision)
+);
+
+-- Ana's tab sends its 12th change, made on revision 1 ("hello").
+-- Budi's "oh, " is already revision 2. In one transaction:
+INSERT INTO documents VALUES (7, 'oh, hello', 2);
+INSERT INTO operations VALUES
+  (7, 1, 'aaaaaaaa-0000-0000-0000-000000000001', 1, '["hello"]'),
+  (7, 2, 'bbbbbbbb-0000-0000-0000-000000000002', 1, '["oh, ", 5]');
+
+BEGIN;
+SELECT content, revision FROM documents WHERE id = 7 FOR UPDATE;
+SELECT revision FROM operations                -- a repeat? (no rows)
+WHERE document_id = 7 AND seq = 12
+  AND client_id = 'cccccccc-0000-0000-0000-000000000003';
+SELECT ops FROM operations                     -- what it didn't know
+WHERE document_id = 7 AND revision > 1 ORDER BY revision;
+-- The app transforms [5, "!"] past ["oh, ", 5]: it becomes [9, "!"].
+UPDATE documents SET content = 'oh, hello!', revision = revision + 1
+WHERE id = 7 RETURNING revision;
+INSERT INTO operations VALUES
+  (7, 3, 'cccccccc-0000-0000-0000-000000000003', 12, '[9, "!"]');
+COMMIT;
+NOTIFY document_7, '{"revision": 3}';  -- after the commit
+
+-- Revision 90,123: the newest snapshot before it, plus what came after.
+SELECT revision, content FROM snapshots
+WHERE document_id = 7 AND revision <= 90123
+ORDER BY revision DESC LIMIT 1;
+SELECT ops FROM operations
+WHERE document_id = 7 AND revision > 90100 AND revision <= 90123
+ORDER BY revision;
+```
+
+</CodeTabs>
+
+The lock is short and per document, so it doesn't matter that changes to one document go one at a time: at ~5 changes a second per document, nobody waits. Documents never wait for each other.
+
+Two details matter:
+
+- **The repeat check is inside the lock.** If the answer to a change gets lost, the browser sends the same `(client_id, seq)` again. Because both requests queue on the same row lock, the second one sees the first one's row and returns it. All four versions print `revisions 2 3, repeat gives 3; text "oh, hello!"; stored [9, "!"]`, and the SQL tab's last insert, a repeat of that `seq`, is refused by the unique key.
+- **Announce after the commit.** If the WebSocket message went out before the commit, a browser could hear "revision 10" and ask for it before it exists.
+
+Without a server that decides the order, OT gets very hard: several published algorithms for it turned out to be wrong. That's one reason Google Docs has one, and why peer-to-peer editors use CRDTs instead (more on that below).
+
+### Measured: eight people in one document
+
+To see the server's part working under pressure, I ran the Go version against Postgres: 8 writers, 250 changes each, all on one document. Each writer read the document, made a small random edit (insert a word or delete three characters), waited 0–2 ms like typing and the network would, then submitted it with the revision it had read.
+
+| | Result |
+|---|---:|
+| Changes | 2,000, in 1.2 s |
+| Made on an old revision, so transformed | 1,991 and 1,999 (two runs) |
+| How far behind, on average | 6.9 revisions |
+| Revisions without gaps | yes |
+| Replaying every stored operation from the start gives the stored text | yes |
+
+Then the same run against a server **without** transform, one that applies a change only if its length fits the current text: it had to refuse **1,548 of 2,000 changes (77%)**. Those were people typing whose work the server couldn't place. That's what transform buys.
+
+---
+
+## The browser: three layers of text
+
+Your typing is on screen before the server knows about it. So the browser keeps three layers:
+
+1. `revision`: what the server has confirmed;
+2. `inflight`: sent, no answer yet. **Only one at a time**;
+3. `buffer`: typed in the meantime, merged into one change.
+
+```mermaid
+stateDiagram-v2
+    Saved --> Waiting : I type, it is sent (inflight)
+    Waiting --> WaitingAndTyping : I type more (buffer)
+    WaitingAndTyping --> WaitingAndTyping : more typing, merged into the buffer
+    WaitingAndTyping --> Waiting : answer arrives, the buffer is sent
+    Waiting --> Saved : answer arrives
+```
+
+Why only one change in flight? The server transforms a change past other people's, using the revision it was made on. If three were on the way, the second would be made on a text the server has never seen (the text after the first), and it couldn't tell what to transform it against. Merging the buffer also saves requests: in one of the app's tests, 1,236 keystrokes became 867 operations.
+
+When somebody else's change arrives, it was made on the server's text, which doesn't have my in-flight change or my buffer yet. So it's moved past both before it's shown:
+
+<CodeTabs>
+
+```go
+// DocumentClient is one open document in one tab. Your typing shows up
+// at once, so it keeps three layers:
+//   Revision  what the server has confirmed
+//   inflight  sent, no answer yet. Only one at a time
+//   buffer    typed while waiting, sent as one change afterwards
+type DocumentClient struct {
+	Revision    int
+	Content     string
+	clientID    string
+	inflight    []Op // nil: nothing on the way
+	inflightSeq int
+	buffer      []Op
+}
+
+type Received struct {
+	Gap bool // we missed one before it: fetch first
+	Ops []Op // somebody else's, moved to fit our text; nil: nothing
+}
+
+// Receive takes an official change from the server.
+func (c *DocumentClient) Receive(op Operation) (Received, error) {
+	if op.Revision <= c.Revision {
+		return Received{}, nil // old news
+	}
+	if op.Revision > c.Revision+1 {
+		return Received{Gap: true}, nil
+	}
+	c.Revision = op.Revision
+	if op.ClientID == c.clientID && c.inflight != nil &&
+		op.Seq == c.inflightSeq {
+		c.inflight = nil // ours, confirmed
+		return Received{}, nil
+	}
+	ops := op.Ops
+	var err error
+	// Move it past what the server hasn't seen from us yet.
+	if c.inflight != nil {
+		if ops, c.inflight, err = Transform(ops, c.inflight); err != nil {
+			return Received{}, err
+		}
+	}
+	if c.buffer != nil {
+		if ops, c.buffer, err = Transform(ops, c.buffer); err != nil {
+			return Received{}, err
+		}
+	}
+	if c.Content, err = Apply(c.Content, ops); err != nil {
+		return Received{}, err
+	}
+	return Received{Ops: ops}, nil
+}
+```
+
+```ts
+// One open document in one tab. Your typing shows up at once, so it
+// keeps three layers:
+//   revision  what the server has confirmed
+//   inflight  sent, no answer yet. Only one at a time
+//   buffer    typed while waiting, sent as one change afterwards
+export class DocumentClient {
+  inflight: { seq: number; ops: Op[] } | null = null
+  buffer: Op[] | null = null
+
+  constructor(
+    public revision: number,
+    public content: string,
+    public clientId: string,
+  ) {}
+
+  // An official change from the server. Returns:
+  //   { gap: true }  we missed one before it: fetch first
+  //   { ops }        somebody else's, moved so that it fits our text
+  //   {}             nothing to show: old news, or ours confirmed
+  receive(op: Operation): { gap?: true; ops?: Op[] } {
+    if (op.revision <= this.revision) return {}
+    if (op.revision > this.revision + 1) return { gap: true }
+
+    this.revision = op.revision
+    if (op.clientId === this.clientId && op.seq === this.inflight?.seq) {
+      this.inflight = null
+      return {}
+    }
+    let ops = op.ops
+    // Move it past what the server hasn't seen from us yet.
+    if (this.inflight) {
+      [ops, this.inflight.ops] = transform(ops, this.inflight.ops)
+    }
+    if (this.buffer) [ops, this.buffer] = transform(ops, this.buffer)
+    this.content = apply(this.content, ops)
+    return { ops }
+  }
+}
+```
+
+```rust
+/// One open document in one tab. Your typing shows up at once, so it
+/// keeps three layers:
+///   revision  what the server has confirmed
+///   inflight  sent, no answer yet. Only one at a time
+///   buffer    typed while waiting, sent as one change afterwards
+pub struct DocumentClient {
+    pub revision: i32,
+    pub content: String,
+    client_id: String,
+    inflight: Option<(i32, Vec<Op>)>, // (seq, ops)
+    buffer: Option<Vec<Op>>,
+}
+
+pub enum Received {
+    Gap,           // we missed one before it: fetch first
+    Show(Vec<Op>), // somebody else's, moved so that it fits our text
+    Nothing,       // old news, or ours confirmed
+}
+
+impl DocumentClient {
+    pub fn receive(&mut self, op: Operation) -> Result<Received, Invalid> {
+        if op.revision <= self.revision {
+            return Ok(Received::Nothing);
+        }
+        if op.revision > self.revision + 1 {
+            return Ok(Received::Gap);
+        }
+        self.revision = op.revision;
+        if op.client_id == self.client_id
+            && self.inflight.as_ref().is_some_and(|(seq, _)| *seq == op.seq)
+        {
+            self.inflight = None;
+            return Ok(Received::Nothing);
+        }
+        let mut ops = op.ops;
+        // Move it past what the server hasn't seen from us yet.
+        if let Some((_, mine)) = self.inflight.as_mut() {
+            (ops, *mine) = transform(&ops, mine)?;
+        }
+        if let Some(mine) = self.buffer.as_mut() {
+            (ops, *mine) = transform(&ops, mine)?;
+        }
+        self.content = apply(&self.content, &ops)?;
+        Ok(Received::Show(ops))
+    }
+}
+```
+
+```ruby
+# One open document in one tab. Your typing shows up at once, so it
+# keeps three layers:
+#   revision  what the server has confirmed
+#   inflight  sent, no answer yet. Only one at a time
+#   buffer    typed while waiting, sent as one change afterwards
+class DocumentClient
+  attr_reader :revision, :content, :inflight, :buffer
+
+  def initialize(revision, content, client_id)
+    @revision, @content, @client_id = revision, content, client_id
+  end
+
+  # An official change from the server. Returns:
+  #   { gap: true }  we missed one before it: fetch first
+  #   { ops: }       somebody else's, moved so that it fits our text
+  #   {}             nothing to show: old news, or ours confirmed
+  def receive(op)
+    return {} if op[:revision] <= @revision
+    return { gap: true } if op[:revision] > @revision + 1
+
+    @revision = op[:revision]
+    if op[:client_id] == @client_id && op[:seq] == @inflight&.fetch(:seq)
+      @inflight = nil
+      return {}
+    end
+    ops = op[:ops]
+    # Move it past what the server hasn't seen from us yet.
+    ops, @inflight[:ops] = Ot.transform(ops, @inflight[:ops]) if @inflight
+    ops, @buffer = Ot.transform(ops, @buffer) if @buffer
+    @content = Ot.apply(@content, ops)
+    { ops: }
+  end
+end
+```
+
+</CodeTabs>
+
+The scenario all four versions run: Ana's tab has `oh, ` in flight and `!` in the buffer, and Budi's ` world`, made on the plain `hello`, arrives.
+
+| Event | Result |
+|---|---|
+| Budi's `[5, " world"]` arrives | shown as `[9, " world", 1]`: the text becomes `oh, hello world!`; in flight is now `["oh, ", 11]`, the buffer `[15, "!"]` |
+| Ana's own change comes back as revision 3 | nothing to show; in flight is cleared |
+| Revision 5 arrives while at 3 | a gap: fetch 4 first |
+| Revision 2 arrives again | old news: ignored |
+
+**Offline is the same thing with a longer wait.** The buffer just gets bigger. When the connection comes back, the in-flight change is sent again with the same `seq`, and the buffer after it.
+
+### Lost, late and repeated
+
+```mermaid
+flowchart LR
+    Q{What went wrong?} --> A["the answer to my change got lost"]
+    Q --> B["a WebSocket message got lost"]
+    Q --> C["the last message got lost"]
+    Q --> D["the message is too big<br/>for NOTIFY (8,000 bytes)"]
+    A --> A2["send the same client_id and seq:<br/>the unique key recognises it"]
+    B --> B2["revisions have no gaps:<br/>9 after 7 means fetch 8"]
+    C --> C2["nothing follows it, so no gap shows:<br/>check every 5 seconds"]
+    D --> D2["send only the number:<br/>the browser sees a gap and fetches"]
+```
+
+Gap-free numbers do most of the work here, the same trick as the per-channel counters in [the Discord article](/blog/designing-discord). The last row is my favourite: a message too big for Postgres's `NOTIFY` needs no extra code, because sending only the revision number turns it into a gap, and gaps are already handled.
+
+---
+
+## Old versions
+
+Revision 90,123 is the snapshot at 90,100 plus 23 operations (the last two statements in the SQL tab above). Snapshots every 100 revisions keep that to at most 99 operations to replay.
+
+**Restore is a new change, not a rewrite of history.** The server computes the operation that turns the current text into the old one and submits it through the same door as typing. So restoring works while others are editing, and their changes after the restore are transformed past it like any other.
+
+---
+
+## Access on an open connection
+
+Checking rights when someone connects isn't enough: a WebSocket stays open for hours. When an owner changes a share, the server sends a message on a second stream, and every open channel of that document checks its rights again and closes if needed. The next change from a removed editor gets `403`.
+
+---
+
+## OT or CRDT?
+
+| | OT (this app, Google Docs) | CRDT (Yjs, Automerge) |
+|---|---|---|
+| Needs a server that decides the order | yes | no, works peer to peer |
+| Extra data stored per character | none | an id, also for deleted characters |
+| Offline for weeks | transform past everything missed | just merge |
+| The hard part | `transform` | the data structure |
+
+With a server anyway, plain text and short offline times, OT is the smaller solution. For an offline-first app, or peer-to-peer editing, a CRDT library like Yjs is the better choice.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Two changes at once in one document | a row lock on the document: one order |
+| A change made on an old revision | transformed past everything newer |
+| The same change sent twice | unique `(document_id, client_id, seq)`, checked inside the lock |
+| Two changes claiming the same revision | primary key `(document_id, revision)` |
+| An operation for a different text | the length check refuses it |
+| Emoji counted differently | code points on both sides, tested against each other |
+| Offline for a week | over 2,000 revisions behind: `409`, load again |
+| Hearing about a change before it's readable | announce after the commit |
+| A missed live message | gap-free revisions, plus a check every 5 s |
+| Rights changed on an open connection | a second stream; channels check again |
+| Restoring an old version | a new change through the same door |
+
+---
+
+## When things break
+
+| Broken | What happens |
+|---|---|
+| My connection | I keep typing; it's sent when I'm back |
+| I close the tab while offline | what wasn't sent is **gone**: it only lived in that tab's memory. Google Docs keeps it in the browser's storage |
+| The server dies before saving | no answer; the browser sends the same change again |
+| It dies after saving | the same, and the server recognises the repeat |
+| It dies between saving and telling the others | they notice within 5 seconds |
+| My rights are taken away while I type | the next change gets `403`, and the live stream stops |
+| A bug makes two browsers differ | the lengths soon disagree and changes are refused. Better: compare a checksum now and then, and reload |
+
+Two bugs from building it are worth knowing. The first test against the real server froze: three requests at once, each loading a piece of Rails that another one was holding (development mode only). It was found by asking the server to print what every thread was doing, not by guessing. The second: a visitor called "undefined" appeared in the list of people in the document, because the WebSocket library's ping looked like a message with a number in it. Only visible on screen.
+
+What I'd watch: refused changes (`422`) per minute, which would catch two implementations disagreeing; `409 too_far_behind`; how long a change waits for the row lock; and how far behind changes arrive.
+
+---
+
+## Scaling further
+
+1. **All connections of one document on one server,** chosen by a hash of the document id. That server keeps the text in memory, orders changes there, and writes to the database in batches. No row lock, no `NOTIFY`.
+2. **Archive old operations.** Nobody needs single keystrokes from two years ago; keep the snapshots.
+3. **A message broker instead of `NOTIFY`** when one Postgres can't pass all messages on.
+4. **Cursors on their own path.** They're most of the traffic and none of the value: under load, drop them first.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| OT with a server | small data, simple rules | nothing is saved without that server |
+| One lock per document | a strict order, no gaps | hundreds of people typing in one document would queue |
+| Up by HTTP, down by WebSocket | every change gets a clear answer | two connections; a change can arrive both ways |
+| Keep every change | any old version, and who wrote what | storage grows forever |
+| One change in flight | simple and correct | on a slow line, others see my typing in bigger steps |
+
+---
+
+## Questions you might get
+
+**Why not send the whole text on every save?** The last one to save wins, and everything the others typed is gone. Comparing texts and merging works for Git, where a person resolves conflicts. Nobody wants to do that while typing.
+
+**Why not lock the paragraph I'm in?** It works, and older systems did it. Then someone goes to lunch holding the lock.
+
+**Two people replace the same word at the same time?** Both new words end up in the text, next to each other. Everybody sees the same thing, and a person removes one. OT promises that all copies are *equal*, not that they make sense.
+
+**How would undo work?** Not "go back to the previous version": that would undo other people's typing too. Take my own last change, invert it, and transform it past everything that came after it.
+
+**How do bold and headings fit in?** "Keep 5" can carry attributes: "keep 5, bold". Transform then also needs a rule for two people formatting the same word.
+
+**A thousand people open one document to read?** Changes are cheap to send out to a thousand connections. Cursors aren't: a thousand people each moving a cursor to a thousand receivers. Google Docs stops showing them when a document gets that busy.
+
+---
+
+## Looking back
+
+The part I expected to be hard, transform, is about 40 lines, and a randomized test of 2,000 pairs gives a lot of confidence in it. The hard parts were around it: the server and the browser counting characters the same way, one change in flight so the server knows what to transform against, a repeated request recognised inside the lock, and messages announced only after the commit.
+
+The 77% from the measurement is the number I'll remember. Without transform, a server for collaborative editing can only accept changes from whoever happens to be up to date, and with eight people typing, that's almost never anyone.
