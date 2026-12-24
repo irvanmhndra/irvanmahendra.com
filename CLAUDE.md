@@ -41,8 +41,10 @@ publishedAt: YYYY-MM-DD
 readingTime: 5
 tags: []
 featuredImage: '/blog-images/filename.jpg'  # optional
+series: system-design  # optional, a key from src/lib/series.ts
 ---
 ```
+Every tag gets a page at `/blog/tags/<tag>`, so reuse an existing tag before adding a new spelling (`postgres`, not `postgresql`). A post in a series shows "Part n of m" and previous/next links; its place follows `publishedAt`. Posts of 15 or more minutes get a contents list.
 Then open a PR to `main`; merging deploys it.
 
 ## Publishing
