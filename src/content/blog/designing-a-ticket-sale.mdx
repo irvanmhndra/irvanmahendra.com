@@ -10,9 +10,9 @@ import CodeTabs from '../../components/CodeTabs.astro'
 
 A concert goes on sale at 10:00:00. 500,000 people want 20,000 seats. Three things have to go right: nobody gets a seat twice, nobody pays for a seat they don't get, and the site is still up at 10:01.
 
-I built a small version of that system to learn how it works: a Rails API, Postgres for seats and orders, Redis for a waiting room, Sidekiq for two background jobs. This article walks through all of it: what it has to do, the numbers that shape it, the data model, how seats are held, how money is taken, how the line works, every race I could find, and the day the whole thing stopped selling while seats were still free.
+I built a small version of that system to learn how it works: an API server, Postgres for seats and orders, Redis for a waiting room, and two background jobs. This article walks through all of it: what it has to do, the numbers that shape it, the data model, how seats are held, how money is taken, how the line works, every race I could find, and the day the whole thing stopped selling while seats were still free.
 
-The code samples come from the real app, which is Ruby, trimmed to what matters. Most of them have Go, Rust and TypeScript tabs too. Those are translations, checked to compile, not code that has run in production.
+None of this depends on the language; what makes it hold up is Postgres, Redis and the order of a few statements. The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the demo and the tests. The Go, Rust and TypeScript tabs are translations, checked to compile.
 
 ---
 
@@ -78,7 +78,7 @@ The writes are nothing. Postgres does 10,000 orders in well under a minute. **Th
 ```mermaid
 flowchart TB
     fans["500,000 people"]
-    subgraph api["Rails API"]
+    subgraph api["API server"]
         room["Waiting room<br/>a limited number inside"]
         map["Seat map<br/>1 second old"]
         hold["Hold seats"]
@@ -106,7 +106,7 @@ Here is one person, Ana, from arriving to a ticket:
 ```mermaid
 sequenceDiagram
     participant C as Ana's browser
-    participant A as Rails API
+    participant A as API server
     participant R as Redis
     participant P as Postgres
     C->>A: 9:52, join the line
@@ -583,7 +583,7 @@ The interesting case is step 2 when **no answer comes back**. A timeout is not a
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as Rails API
+    participant A as API server
     participant P as Postgres
     participant G as Payment company
     C->>A: POST /v1/orders/7/pay
@@ -824,7 +824,7 @@ But when the payment company is *down*, the job gets no answer either. Then ever
 
 **Every part was correct.** The waiting room counted correctly. The payment code correctly refused to guess. The seat locks were never wrong. The bug lived between them: the room's idea of "done shopping" was "paid", and the payment code had introduced a third outcome that was neither paid nor failed.
 
-The fix is five lines in the payment code, four of them a comment. The app is Ruby; the other tabs show the same idea:
+The fix is five lines in the payment code, four of them a comment:
 
 <CodeTabs>
 
