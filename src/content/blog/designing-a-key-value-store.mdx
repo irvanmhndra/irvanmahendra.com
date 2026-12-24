@@ -1,0 +1,954 @@
+---
+title: "Designing a Distributed Key-Value Store: No Leader, and Nothing Thrown Away"
+excerpt: "What happens when the data doesn't fit on one machine, and a dead machine is a normal day? A Dynamo-style store from scratch: a ring that moves only a fifth of the keys when a node joins, quorums that always overlap, versions that remember what their author had seen, and four ways to repair what drifted apart. With measurements of the ring and a demo where nodes die, the network splits, and every confirmed write survives."
+publishedAt: 2026-12-25T09:00:00Z
+readingTime: 18
+tags: ["system-design", "distributed-systems", "databases", "replication"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Every other system in this series leans on one Postgres that is always right. Ask it, and the answer is the truth.
+
+What if the data doesn't fit on one machine? And what if machines die often enough that one dead machine has to be a normal day, not an incident? Then there is no single place that is always right any more. This article is about what you do instead.
+
+I built a key-value store in the style of Amazon's Dynamo paper from 2007, the design that Cassandra and Riak followed. It's a database written from scratch in plain Ruby: no Postgres, no Redis, its own log and files on disk, its own networking between nodes. There is no leader: any node takes any read or write. And when two people write the same key at the same time, nothing is thrown away. Both versions are kept until somebody merges them.
+
+**The short version:** hash the key, walk around a ring, and the next three nodes own it. A write is confirmed when two of the three have it on disk; a read waits until two have answered, so a reader and a writer always share at least one node. When an owner is down, the next node on the ring steps in and hands the data back later. Every write records what its author had seen, so the store can tell "replaced" from "written at the same time", and keeps both in the second case. Differences that nobody noticed are found in the background by comparing hash trees.
+
+The code samples are trimmed to what matters, with a tab per language. The Ruby tab is the app's own code, the one that ran in the tests. The Go, TypeScript and Rust tabs are translations, and all four print the same results on the same inputs. There's no SQL here: this one *is* the database.
+
+---
+
+## What it has to do
+
+- `get`, `put` and `delete` by key. Nothing else: no search, no joins.
+- **More data and more traffic means more machines.** Every machine does the same job; there is no master.
+- **One dead machine is normal.** Reads and writes go on, and nothing that was confirmed is lost.
+- The client chooses per request: always an answer, or no answer rather than an old one.
+- Two people writing at once: never silently throw one of them away.
+
+Left out: login and encryption between nodes (they trust each other here), and transactions over several keys.
+
+---
+
+## The numbers
+
+1 billion keys of 1 KB, 100,000 reads and 20,000 writes a second:
+
+| | Calculation | Result |
+|---|---|---:|
+| Data | 1 TB × 3 copies | 3 TB: 10 nodes of 500 GB, with room to grow |
+| Reads | 100,000 × 3 nodes asked | 300,000/s, 30,000 per node |
+| Writes | 20,000 × 3 copies | 60,000/s, 6,000 per node |
+| Failures | a machine fails about every 3 years | with 1,000 machines, one a day |
+
+The last row is the one that shapes the design. At a thousand machines, something is always broken. A design that needs every machine to be up is a design that's always down.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    C[client] -- "1. PUT cart" --> N1["n1: coordinator<br/>(any node can be)"]
+    N1 -- "2. save it, name the write" --> N2["n2: owner"]
+    N1 -- "3. copy" --> N3["n3: owner"]
+    N1 -. "no answer" .-> N4["n4: owner, down"]
+    N1 -- "4. copy" --> N5["n5: steps in for n4"]
+    N5 -. "5. later: give it back" .-> N4
+```
+
+The key's hash decides its partition (one of 256), and the ring decides the partition's three owners. The node the client happens to talk to coordinates: it sends the write to the owners and confirms it once **W = 2** have it on disk. The third copy follows.
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| Any node, as coordinator | sends a request to the right owners, waits for enough answers | the client asks another node |
+| Owner | stores its partitions on disk | the next node on the ring steps in |
+| Gossip | tells everyone who is alive | — (every node does it) |
+| Background repair | compares hash trees, fixes what drifted apart | differences wait longer |
+
+Inside each node, the storage is an LSM tree, like Cassandra's and RocksDB's:
+
+```mermaid
+flowchart TB
+    P[put] --> L["log (WAL):<br/>append + fsync"]
+    P --> M["memtable,<br/>in memory"]
+    M -- "at 1 MB: flush" --> T3["table 3 (newest)"]
+    T3 --- T2[table 2] --- T1["table 1 (oldest)"]
+    T1 & T2 & T3 -- "compact" --> TM[one table]
+    G[get] --> M
+    G -- "newest to oldest,<br/>bloom filter first" --> T3
+```
+
+Writes only ever append: to the log, then to sorted files that never change. That makes writes fast and crash safety simple. Reads may have to look in several files, so a bloom filter per file skips the ones that can't have the key (about 99% of the useless ones), and compaction keeps the number of files small.
+
+---
+
+## The API
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/kv/:key` | `{values, context}`. More than one value means: you decide |
+| PUT | `/kv/:key` with `{value, context}` | any JSON value; `context` is what you read |
+| DELETE | `/kv/:key?context=` | |
+| | `?r=`, `?w=`, `?strict=true` | how many nodes, and whether only real owners count |
+| GET | `/owners/:key`, `/cluster` | who has it, who is alive |
+
+```text
+GET /kv/cart
+200 {"key": "cart", "values": [["milk"]], "context": "eyJuMS0zZ…"}
+
+PUT /kv/cart {"value": ["milk", "eggs"], "context": "eyJuMS0zZ…"}
+200 {"versions": 1, "context": "eyJuMS05Z…"}   yours replaced the old one
+200 {"versions": 2, "context": null}           someone else wrote too
+```
+
+A `503` on a write means **not sure**, not "not saved". Copies that already exist aren't undone, so the write may show up later. The right reaction is to send it again with the same context.
+
+---
+
+## Who has which key?
+
+The naive way to spread keys over machines is `hash(key) % number_of_nodes`. It's perfectly even, and it falls apart the moment a node is added: almost every key's remainder changes, so almost every key has to move.
+
+**Consistent hashing** puts nodes and keys on the same circle. A key belongs to the first nodes you meet when you walk on from it. A new node takes over only the stretches of the circle just before its own places.
+
+```mermaid
+flowchart TB
+    K["key 'cart'<br/>hash → partition 28"] --> W["walk on around the circle"]
+    W --> A["first node met: n3"]
+    A --> B["second: n5"]
+    B --> C["third: n1"]
+    C --> O["owners of partition 28:<br/>n3, n5, n1"]
+```
+
+<CodeTabs>
+
+```go
+const (
+	partitions = 256 // the first byte of a key's hash
+	places     = 128 // places on the circle for every node
+)
+
+func position(text string) []byte {
+	sum := sha256.Sum256([]byte(text))
+	return sum[:8]
+}
+
+func Partition(key string) int { return int(position(key)[0]) }
+
+type Ring struct{ walks [][]string }
+
+// NewRing puts every node at 128 places on the circle. A partition
+// belongs to the first nodes you meet when walking on from it.
+func NewRing(nodes []string) *Ring {
+	type place struct {
+		at   []byte
+		node string
+	}
+	var all []place
+	for _, node := range nodes {
+		for i := range places {
+			all = append(all, place{position(fmt.Sprintf("%s#%d", node, i)),
+				node})
+		}
+	}
+	slices.SortFunc(all, func(a, b place) int {
+		return cmp.Or(bytes.Compare(a.at, b.at),
+			cmp.Compare(a.node, b.node))
+	})
+	r := &Ring{walks: make([][]string, partitions)}
+	for p := range partitions {
+		start, _ := slices.BinarySearchFunc(all, byte(p),
+			func(pl place, edge byte) int {
+				return cmp.Compare(pl.at[0], edge)
+			})
+		var walk []string
+		for i := range all {
+			node := all[(start+i)%len(all)].node
+			if !slices.Contains(walk, node) {
+				walk = append(walk, node)
+			}
+		}
+		r.walks[p] = walk
+	}
+	return r
+}
+
+func (r *Ring) Owners(partition, n int) []string {
+	return r.walks[partition][:n]
+}
+```
+
+```ts
+import { createHash } from 'node:crypto'
+
+const PARTITIONS = 256 // the first byte of a key's hash
+const PLACES = 128     // places on the circle for every node
+
+const position = (text: string) =>
+  createHash('sha256').update(text).digest().subarray(0, 8)
+export const partition = (key: string) => position(key)[0]
+
+export class Ring {
+  private walks: string[][] = []
+
+  // A partition belongs to the first nodes you meet when walking on
+  // from it, around the circle.
+  constructor(nodes: string[]) {
+    const places = nodes.flatMap((node) =>
+      Array.from({ length: PLACES }, (_, i) =>
+        ({ at: position(`${node}#${i}`), node })))
+    places.sort((a, b) => Buffer.compare(a.at, b.at))
+    for (let p = 0; p < PARTITIONS; p++) {
+      let start = places.findIndex((place) => place.at[0] >= p)
+      if (start < 0) start = 0
+      const walk = places.slice(start).concat(places.slice(0, start))
+      this.walks.push([...new Set(walk.map((place) => place.node))])
+    }
+  }
+
+  owners(partition: number, n: number): string[] {
+    return this.walks[partition].slice(0, n)
+  }
+}
+```
+
+```rust
+const PARTITIONS: usize = 256; // the first byte of a key's hash
+const PLACES: usize = 128; // places on the circle for every node
+
+fn position(text: &str) -> [u8; 8] {
+    Sha256::digest(text.as_bytes())[..8].try_into().unwrap()
+}
+
+pub fn partition(key: &str) -> usize {
+    position(key)[0] as usize
+}
+
+pub struct Ring {
+    walks: Vec<Vec<String>>,
+}
+
+impl Ring {
+    /// A partition belongs to the first nodes you meet when walking on
+    /// from it, around the circle.
+    pub fn new(nodes: &[&str]) -> Ring {
+        let mut places: Vec<([u8; 8], &str)> = nodes.iter()
+            .flat_map(|node| {
+                (0..PLACES)
+                    .map(move |i| (position(&format!("{node}#{i}")), *node))
+            })
+            .collect();
+        places.sort();
+        let walks = (0..PARTITIONS).map(|p| {
+            let start =
+                places.partition_point(|(at, _)| (at[0] as usize) < p);
+            let mut walk: Vec<String> = vec![];
+            for i in 0..places.len() {
+                let node = places[(start + i) % places.len()].1;
+                if !walk.iter().any(|w| w == node) {
+                    walk.push(node.to_string());
+                }
+            }
+            walk
+        }).collect();
+        Ring { walks }
+    }
+
+    pub fn owners(&self, partition: usize, n: usize) -> &[String] {
+        &self.walks[partition][..n]
+    }
+}
+```
+
+```ruby
+module Position
+  PARTITIONS = 256 # the first byte of a key's hash
+
+  def self.hash(text) = Digest::SHA256.digest(text).byteslice(0, 8)
+  def self.partition(key) = hash(key).getbyte(0)
+end
+
+class Ring
+  PLACES = 128 # places on the circle for every node
+
+  # A partition belongs to the first nodes you meet when walking on
+  # from it, around the circle.
+  def initialize(nodes)
+    places = nodes.sort.flat_map do |node|
+      PLACES.times.map { |i| [Position.hash("#{node}##{i}"), node] }
+    end.sort
+    @walks = Array.new(Position::PARTITIONS) do |partition|
+      edge = [partition].pack("C")
+      start = places.bsearch_index { |place, _| place >= edge } || 0
+      places.rotate(start).map(&:last).uniq
+    end
+  end
+
+  def owners(partition, n) = @walks[partition].first(n)
+end
+```
+
+</CodeTabs>
+
+On five nodes, all four versions print:
+
+```text
+cart: partition 28, owners n3 n5 n1
+apple: partition 58, owners n1 n3 n4
+session:42: partition 201, owners n3 n2 n1
+```
+
+### Measured: adding a fifth node
+
+I measured the app's own ring, going from 4 to 5 nodes:
+
+| | Moved |
+|---|---:|
+| `hash % n`, 100,000 keys | 79,801 (79.8%) |
+| the ring, 100,000 keys | 20,593 (20.6%) |
+| the ring, copies of partitions | 155 of 768 (20%) |
+
+A fifth node should take a fifth of the data, and that's what the ring moves. The other 60% that `hash % n` moves is pure waste: data shuffled between old nodes for no reason.
+
+Why does every node stand at 128 places instead of one? Because one random place each is very unfair. Copies of the 256 partitions per node, on five nodes, where 153 would be fair:
+
+| Places per node | Copies per node, fewest to most |
+|---|---|
+| 1 | 79, 106, 155, 196, 232 |
+| 8 | 105, 142, 142, 155, 224 |
+| 128 | 143, 149, 155, 155, 166 |
+
+With one place, the busiest node holds three times as much as the quietest. With 128, they're within about 15% of each other. Many places have a second benefit: when a node dies, its work is spread over all the others instead of landing on one neighbour.
+
+The app also uses 256 fixed partitions on top of the ring. Hash trees, handing data back and moving data to a new node all work on "a piece of the data", and a fixed piece has a name every node agrees on.
+
+---
+
+## How many must answer?
+
+With N = 3 copies, a write confirmed by W nodes and a read that waits for R answers meet in at least one node whenever **R + W > N**. With R = 2 and W = 2, whichever two nodes answer the read, at least one of them took part in the last confirmed write.
+
+| R, W | Good for |
+|---|---|
+| 2, 2 | the usual choice: one node may be down |
+| 1, 3 | fast reads, but one dead node stops every write |
+| 1, 1 | fastest; you may read something old |
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant N as coordinator n1
+    participant A as n2 (owner)
+    participant B as n3 (owner)
+    participant D as n4 (owner, was away)
+    Note over A,D: W = 2 was enough: n2 and n3 have version 8, n4 still has 7
+    C->>N: GET cart, R = 2
+    par ask all three
+        N->>A: read
+        N->>B: read
+        N->>D: read
+    end
+    D-->>N: 7
+    B-->>N: 8
+    N-->>C: 8 (it has seen 7, so 7 is dropped)
+    A-->>N: 8 (late)
+    N->>D: here is 8 (read repair)
+```
+
+The coordinator asks all three at once and answers as soon as two have replied. The third answer still arrives, and if it's old, the coordinator sends that node the current version: **read repair**. If a node can't be reached at all, a spare from further along the ring takes its place.
+
+<CodeTabs>
+
+```go
+type answer struct {
+	node  string
+	value string
+}
+
+// AskAll asks all targets at once and returns as soon as `needed` have
+// answered. If one can't be reached, a spare takes its place. The
+// stragglers' answers keep arriving on `rest` (for read repair).
+func AskAll(targets, spares []string, needed int,
+	ask func(node string) (string, error),
+) (enough []answer, rest <-chan answer) {
+	var mu sync.Mutex
+	nextSpare := func() (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(spares) == 0 {
+			return "", false
+		}
+		node := spares[0]
+		spares = spares[1:]
+		return node, true
+	}
+	results := make(chan *answer, len(targets))
+	for _, node := range targets {
+		go func() {
+			for {
+				value, err := ask(node)
+				if err == nil {
+					results <- &answer{node, value}
+					return
+				}
+				var ok bool
+				if node, ok = nextSpare(); !ok {
+					results <- nil
+					return
+				}
+			}
+		}()
+	}
+
+	waiting := len(targets)
+	for len(enough) < needed && waiting > 0 {
+		if a := <-results; a != nil {
+			enough = append(enough, *a)
+		}
+		waiting--
+	}
+	late := make(chan answer, waiting)
+	go func() {
+		for ; waiting > 0; waiting-- {
+			if a := <-results; a != nil {
+				late <- *a
+			}
+		}
+		close(late)
+	}()
+	return enough, late
+}
+```
+
+```ts
+class Unreachable extends Error {}
+
+// Asks all targets at once and resolves as soon as `needed` have
+// answered. If one can't be reached, a spare takes its place. `rest`
+// resolves with the stragglers' answers (for read repair).
+export function askAll<T>(
+  targets: string[], spares: string[], needed: number,
+  ask: (node: string) => Promise<T>,
+): Promise<{ enough: [string, T][]; rest: Promise<[string, T][]> }> {
+  const queue = [...spares]
+  const answers: [string, T][] = []
+  const tryNode = async (node: string): Promise<void> => {
+    try {
+      answers.push([node, await ask(node)])
+    } catch (err) {
+      if (!(err instanceof Unreachable)) throw err
+      const spare = queue.shift()
+      if (spare) return tryNode(spare)
+    }
+  }
+  return new Promise((resolve) => {
+    let waiting = targets.length
+    let done = false
+    const all = targets.map((node) => tryNode(node).finally(() => {
+      waiting--
+      if (!done && (answers.length >= needed || waiting === 0)) {
+        done = true
+        const enough = [...answers]
+        const rest = Promise.allSettled(all)
+          .then(() => answers.filter((a) => !enough.includes(a)))
+        resolve({ enough, rest })
+      }
+    }))
+  })
+}
+```
+
+```rust
+/// Asks all targets at once and returns as soon as `needed` have
+/// answered. If one can't be reached, a spare takes its place. The
+/// stragglers' answers keep arriving on the receiver (for read repair).
+pub fn ask_all<T, F>(targets: &[&str], spares: &[&str], needed: usize,
+                     ask: F) -> (Vec<(String, T)>, Receiver<(String, T)>)
+where
+    T: Send + 'static,
+    F: Fn(&str) -> Result<T, Unreachable> + Send + Sync + 'static,
+{
+    let ask = Arc::new(ask);
+    let spares = Arc::new(Mutex::new(
+        spares.iter().map(|s| s.to_string()).collect::<VecDeque<_>>(),
+    ));
+    let (results, answers) = mpsc::channel();
+    for node in targets {
+        let (ask, spares, results) =
+            (ask.clone(), spares.clone(), results.clone());
+        let mut node = node.to_string();
+        thread::spawn(move || loop {
+            match ask(&node) {
+                Ok(value) => break results.send(Some((node, value))),
+                Err(Unreachable) => {
+                    let spare = spares.lock().unwrap().pop_front();
+                    match spare {
+                        Some(spare) => node = spare,
+                        None => break results.send(None),
+                    }
+                }
+            }
+        });
+    }
+
+    let mut waiting = targets.len();
+    let mut enough = vec![];
+    while enough.len() < needed && waiting > 0 {
+        if let Ok(Some(answer)) = answers.recv() {
+            enough.push(answer);
+        }
+        waiting -= 1;
+    }
+    let (late, rest) = mpsc::channel();
+    thread::spawn(move || {
+        for answer in answers.iter().take(waiting).flatten() {
+            let _ = late.send(answer);
+        }
+    });
+    (enough, rest)
+}
+```
+
+```ruby
+# Asks all targets at once and returns as soon as `needed` have answered.
+# If one can't be reached, a spare takes its place. The second result
+# waits for the stragglers (for read repair).
+def ask_all(targets, spares, needed)
+  spares = Queue.new(spares)
+  results = Queue.new
+  targets.each do |id|
+    Thread.new do
+      results << [id, yield(id)]
+    rescue Unreachable
+      id = (spares.pop(true) rescue nil)
+      id ? retry : results << nil
+    end
+  end
+
+  waiting = targets.size
+  answers = []
+  take = lambda do
+    answer = results.pop
+    waiting -= 1
+    answers << answer if answer
+  end
+  take.call while answers.size < needed && waiting > 0
+  enough = answers.dup
+  [enough, -> { take.call while waiting > 0; answers - enough }]
+end
+```
+
+</CodeTabs>
+
+The scenario all four versions run: n2 answers after 10 ms, n3 after 30 ms, n4 can't be reached, and spare n5 answers after 20 ms. With two needed, the answer comes after about 20 ms from n2 and n5; n3's answer arrives later and is handed over for read repair.
+
+Note what this costs: every request waits for the *second* fastest node, not the fastest. That's the price of R + W > N.
+
+---
+
+## Which write is newer?
+
+Two people write the same key at about the same time. Which one wins?
+
+The tempting answer is "the later timestamp". But the clocks of two machines never agree exactly, and "last writer wins" silently throws one write away. Cassandra does that by default. Here the question is a different one: **did B's author know about A?** If so, B replaces A. If not, they were written at the same time, and both are kept.
+
+```mermaid
+sequenceDiagram
+    participant A as Ana
+    participant N as cluster
+    participant B as Budi
+    A->>N: GET cart
+    N-->>A: [milk], context X
+    B->>N: GET cart
+    N-->>B: [milk], context X
+    A->>N: PUT [milk, eggs], context X
+    B->>N: PUT [milk, rice], context X
+    Note over N: Budi hadn't seen the eggs: keep both
+    A->>N: GET cart
+    N-->>A: [milk, eggs] and [milk, rice], context Y
+    A->>N: PUT [milk, eggs, rice], context Y
+    Note over N: Y covers both: one version again
+```
+
+To answer "did B's author know about A?", every write gets a **dot**, a name nobody else ever uses: the node that took it, and that node's counter. And it carries its **context**: what its author had read, as "all of n1's writes up to 5, all of n2's up to 3". A version disappears when another version's context covers its dot.
+
+| Step | Dot | Context | Kept |
+|---|---|---|---|
+| Ana writes `[milk]` | n1:1 | nothing | n1:1 |
+| Ana reads it and writes `[milk, eggs]` | n1:2 | n1 up to 1 | n1:2, which covers n1:1 |
+| Budi had also read n1:1, and writes `[milk, rice]` | n1:3 | n1 up to 1 | n1:2 **and** n1:3: neither covers the other |
+| Ana reads both, writes `[milk, eggs, rice]` | n2:1 | n1 up to 3 | n2:1, which covers both |
+
+In row 3, both writes went through n1, one after the other. A plain version vector, one counter per node, would say n1's version 3 is newer than its version 2, and the eggs would be gone. Keeping the write's own name separate from what its author had seen is what prevents that. It's called a *dotted version vector*.
+
+<CodeTabs>
+
+```go
+// Dot names one write: [node, number]. Nobody else ever uses it.
+type Dot struct {
+	Node string
+	N    int
+}
+
+// Version carries its context: what its author had seen, as "all of
+// n1's writes up to 5, all of n2's up to 3".
+type Version struct {
+	Dot     Dot
+	Context map[string]int
+	Value   []string
+}
+
+// Knows says whether v's author had seen the other version.
+func (v Version) Knows(other Version) bool {
+	return v.Context[other.Dot.Node] >= other.Dot.N
+}
+
+type Record []Version
+
+// Merge returns both records together, minus what somebody knowingly
+// replaced. The order doesn't matter, and merging twice changes
+// nothing, so messages may arrive late, twice, or in the wrong order.
+func (r Record) Merge(other Record) Record {
+	var all Record
+	seen := map[Dot]bool{}
+	for _, v := range append(slices.Clone(r), other...) {
+		if !seen[v.Dot] {
+			seen[v.Dot] = true
+			all = append(all, v)
+		}
+	}
+	var kept Record
+	for _, old := range all {
+		if !slices.ContainsFunc(all, func(newer Version) bool {
+			return newer.Knows(old)
+		}) {
+			kept = append(kept, old)
+		}
+	}
+	slices.SortFunc(kept, func(a, b Version) int {
+		return cmp.Or(cmp.Compare(a.Dot.Node, b.Dot.Node),
+			cmp.Compare(a.Dot.N, b.Dot.N))
+	})
+	return kept
+}
+
+// Context is what someone has seen after reading r. The client sends it
+// back with its next write.
+func (r Record) Context() map[string]int {
+	seen := map[string]int{}
+	for _, v := range r {
+		for node, n := range v.Context {
+			seen[node] = max(seen[node], n)
+		}
+		seen[v.Dot.Node] = max(seen[v.Dot.Node], v.Dot.N)
+	}
+	return seen
+}
+```
+
+```ts
+// A dot names one write: [node, number]. Nobody else ever uses it.
+// The context is what its author had seen: { n1: 5, n2: 3 } means
+// "all of n1's writes up to 5, all of n2's up to 3".
+interface Version {
+  dot: [string, number]
+  context: Record<string, number>
+  value: unknown
+}
+
+// Did the author of `v` know about `other`?
+const knows = (v: Version, other: Version) =>
+  (v.context[other.dot[0]] ?? 0) >= other.dot[1]
+
+// Both records together, minus what somebody knowingly replaced. The
+// order doesn't matter, and merging twice changes nothing, so messages
+// may arrive late, twice, or in the wrong order.
+export function merge(a: Version[], b: Version[]): Version[] {
+  const all = [...a, ...b].filter((v, i, list) =>
+    list.findIndex((w) => w.dot.join() === v.dot.join()) === i)
+  return all
+    .filter((old) => !all.some((newer) => knows(newer, old)))
+    .sort((x, y) => x.dot[0].localeCompare(y.dot[0]) || x.dot[1] - y.dot[1])
+}
+
+// What someone has seen after reading: sent back with the next write.
+export function context(record: Version[]): Record<string, number> {
+  const seen: Record<string, number> = {}
+  for (const v of record) {
+    for (const [node, n] of [...Object.entries(v.context), v.dot]) {
+      seen[node] = Math.max(seen[node] ?? 0, n)
+    }
+  }
+  return seen
+}
+```
+
+```rust
+/// A dot names one write: (node, number). Nobody else ever uses it.
+/// The context is what its author had seen: {n1: 5, n2: 3} means "all
+/// of n1's writes up to 5, all of n2's up to 3".
+#[derive(Clone, Debug)]
+pub struct Version {
+    pub dot: (String, u64),
+    pub context: BTreeMap<String, u64>,
+    pub value: Vec<String>,
+}
+
+impl Version {
+    /// Did the author of this version know about the other one?
+    fn knows(&self, other: &Version) -> bool {
+        self.context.get(&other.dot.0).copied().unwrap_or(0) >= other.dot.1
+    }
+}
+
+/// Both records together, minus what somebody knowingly replaced. The
+/// order doesn't matter, and merging twice changes nothing, so messages
+/// may arrive late, twice, or in the wrong order.
+pub fn merge(a: &[Version], b: &[Version]) -> Vec<Version> {
+    let mut all: Vec<Version> = vec![];
+    for v in a.iter().chain(b) {
+        if !all.iter().any(|w| w.dot == v.dot) {
+            all.push(v.clone());
+        }
+    }
+    let mut kept: Vec<Version> = all.iter()
+        .filter(|old| !all.iter().any(|newer| newer.knows(old)))
+        .cloned()
+        .collect();
+    kept.sort_by(|x, y| x.dot.cmp(&y.dot));
+    kept
+}
+
+/// What someone has seen after reading: sent back with the next write.
+pub fn context(record: &[Version]) -> BTreeMap<String, u64> {
+    let mut seen = BTreeMap::new();
+    for v in record {
+        for (node, n) in v.context.iter().chain([(&v.dot.0, &v.dot.1)]) {
+            let entry = seen.entry(node.clone()).or_insert(0);
+            *entry = (*entry).max(*n);
+        }
+    }
+    seen
+}
+```
+
+```ruby
+# Every write gets a dot, a name nobody else ever uses: [node, number].
+# And it carries its context: what its author had seen, as "all of n1's
+# writes up to 5, all of n2's up to 3".
+Version = Struct.new(:dot, :context, :value) do
+  # Did the author of this version know about the other one?
+  def knows?(other) = context.fetch(other.dot.first, 0) >= other.dot.last
+end
+
+# Both records together, minus what somebody knowingly replaced. The
+# order of merging doesn't matter, and merging twice changes nothing,
+# so messages may arrive late, twice, or in the wrong order.
+def merge(other)
+  all = (versions + other.versions).uniq(&:dot)
+  Record.new(all.reject { |old| all.any? { |newer| newer.knows?(old) } })
+end
+
+# What someone has seen after reading this record: the client sends it
+# back with its next write.
+def context
+  versions.each_with_object({}) do |version, seen|
+    [*version.context, version.dot].each do |node, number|
+      seen[node] = [seen.fetch(node, 0), number].max
+    end
+  end
+end
+```
+
+</CodeTabs>
+
+All four versions replay that story and print the same:
+
+```text
+after Budi: [["milk", "eggs"], ["milk", "rice"]], context {n1: 3}
+after Ana again: [["milk", "eggs", "rice"]], dots [n2:1]
+```
+
+The merge has two properties that make everything else in the system simpler: **the order of merging doesn't matter, and merging twice changes nothing.** So replicas can exchange records late, twice, or in the wrong order, and still end up the same. Read repair, handoff and background repair all just call `merge`.
+
+How the application merges two shopping carts is up to the application. Taking everything that's in either is the simple answer, and it means a removed item can come back. Amazon's paper admits exactly that. Doing it properly means storing "added" and "removed" as separate entries: a CRDT.
+
+---
+
+## CAP, live
+
+The network splits, and only one of a key's three owners is on your side. There are exactly two possible answers:
+
+```mermaid
+flowchart TB
+    S["network split:<br/>n1 n2 | n3 n4 n5"] --> Q{"a write on the n1 side,<br/>only 1 of 3 owners reachable"}
+    Q -- "default: available" --> AV["the next nodes on the ring step in;<br/>the write works"]
+    Q -- "strict=true: consistent" --> CO["only owners count;<br/>503 on this side"]
+    AV --> AV2["a read on the other side<br/>doesn't see it"]
+    CO --> CO2["the other side<br/>goes on"]
+    AV2 --> H["network back:<br/>both versions are there"]
+```
+
+- **Available** (the default): nodes further along the ring step in, a "sloppy quorum". Every write works. But a read on the other side doesn't see it, even with R + W > N, because the write went to *other* nodes.
+- **Consistent** (`?strict=true`): only real owners count. This side gets a `503`; the other side carries on.
+
+`strict` protects against reading something old. It's not a lock: two strict writes at the same moment still give two versions. For "only one may win" you need consensus, the Raft kind, which is the opposite design to this one.
+
+---
+
+## Four ways to repair
+
+Copies drift apart: a node was down, a message was lost. There are four mechanisms, each catching what the previous ones miss:
+
+| | Finds | When |
+|---|---|---|
+| Stepping in (hinted handoff) | writes during a short outage | the node is back |
+| Read repair | old copies of keys people read | someone reads |
+| Hash trees | everything else | always, in the background |
+| Removing a dead node | a whole missing copy | an operator says so |
+
+Comparing two nodes' copies with a **Merkle tree** costs one hash per partition when they're equal. Only where the hashes differ do the nodes go down a level: partition, then bucket, then key. So two nodes with millions of keys and one difference exchange a handful of hashes and one record.
+
+```mermaid
+flowchart TB
+    R["partition 17<br/>n2: 9f3 · n3: 1c8 — different"] --> B0["bucket 0: same"]
+    R --> B1["bucket 1: different"]
+    R --> B2["buckets 2–15: same"]
+    B1 --> K1["apple: same"]
+    B1 --> K2["cart: different<br/>→ exchange only this"]
+```
+
+---
+
+## Who is alive, and who owns what
+
+Twice a second, every node swaps its member table with one random other node: **gossip**. News spreads through the cluster in a few rounds. If a node's heartbeat hasn't moved for 3 seconds, it counts as down.
+
+**Down doesn't mean gone.** "Down" only changes whom to ask. Who *owns* the keys changes only when an operator says so. Otherwise every restart would send gigabytes around the cluster.
+
+A new node joins in three steps:
+
+```mermaid
+stateDiagram-v2
+    [*] --> joining : asks any member
+    joining --> normal : has copied everything
+    normal --> leaving : operator, node is alive
+    leaving --> left : has given everything away
+    normal --> left : operator, node is dead
+    note right of joining : gets writes, answers no reads
+```
+
+1. Everyone hears about it. New writes go to the old owners *and* the new one, and need one more confirmation.
+2. It copies the existing data, from two owners of each partition (each write is on two of three).
+3. Only now does it answer reads, and the old owners give their part away.
+
+Skip step 1 or step 3, and for a short time reads miss confirmed writes.
+
+---
+
+## Deleting is a write
+
+If a delete simply removed the key, a node that was away during the delete would come back with the old value, and repair would helpfully spread it again. So "deleted" is a version too, a **tombstone**, kept for 10 days. The consequence is a hard rule: **a node that was away for longer than that must be wiped** before it rejoins, or deleted things come back.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Two writes at the same time | both kept; dots and contexts decide what replaced what |
+| A message arriving twice or late | merge doesn't care about order or repeats |
+| One owner down during a write | the next node steps in and hands it back |
+| A read meeting an old copy | read repair after answering |
+| Silent differences | hash trees compared in the background |
+| A deleted key coming back | tombstones, and wiping nodes away longer than 10 days |
+| A node joining | writes to old and new owners, reads only after copying |
+| A crash in the middle of a write | the half record at the end of the log fails its checksum and is cut off |
+| A crash during a flush | `MANIFEST` is replaced in one step: old list or new list |
+| A disk returning wrong bytes | each block's checksum: "ask someone else" |
+| A failed `fsync` | never confirm a write on that log again |
+| Nodes waiting on each other in a circle | separate ports for clients and peers, and a node never calls a third while answering one |
+
+The `fsync` row deserves a sentence. After a failed `fsync`, trying again can wrongly report success, because the kernel may have already dropped the dirty pages. Postgres had exactly this bug for about 20 years. The only safe reaction is to stop confirming writes on that log.
+
+---
+
+## When things break
+
+I ran the app's demo: five nodes on one machine for 30 seconds, while two nodes were killed with `kill -9` and came back, the network was split into two sides and joined again, and a sixth node joined.
+
+| | Result |
+|---|---|
+| Items confirmed | 12,465 |
+| Attempts that failed | 1,347, all because the client was talking to a node that had just been killed |
+| Times two versions were merged | 281 |
+| Read + write, median | 2 ms |
+| Read + write, 99th percentile | under 6 ms |
+| A key written on both sides of the split | both writes went through; afterwards the key had both values |
+| `strict` on the side with one owner | `503` |
+| Every confirmed item there at the end | yes |
+
+Beyond the demo, the app has a randomized test that runs rounds of crashes, splits, a lost disk, joins and leaves, and checks that no confirmed write is lost.
+
+Three bugs from building it are worth knowing:
+
+- **A node that stepped in twice lost a write.** It kept key K for someone, gave it back, forgot it, and later kept K again. Its new dot 9 then claimed "I know all my earlier writes to K", but it had forgotten number 5. The fix: after forgetting, a node carries on under a new name. Without that, the randomized test loses items too.
+- **The context of a write may not always be returned.** If a second version exists that the writer hasn't seen, returning the context would cover it, and the next write would delete it silently. Hence `"context": null` in the API example.
+- **Green tests that proved nothing.** Breaking the code in 11 places on purpose went unnoticed in 5 of them. Each of those now has a test.
+
+| Broken | What happens |
+|---|---|
+| One node dies | after 3 seconds everyone knows; before that, a call to it times out and a neighbour is asked |
+| Two of three owners die | others step in for writes; reads may miss old data until one owner is back; `strict` says `503` |
+| The network splits | both sides go on, or one side refuses: your choice per request |
+| The coordinator dies mid-request | the client asks another node; the write may already exist, so it sends the same context again |
+
+What I'd watch: how often nodes step in for others, the size of the handoff backlog, read-repair rate, the hash-tree differences found per hour, and the 99th-percentile latency, which is where "wait for the second fastest" shows.
+
+---
+
+## Scaling further
+
+1. **Flush in the background.** Here a write waits while the memtable is saved.
+2. **Streams instead of batches** when nodes copy terabytes, with a speed limit so clients don't suffer.
+3. **Hot keys.** One celebrity's key lives on three nodes no matter how many you have. Cache it in front, or split it.
+4. **Racks and zones.** The three owners of a partition shouldn't share a power cable.
+5. **Compression** and a block cache.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| No leader | any node answers; no pause when one dies | conflicts exist, and the application deals with them |
+| Keep both values | nothing lost silently | every reader must handle two answers |
+| R 2, W 2 of 3 | sees the last confirmed write, survives one dead node | every request waits for the second fastest node |
+| Stepping in for a dead owner | writes nearly always work | a read may miss them until they're handed back |
+| LSM tree | fast writes, simple crash safety | reads look in several places; compaction costs disk work later |
+| Tombstones for 10 days | deleted things stay deleted | deletes take space; nodes can't be away longer |
+| Dead isn't gone | restarts are cheap | a human, or a careful robot, has to decide |
+
+---
+
+## Questions you might get
+
+**When this, and when Postgres?** This, when the data doesn't fit on one machine, access is by key, and "always an answer" matters more than "always the latest": carts, sessions, likes. As soon as you need "only if there's still one left", take a database with transactions.
+
+**Is R + W > N strong consistency?** No. It means a read sees every write that was *confirmed* before the read began, as long as only owners answer. A write that failed halfway can be seen, vanish, and be seen again.
+
+**Why three copies?** With two, W = 2 stops at the first failure, and W = 1 may lose data. Three is the smallest number where one node can be missing for both reads and writes.
+
+**What does DynamoDB do today?** Not this. The service uses a leader per partition with a consensus protocol, which allows consistent reads and conditional writes. The 2007 paper describes Amazon's older internal system. Cassandra and Riak followed the paper.
+
+---
+
+## Looking back
+
+The code I expected to be hard, the ring and the quorums, was short and mostly right the first time. What was hard was everything that happens *between* the normal cases: a node that steps in twice, a context returned at the wrong moment, a delete that a returning node undoes. Each of those was found by a randomized test or by breaking the code on purpose, not by thinking harder.
+
+And the merge was the part that made the rest possible. Once merging is order-independent and repeat-safe, every repair mechanism is just "send what you have, and merge". The whole system leans on one small function being right, which is a good place to spend most of the testing.
