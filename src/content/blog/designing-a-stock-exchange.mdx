@@ -1,0 +1,863 @@
+---
+title: "Designing a Stock Exchange: One Thread Decides Everything"
+excerpt: "Most systems get faster by spreading the work. An exchange does the opposite: one thread, no locks, and a journal that is the only truth. How an order book works, why every command is written down before it happens, how 129 orders share one trip to the disk, and a snapshot bug that brought back a trader who never existed."
+publishedAt: 2026-12-25T17:00:00Z
+readingTime: 14
+tags: ["system-design", "concurrency", "event-sourcing", "performance"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+People send orders to buy and to sell, and the exchange puts them together. The rules are short: the best price first, and at the same price, whoever came first.
+
+What makes it hard is that everybody wants the same few things at the same moment, the order of arrival matters down to the last one, and nothing that was said may be taken back.
+
+Most designs in this series spread work over many processes. This one does the opposite. **One thread decides everything**, and that's exactly why it's fast.
+
+I built a small exchange in plain Ruby, with play money, to see how far that goes. This article explains how it works, what it measured, and a bug I found in it while writing this.
+
+**The short version:** all commands go into one queue. One thread takes everything that's waiting, writes it to a journal, waits *once* for the disk, then carries out the commands in memory, one after the other, and answers. The state in memory is never the truth. It's only what follows from the journal: play the same commands again, and you get the same state back. So a crash costs nothing but a moment.
+
+The code samples are trimmed to what matters, with a tab per language. The Ruby tab follows the app's own code, without the accounts and the money. The Go, TypeScript and Rust tabs are translations. I sent the same 100,000 commands through all four, and they made the same 44,808 trades. There's no SQL, because there's no database.
+
+---
+
+## What it has to do
+
+- Take orders to buy and sell, with a price limit or at any price. Cancel them.
+- Put them together: best price first, then who came first.
+- Show the best prices and the last trades.
+- Know what everybody has, and what is reserved.
+
+And how well:
+
+- **Fair:** the order of arrival decides.
+- **An answer is final,** even if the power fails a millisecond later.
+- **No money and no shares appear or vanish.**
+- Answers in milliseconds. Real exchanges answer in microseconds.
+
+Left out: opening auctions, settlement, short selling, and real money.
+
+---
+
+## The numbers
+
+A busy exchange, roughly:
+
+| | Calculation | Result |
+|---|---|---:|
+| Commands at peak | all shares together | 100,000/s |
+| One hot share, in a bad minute | | 10,000/s |
+| Journal | 100,000 × 150 bytes | 15 MB/s |
+| Journal per trading day | 6.5 hours at the peak rate | ~350 GB |
+| Orders waiting | 1M × 200 bytes | 200 MB |
+| Time for one command | measured, plain Ruby | 3.5 µs |
+| One trip to the disk | measured, on my laptop | ~3 ms |
+
+What follows:
+
+- **Everything fits into the memory of one machine,** and one thread is fast enough. So there's no reason to distribute it.
+- **Waiting for the disk takes about a thousand times longer than the work.** That's the thing to share.
+- **The orders of one share can't be split up,** because their order is the whole point. Different shares can.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+    R1[request] --> Q["one queue"]
+    R2[request] --> Q
+    R3[request] --> Q
+    Q -- "everything that waits" --> J["1. journal,<br/>and wait for the disk"]
+    J --> E["2. engine:<br/>one command after the other"]
+    E --> A["3. answers"]
+    J --> D[("journal file")]
+    D -. "after a crash" .-> E
+```
+
+| Part | Its one job | If it is gone |
+|---|---|---|
+| HTTP layer | checks a command *before* it gets into the queue | nobody can trade; nothing is lost |
+| The one thread | order, journal, engine, answers | the process stops, and starts again from the journal |
+| Journal | the truth: every command, in order | everything is gone, which is why real ones have several copies |
+| Engine | the rules, in memory only | it's rebuilt from the journal |
+| Snapshots | a shortcut for starting quickly | starting takes longer |
+
+Two orders that arrive at nearly the same moment:
+
+```mermaid
+sequenceDiagram
+    participant A as Ann
+    participant B as Bob
+    participant S as the one thread
+    participant D as disk
+    A->>S: sell 10 at 1,500
+    B->>S: buy 10 at 1,502
+    Note over S: numbers 41 and 42:<br/>from here on, the order is fixed
+    S->>D: both lines, one trip
+    S->>S: 41: Ann's order waits in the book
+    S->>S: 42: Bob buys 10 from Ann, at 1,500
+    S-->>A: open
+    S-->>B: filled, at 1,500
+```
+
+Ann's answer says "open", although she had sold everything a microsecond later. It was true at command 41. Her next question shows the rest.
+
+---
+
+## The API
+
+| Request | What it does |
+|---|---|
+| `POST /v1/orders` | place an order |
+| `GET /v1/orders/:id` | how is it now? |
+| `DELETE /v1/orders/:id` | cancel it |
+| `GET /v1/account` | what you have, what is held, open orders |
+| `GET /v1/market/KOPI` | the best 10 prices of both sides, the last trades |
+
+```text
+POST /v1/orders
+{"symbol": "KOPI", "side": "buy", "kind": "limit",
+ "price": 1505, "quantity": 12, "client_id": "a-17"}
+
+201 {"order": {"id": 42, "status": "filled", "average_price": 1501.0},
+     "trades": [{"price": 1501, "quantity": 10},
+                {"price": 1501, "quantity": 2}]}
+```
+
+| Status | Means | What the client does |
+|---|---|---|
+| 201 | it's in the journal, and done | |
+| 200, `repeated` | you sent this before; here's how it is now | |
+| 422 | the rules refuse it; nothing changed | shows it |
+| 503 `busy` | 5,000 are waiting; nothing was done | tries again later |
+| 504 `unknown` | **maybe** done | asks again with the same `client_id` |
+
+The last two look similar and are very different. After a 503, the client knows that nothing happened. After a 504, nobody knows, and only the `client_id` makes it safe to ask again.
+
+---
+
+## The data model
+
+The truth is one file, with a line for each command and a checksum in front:
+
+```text
+5f0c1a9e {"do":"open","name":"Ann","sequence":1,"at":1798000000000}
+a41b77d2 {"do":"place","account":1,"side":"sell","price":1501,…}
+0c9e5512 {"do":"cancel","account":1,"order":2,"sequence":3,…}
+```
+
+**Commands are written down, not results.** "Buy 12" is in the journal. "Bought 10 from Ann" is not, because it follows from everything before it. This is usually called event sourcing, or here more precisely, *command* sourcing.
+
+What's in memory follows from that file:
+
+```mermaid
+classDiagram
+    class Engine {
+        sequence
+        accounts
+        a book per share
+    }
+    class Account {
+        cash: free and held
+        shares: free and held
+    }
+    class Side {
+        prices, sorted
+        levels by price
+    }
+    class Level {
+        price
+        quantity
+        orders, oldest first
+    }
+    Engine --> Account
+    Engine --> Side : buy and sell
+    Side --> Level
+```
+
+**Free and held** is how every trade can be paid. Bob has 10,000 and wants 5 shares at 1,000. From that moment, 5,000 are free and 5,000 are held. If he gets them at 900, then 4,500 are gone and 500 are free again. So everything that waits in the book has its money put aside already.
+
+---
+
+## The book
+
+```text
+sell  1,502   Eve 20
+      1,501   Ann 10, Bob 5        Ann came before Bob
+buy   1,499   Dan 30
+```
+
+"Buy 12 at 1,505" gets 10 from Ann and 2 from Bob, both at **1,501**. The price is that of the one who was already there. Whoever comes and offers more keeps the difference.
+
+Three things happen all the time: add an order at the end of a price, take from the front of the best price, and cancel one somewhere in the middle. None of them may need a search through all orders.
+
+```mermaid
+flowchart LR
+    P["sorted prices,<br/>the best at the end"] --> L["the level<br/>at that price"]
+    L --> O["its orders,<br/>oldest first"]
+    I["cancel: order id"] --> O
+```
+
+<CodeTabs>
+
+```go
+type Order struct {
+	ID, Account, Price, Left int64
+	place                    *list.Element // where it stands in its level
+}
+
+type Level struct {
+	price, quantity int64
+	orders          *list.List // oldest first
+}
+
+// Side is one side of the book. The best price is at the end of the slice.
+// Buyers want high prices, sellers low ones. With the prices of sellers
+// turned negative (sign -1), both want the highest.
+type Side struct {
+	sign   int64
+	levels map[int64]*Level
+	prices []int64
+}
+
+func (s *Side) Best() *Level {
+	if len(s.prices) == 0 {
+		return nil
+	}
+	return s.levels[s.prices[len(s.prices)-1]]
+}
+
+func (s *Side) Reaches(l *Level, price int64) bool {
+	return l.price*s.sign >= price*s.sign
+}
+
+func (s *Side) Add(o *Order) {
+	key := o.Price * s.sign
+	level, ok := s.levels[key]
+	if !ok {
+		level = &Level{price: o.Price, orders: list.New()}
+		s.levels[key] = level
+		at, _ := slices.BinarySearch(s.prices, key)
+		s.prices = slices.Insert(s.prices, at, key)
+	}
+	o.place = level.orders.PushBack(o)
+	level.quantity += o.Left
+}
+
+func (s *Side) Remove(o *Order) {
+	key := o.Price * s.sign
+	level := s.levels[key]
+	level.orders.Remove(o.place)
+	level.quantity -= o.Left
+	if level.orders.Len() == 0 {
+		delete(s.levels, key)
+		at, _ := slices.BinarySearch(s.prices, key)
+		s.prices = slices.Delete(s.prices, at, at+1)
+	}
+}
+```
+
+```ts
+export interface Order {
+  id: number; account: number; price: number; left: number
+}
+interface Level {
+  price: number; quantity: number; orders: Map<number, Order>
+}
+
+// One side of the book. The best price is at the end of the array.
+export class Side {
+  private levels = new Map<number, Level>()
+  private prices: number[] = []
+
+  // Buyers want high prices, sellers low ones. With the prices of sellers
+  // turned negative (sign -1), both want the highest.
+  constructor(private sign: 1 | -1) {}
+
+  best(): Level | undefined {
+    return this.levels.get(this.prices.at(-1) ?? NaN)
+  }
+
+  reaches(level: Level, price: number): boolean {
+    return level.price * this.sign >= price * this.sign
+  }
+
+  add(order: Order): void {
+    const key = order.price * this.sign
+    let level = this.levels.get(key)
+    if (!level) {
+      level = { price: order.price, quantity: 0, orders: new Map() }
+      this.levels.set(key, level)
+      this.prices.splice(this.find(key), 0, key)
+    }
+    // A Map remembers the order of insertion: the oldest comes first.
+    level.orders.set(order.id, order)
+    level.quantity += order.left
+  }
+
+  remove(order: Order): void {
+    const key = order.price * this.sign
+    const level = this.levels.get(key)!
+    level.orders.delete(order.id)
+    level.quantity -= order.left
+    if (level.orders.size === 0) {
+      this.levels.delete(key)
+      this.prices.splice(this.find(key), 1)
+    }
+  }
+
+  // Binary search: the first place whose price is not below key.
+  private find(key: number): number {
+    let low = 0
+    let high = this.prices.length
+    while (low < high) {
+      const middle = (low + high) >>> 1
+      if (this.prices[middle] < key) low = middle + 1
+      else high = middle
+    }
+    return low
+  }
+}
+```
+
+```rust
+pub struct Order {
+    pub id: u64,
+    pub account: u32,
+    pub price: i64,
+    pub left: i64,
+}
+
+#[derive(Default)]
+pub struct Level {
+    pub quantity: i64,
+    pub orders: BTreeMap<u64, Order>, // ids only grow: the oldest is first
+}
+
+/// One side of the book. Buyers want high prices, sellers low ones. With
+/// the prices of sellers turned negative (sign -1), both want the highest,
+/// and that is the last key of the map.
+pub struct Side {
+    sign: i64,
+    levels: BTreeMap<i64, Level>,
+}
+
+impl Side {
+    pub fn new(sign: i64) -> Self {
+        Side { sign, levels: BTreeMap::new() }
+    }
+
+    pub fn best(&self) -> Option<(i64, &Level)> {
+        let (key, level) = self.levels.last_key_value()?;
+        Some((key * self.sign, level))
+    }
+
+    pub fn add(&mut self, order: Order) {
+        let level = self.levels.entry(order.price * self.sign).or_default();
+        level.quantity += order.left;
+        level.orders.insert(order.id, order);
+    }
+
+    pub fn remove(&mut self, price: i64, id: u64) -> Option<Order> {
+        let key = price * self.sign;
+        let level = self.levels.get_mut(&key)?;
+        let order = level.orders.remove(&id)?;
+        level.quantity -= order.left;
+        if level.orders.is_empty() {
+            self.levels.remove(&key);
+        }
+        Some(order)
+    }
+}
+```
+
+```ruby
+Level = Struct.new(:price, :quantity, :orders)
+
+# One side of the book. The best price is at the end of the array.
+class Side
+  # Buyers want high prices, sellers low ones. With the prices of sellers
+  # turned negative, both want the highest.
+  def initialize(sign)
+    @sign = sign
+    @levels = {}
+    @prices = []
+  end
+
+  def best = @levels[@prices.last]
+  def reaches?(level, price) = level.price * @sign >= price * @sign
+
+  def add(order)
+    key = order.price * @sign
+    level = @levels[key] ||= begin
+      at = @prices.bsearch_index { |other| other > key }
+      @prices.insert(at || @prices.size, key)
+      Level.new(order.price, 0, {})
+    end
+    # A Hash remembers the order of insertion: the oldest comes first.
+    level.orders[order.id] = order
+    level.quantity += order.left
+  end
+
+  def remove(order)
+    key = order.price * @sign
+    level = @levels[key]
+    level.orders.delete(order.id)
+    level.quantity -= order.left
+    return unless level.orders.empty?
+
+    @levels.delete(key)
+    @prices.delete_at(@prices.bsearch_index { |other| other >= key })
+  end
+end
+```
+
+</CodeTabs>
+
+Each language has its own way to keep "oldest first, but delete from the middle". Hashes in Ruby and Maps in JavaScript remember the order of insertion. Go gets a linked list, with each order remembering its place. In Rust, a sorted map by id does it, because ids only ever grow.
+
+The cancel is what matters most. On real exchanges, most orders are cancelled and never trade. With 20,000 waiting orders, one cancel took **0.2 µs** in this book and **291 µs** in a simple sorted list.
+
+Then the matching itself is short:
+
+<CodeTabs>
+
+```go
+type Trade struct{ Price, Quantity, Maker int64 }
+
+// Match takes the order that just came, and the opposite side of the book.
+func Match(order *Order, other *Side) []Trade {
+	var trades []Trade
+	for order.Left > 0 {
+		level := other.Best()
+		if level == nil || !other.Reaches(level, order.Price) {
+			break
+		}
+		maker := level.orders.Front().Value.(*Order)
+		if maker.Account == order.Account {
+			other.Remove(maker) // nobody trades with themself: newer counts
+			continue
+		}
+		// At the price of the one who was there first.
+		quantity := min(order.Left, maker.Left)
+		trades = append(trades, Trade{maker.Price, quantity, maker.ID})
+		order.Left -= quantity
+		maker.Left -= quantity
+		level.quantity -= quantity
+		if maker.Left == 0 {
+			other.Remove(maker)
+		}
+	}
+	return trades
+}
+```
+
+```ts
+export interface Trade { price: number; quantity: number; maker: number }
+
+// order: the one that just came. other: the opposite side of the book.
+export function match(order: Order, other: Side): Trade[] {
+  const trades: Trade[] = []
+  while (order.left > 0) {
+    const level = other.best()
+    if (!level || !other.reaches(level, order.price)) break
+
+    const maker: Order = level.orders.values().next().value!
+    if (maker.account === order.account) {
+      other.remove(maker) // nobody trades with themself: the newer counts
+      continue
+    }
+    // At the price of the one who was there first.
+    const quantity = Math.min(order.left, maker.left)
+    trades.push({ price: maker.price, quantity, maker: maker.id })
+    order.left -= quantity
+    maker.left -= quantity
+    level.quantity -= quantity
+    if (maker.left === 0) other.remove(maker)
+  }
+  return trades
+}
+```
+
+```rust
+pub struct Trade {
+    pub price: i64,
+    pub quantity: i64,
+    pub maker: u64,
+}
+
+/// `order`: the one that just came. `other`: the opposite side of the book.
+pub fn match_order(order: &mut Order, other: &mut Side) -> Vec<Trade> {
+    let mut trades = Vec::new();
+    let limit = order.price * other.sign;
+    while order.left > 0 {
+        let Some(mut best) = other.levels.last_entry() else { break };
+        if *best.key() < limit {
+            break;
+        }
+        let level = best.get_mut();
+        let Some(mut first) = level.orders.first_entry() else { break };
+        let maker = first.get_mut();
+        let gone = if maker.account == order.account {
+            maker.left // nobody trades with themself: the newer counts
+        } else {
+            // At the price of the one who was there first.
+            let quantity = order.left.min(maker.left);
+            let (price, id) = (maker.price, maker.id);
+            trades.push(Trade { price, quantity, maker: id });
+            order.left -= quantity;
+            quantity
+        };
+        maker.left -= gone;
+        level.quantity -= gone;
+        if maker.left == 0 {
+            first.remove();
+            if level.orders.is_empty() {
+                best.remove();
+            }
+        }
+    }
+    trades
+}
+```
+
+```ruby
+# order: the one that just came. other: the opposite side of the book.
+def match(order, other)
+  trades = []
+  while order.left.positive? && (level = other.best) &&
+        other.reaches?(level, order.price)
+    maker = level.orders.each_value.first
+    if maker.account == order.account
+      other.remove(maker) # nobody trades with themself: the newer counts
+      next
+    end
+    # At the price of the one who was there first.
+    quantity = [order.left, maker.left].min
+    trades << [maker.price, quantity, maker.id]
+    order.left -= quantity
+    maker.left -= quantity
+    level.quantity -= quantity
+    other.remove(maker) if maker.left.zero?
+  end
+  trades
+end
+```
+
+</CodeTabs>
+
+**Nobody trades with themself.** It wouldn't move any shares, only the price that everybody else sees. That's a known way to cheat, so the older order is cancelled instead.
+
+---
+
+## Write first, then do
+
+Now the part that makes an answer final. The thread takes whatever is waiting in the queue, writes all of it to the journal, and waits until the disk really has it. Only then are the commands carried out and answered.
+
+<CodeTabs>
+
+```go
+type Request struct {
+	command string
+	answer  chan string // with room for one
+}
+
+func Run(queue <-chan Request, journal *os.File,
+	apply func(command string) string) error {
+	for first := range queue {
+		batch := []Request{first}
+		// Whatever else is waiting. Never wait for more: only this
+		// goroutine takes from the queue, so len can't shrink meanwhile.
+		for len(batch) < maxBatch && len(queue) > 0 {
+			batch = append(batch, <-queue)
+		}
+
+		var lines bytes.Buffer
+		for _, r := range batch {
+			lines.WriteString(r.command + "\n")
+		}
+		if _, err := journal.Write(lines.Bytes()); err != nil {
+			return err // stop everything: only the disk counts now
+		}
+		if err := journal.Sync(); err != nil { // once, for all of them
+			return err
+		}
+
+		// Only now it counts. One after the other, in journal order.
+		for _, r := range batch {
+			r.answer <- apply(r.command)
+		}
+	}
+	return nil
+}
+```
+
+```ts
+interface Request { command: string; answer: (result: string) => void }
+
+export class Sequencer {
+  private queue: Request[] = []
+  private running = false
+
+  constructor(
+    private journal: FileHandle,
+    private apply: (command: string) => string,
+  ) {}
+
+  submit(command: string): Promise<string> {
+    return new Promise((answer) => {
+      this.queue.push({ command, answer })
+      if (!this.running) void this.run()
+    })
+  }
+
+  private async run(): Promise<void> {
+    this.running = true
+    while (this.queue.length > 0) {
+      // Whatever is waiting. Never wait for more.
+      const batch = this.queue.splice(0, MAX_BATCH)
+      const lines = batch.map(({ command }) => command + '\n').join('')
+      // If one of these fails, the unhandled rejection ends the process.
+      // That's intended: only the disk counts now.
+      await this.journal.appendFile(lines)
+      await this.journal.sync() // once, for all of them
+
+      // Only now it counts. One after the other, in journal order.
+      for (const { command, answer } of batch) answer(this.apply(command))
+    }
+    this.running = false
+  }
+}
+```
+
+```rust
+pub struct Request {
+    pub command: String,
+    pub answer: Sender<String>,
+}
+
+pub fn run(queue: Receiver<Request>, mut journal: File,
+           mut apply: impl FnMut(&str) -> String) -> io::Result<()> {
+    while let Ok(first) = queue.recv() {
+        let mut batch = vec![first];
+        // Whatever else is waiting. Never wait for more.
+        batch.extend(queue.try_iter().take(MAX_BATCH - 1));
+
+        let mut lines = String::new();
+        for request in &batch {
+            lines.push_str(&request.command);
+            lines.push('\n');
+        }
+        // An error here stops everything: only the disk counts now.
+        journal.write_all(lines.as_bytes())?;
+        journal.sync_all()?; // once, for all of them
+
+        // Only now it counts. One after the other, in journal order.
+        for request in batch {
+            let result = apply(&request.command);
+            let _ = request.answer.send(result); // nobody waits any more?
+        }
+    }
+    Ok(())
+}
+```
+
+```ruby
+def run
+  while (first = @queue.pop)
+    batch = [first]
+    # Whatever else is waiting. Never wait for more.
+    while batch.size < BATCH && !@queue.empty?
+      batch << @queue.pop(true)
+    end
+
+    @journal.write(batch.map { |command, _| "#{command}\n" }.join)
+    @journal.flush
+    to_disk(@journal) # once, for all of them
+
+    # Only now it counts. One after the other, in the order of the journal.
+    results = batch.map { |command, _| @engine.apply(command) }
+    batch.zip(results) { |(_, answer), result| answer << result }
+  end
+end
+
+# On a Mac, fsync leaves the data in the drive's own memory.
+F_FULLFSYNC = 51
+def to_disk(file)
+  mac = RUBY_PLATFORM.include?("darwin")
+  mac ? file.fcntl(F_FULLFSYNC, 0) : file.fsync
+end
+```
+
+</CodeTabs>
+
+One detail cost real numbers. On a Mac, a plain `fsync` leaves the data in the drive's own memory, where a power cut can still lose it. You have to ask for a full one. Go, Rust and Node do that by themselves on a Mac; Ruby doesn't. Without it, the app reaches about 10,000 orders a second with a single client. It's a nice number, and it isn't true.
+
+### Measured: the busier, the better
+
+The app's benchmark on my laptop, where every answer waits for the disk:
+
+| Clients at once | Orders a second | Median answer | Orders per disk trip |
+|---:|---:|---:|---:|
+| 1 | 354 | 3.0 ms | 1 |
+| 8 | 1,365 | 6.1 ms | 4 |
+| 64 | 8,488 | 7.3 ms | 34 |
+| 256 | 26,283 | 8.3 ms | 129 |
+
+256 times as many clients, and each waits less than three times as long. Nobody waits for a batch to fill up. While one is being written, the next orders arrive, and all of them together are the next batch. So the load itself makes the batches bigger. [Kafka's producers](/blog/designing-kafka) do the same thing.
+
+The engine alone, without the disk, handled **285,000 commands a second** on one thread. In plain Ruby. So the thread isn't what limits this design.
+
+### Why not locks?
+
+Every order changes the same few prices at the top of the book. With a lock around the book, threads would wait for each other nearly all the time, and pay for the locking on top. And there would be a new question: who was first? With one thread, the answer is the number in the journal, and nobody can doubt it.
+
+---
+
+## The same commands, the same state
+
+The engine never looks at a clock, a random number, a file or another thread. The time of a command is *part of* the command. That's the one rule that makes everything else work, because replaying the journal then leads to exactly the same accounts, orders and queues.
+
+It's an easy rule to break by accident. One `Time.now` in the engine, and an order that was accepted yesterday is refused in today's replay.
+
+```mermaid
+flowchart TB
+    S["start"] --> N["load the newest snapshot<br/>that fits the journal"]
+    N --> R["replay the commands<br/>after it"]
+    R --> H{"half a line<br/>at the end?"}
+    H -- yes --> C["cut it off:<br/>nobody got an answer"]
+    H -- no --> G["go on trading"]
+    C --> G
+```
+
+| The journal | Then |
+|---|---|
+| ends with half a line | cut it off: nobody got an answer for it |
+| is broken in the middle | don't start. Somebody was told something that's now lost, and a person has to look |
+| can't be written | stop at once. Memory and disk may differ, and only the disk counts |
+
+Replaying 100,000 commands took 0.62 s. A **snapshot** of the state cuts that to 0.06 s. Another process makes them from the journal, so the exchange never has to pause for it.
+
+### The trader who never existed
+
+While preparing this article I ran the app's tests again, and one failed. It uses random orders, and with eight other seeds it passed.
+
+A snapshot can know *more* than the journal. It's made from lines the operating system had, and a power cut can take away the last ones before they reach the disk. So before a snapshot is used, it's checked against the journal: does it end where a line ends, and does that line have the right number? That sounds like enough. It isn't:
+
+```mermaid
+sequenceDiagram
+    participant J as journal
+    participant S as snapshot
+    Note over J: 1: Ann joins
+    Note over J: 2: Bob joins
+    J->>S: snapshot: Ann and Bob, up to 2
+    Note over J: power cut: line 2 never reached the disk
+    Note over J: 2: Eve joins (just as long a line)
+    Note over J: crash, start again
+    S->>J: do you have a line 2, ending at this byte?
+    J-->>S: yes
+    Note over S,J: Bob is back, and Eve is gone
+```
+
+New commands get the same numbers as the lost ones, and one of them can end at exactly the same byte. Then the snapshot of a history that never happened is believed, and Eve, who got an answer, disappears. There's no error anywhere.
+
+The fix is small: a snapshot now keeps the last *line* it has read, time and all, and that line must be the same in the journal. The general lesson is that a number and a position tell you *where* you are, not *which history* you're in. Kafka's epochs exist for the same reason.
+
+I'd never have written that test case by hand. A random one found it, once the lengths happened to match.
+
+---
+
+## Every lock and guard
+
+| Problem | What handles it |
+|---|---|
+| Two orders for the last share | one thread; there's no "at the same time" |
+| An answer that a crash takes back | the disk first, then the answer |
+| An order sent twice | `client_id`, which is part of the state, so it works after a crash too |
+| Buying more than you can pay | the money is held when the order comes |
+| Too many waiting | 503 at once, instead of longer and longer waiting |
+| Two exchanges started on one journal | a file lock; the second one refuses |
+| The clock jumps back | time stands still until it has caught up |
+| Half a line, or a damaged one | a checksum per line |
+| A snapshot that doesn't belong to the journal | its last line must match |
+
+---
+
+## When things break
+
+The app's demo has 40 traders sending orders for 16 seconds, and kills the exchange three times:
+
+| Time | What happens | Back after |
+|---|---|---:|
+| 3 s | killed | 0.30 s |
+| 7 s | killed, with half a line at the end of the journal | 0.29 s |
+| 11 s | a snapshot, then killed | 0.23 s |
+
+| Checked at the end | Result |
+|---|---|
+| commands, orders, trades | 60,338 / 35,584 / 28,042 |
+| traders who had to ask again | 535 times |
+| money and shares made or lost | none |
+| orders that somebody got an answer about | all 35,584 are there |
+| the whole journal, or a snapshot and the rest | the same state |
+
+| Broken | What happens |
+|---|---|
+| The process is killed | back in under a second; whoever had no answer asks again |
+| The power fails | the same, because every answer waited for the disk |
+| The disk is full | it stops at once |
+| The disk dies | everything is gone; see below |
+
+What I'd watch: how many commands are waiting, how long a disk trip takes, how many orders share one, and how old the newest snapshot is.
+
+**The most dangerous thing isn't a crash, though. It's a deployment.** Fix a bug in the matching rules, and the old journal replays differently: trades that really happened disappear. The app has a check that replays the journal and compares it with a snapshot. A real exchange gives every rule a version, and "from now on, version 2" is itself a command in the journal.
+
+---
+
+## Scaling further
+
+1. **A second machine.** The journal goes to other machines before anybody gets an answer, and one of them can take over. The engine stays as it is: same commands, same state.
+2. **More shares than one thread can handle.** Give each thread some of them. The hard part is the money of an account, because all shares use it; usually each thread gets a part of it beforehand.
+3. **Guards against accidents.** No trade 10% away from the last price, a pause when it falls too fast, and a button that cancels everything of one trader.
+4. **Market data for everybody at the same moment,** sent by multicast, with numbers to notice what's missing.
+5. **A language without a garbage collector,** if you need microseconds, and a processor core that does nothing else.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| One thread | no locks, and an order nobody can doubt | one core is the limit |
+| Commands in the journal, not results | small, and complete by definition | changing a rule must keep old journals right |
+| Wait for the disk before answering | an answer is final | milliseconds instead of microseconds |
+| Batches that form by themselves | faster when busier | almost nothing |
+| Hold the money first | every trade can be paid | money lies still while an order waits |
+| Stop on any doubt | never a wrong state | not available until it's restarted |
+
+---
+
+## Questions you might get
+
+**Why not a database?** Every order changes the same few rows, so transactions would wait for each other. It would end up doing the same thing as this, one after the other with a log on disk, but with more in between.
+
+**Isn't one thread a bottleneck?** At 285,000 commands a second, the disk is slower by far. When the thread does become the limit, split by share.
+
+**What does "deterministic" buy?** Recovery, a second machine that follows along, tests that repeat exactly, and an answer to "why did this trade happen?" two years later.
+
+**How would you add a replica?** Send it the journal, and answer only when it has the line. It runs the same engine. Taking over automatically needs a vote.
+
+**How do you know nobody jumps the queue?** The number is given when the thread takes a command from the queue. What happens before that, on the network, isn't fair, and real exchanges go as far as giving everybody a cable of the same length.
+
+**Where else does this fit?** Seats, auctions, game servers, a ledger: many small changes to a few hot things, where order matters.
+
+---
+
+## Looking back
+
+I like how much disappears in this design. There are no locks, no deadlocks, no retries on conflict, and no question about isolation levels. All of that is replaced by one rule, write first and then do, and one restriction: the engine may not look outside.
+
+It doesn't fit everywhere. [Selling tickets](/blog/designing-a-ticket-sale) or [taking payments](/blog/designing-a-payment-system) is usually better off with a database, because the work is spread over many rows, and other systems are involved. But when everybody wants the same row, adding threads only adds waiting. Then it's worth asking whether one is enough.
