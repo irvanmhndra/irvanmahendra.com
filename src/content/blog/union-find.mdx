@@ -1,0 +1,438 @@
+---
+title: "Union-Find: Who Belongs With Whom"
+excerpt: "Friendships arrive one at a time, and after each one you want to know how many friend groups there are. Recounting from scratch took 800 ms for 5,000 friendships; union-find took 0.15 ms. A tiny structure with two tricks, and what happens without them: 36 seconds instead of 3.5 milliseconds."
+publishedAt: 2026-12-28T09:00:00Z
+readingTime: 7
+tags: ["algorithms", "data-structures", "graphs", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A social network gets a new friendship every second. After each one, you want to know: how many separate friend groups are there now? Are Ana and Budi connected, through friends of friends?
+
+You could answer with the [graph walks from part 10](/blog/graphs): rebuild the groups from scratch after every new friendship. For 5,000 friendships that took me **800 ms**. A structure called **union-find** answered the same questions in **0.15 ms**.
+
+It's one of the smallest structures in this series, two short functions over an array. And it's a nice lesson in how much two small tricks can matter: without them, the same code took 36 seconds instead of 3.5 milliseconds.
+
+**The short version:** union-find (also called **disjoint set union**, DSU) keeps items in groups. Every item points at a **parent**; follow the parents up and you reach the group's **leader**. Two items are in the same group when they have the same leader. **Union** joins two groups by pointing one leader at the other. Two tricks keep the chains short: **union by size** (hang the smaller group under the bigger one) and **path compression** (after finding a leader, point everything on the way straight at it). Then each operation costs, in practice, a constant number of steps. Use it when connections only get **added**, and you keep asking "are these connected?"
+
+This is a bonus part after the [main series](/blog/dynamic-programming). The code samples have a tab per language, all four versions give the same answers as an independent check on 1,200 random cases, and the tables are printed by a program that runs the real code.
+
+---
+
+## Groups as little trees
+
+Start with everyone alone: each item is its own leader, so `parent[i] = i`. To join two groups, find both leaders and make one the parent of the other. To ask whether two items are connected, compare their leaders.
+
+<CodeTabs>
+
+```go
+// DSU (disjoint set union) keeps items 0..n-1 in groups. Every item
+// points at a parent; following parents ends at the group's leader.
+type DSU struct {
+	parent, size []int
+	Groups       int
+}
+
+func NewDSU(n int) *DSU {
+	d := &DSU{parent: make([]int, n), size: make([]int, n), Groups: n}
+	for i := range n {
+		d.parent[i], d.size[i] = i, 1 // everyone leads their own group
+	}
+	return d
+}
+
+// Find returns x's leader, then points the whole chain straight at it
+// (path compression), so the next Find is one step.
+func (d *DSU) Find(x int) int {
+	root := x
+	for d.parent[root] != root {
+		root = d.parent[root]
+	}
+	for d.parent[x] != root {
+		d.parent[x], x = root, d.parent[x]
+	}
+	return root
+}
+
+// Union joins two groups, smaller under bigger (union by size). It
+// reports false when a and b were already in one group.
+func (d *DSU) Union(a, b int) bool {
+	ra, rb := d.Find(a), d.Find(b)
+	if ra == rb {
+		return false
+	}
+	if d.size[ra] < d.size[rb] {
+		ra, rb = rb, ra
+	}
+	d.parent[rb] = ra
+	d.size[ra] += d.size[rb]
+	d.Groups--
+	return true
+}
+```
+
+```ts
+/** Items 0..n-1 in groups; parents lead up to each group's leader. */
+class DSU {
+  parent: number[];
+  size: number[];
+  groups: number;
+
+  constructor(n: number) {
+    this.parent = Array.from({ length: n }, (_, i) => i); // own leader
+    this.size = new Array<number>(n).fill(1);
+    this.groups = n;
+  }
+
+  /** x's leader; then the whole chain points straight at it. */
+  find(x: number): number {
+    let root = x;
+    while (this.parent[root] !== root) root = this.parent[root];
+    while (this.parent[x] !== root) {
+      const next = this.parent[x];
+      this.parent[x] = root; // path compression
+      x = next;
+    }
+    return root;
+  }
+
+  /** Joins two groups, smaller under bigger; false if already one. */
+  union(a: number, b: number): boolean {
+    let ra = this.find(a);
+    let rb = this.find(b);
+    if (ra === rb) return false;
+    if (this.size[ra] < this.size[rb]) [ra, rb] = [rb, ra];
+    this.parent[rb] = ra;
+    this.size[ra] += this.size[rb];
+    this.groups--;
+    return true;
+  }
+}
+```
+
+```rust
+/// Items 0..n-1 in groups; parents lead up to each group's leader.
+struct Dsu {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    groups: usize,
+}
+
+impl Dsu {
+    fn new(n: usize) -> Self {
+        // everyone leads their own group
+        Dsu {
+            parent: (0..n).collect(),
+            size: vec![1; n],
+            groups: n,
+        }
+    }
+
+    /// x's leader; then the whole chain points straight at it.
+    fn find(&mut self, mut x: usize) -> usize {
+        let mut root = x;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        while self.parent[x] != root {
+            let next = self.parent[x];
+            self.parent[x] = root; // path compression
+            x = next;
+        }
+        root
+    }
+
+    /// Joins two groups, smaller under bigger; false if already one.
+    fn union(&mut self, a: usize, b: usize) -> bool {
+        let (mut ra, mut rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return false;
+        }
+        if self.size[ra] < self.size[rb] {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        self.parent[rb] = ra;
+        self.size[ra] += self.size[rb];
+        self.groups -= 1;
+        true
+    }
+}
+```
+
+```ruby
+# Items 0...n in groups; parents lead up to each group's leader.
+class DSU
+  attr_reader :groups
+
+  def initialize(n)
+    @parent = (0...n).to_a # everyone leads their own group
+    @size = Array.new(n, 1)
+    @groups = n
+  end
+
+  # x's leader; then the whole chain points straight at it.
+  def find(x)
+    root = x
+    root = @parent[root] while @parent[root] != root
+    while @parent[x] != root
+      @parent[x], x = root, @parent[x] # path compression
+    end
+    root
+  end
+
+  # Joins two groups, smaller under bigger; false if already one.
+  def union(a, b)
+    ra = find(a)
+    rb = find(b)
+    return false if ra == rb
+
+    ra, rb = rb, ra if @size[ra] < @size[rb]
+    @parent[rb] = ra
+    @size[ra] += @size[rb]
+    @groups -= 1
+    true
+  end
+end
+```
+
+</CodeTabs>
+
+Six people, 0 to 5, and five friendships arriving in this order, from the real run:
+
+| Union | Leaders before | Joined? | Parents after | Groups |
+|---|---|---|---|---|
+| 0, 1 | 0, 1 | yes | 0 0 2 3 4 5 | 5 |
+| 2, 3 | 2, 3 | yes | 0 0 2 2 4 5 | 4 |
+| 1, 3 | 0, 2 | yes | 0 0 0 2 4 5 | 3 |
+| 4, 5 | 4, 5 | yes | 0 0 0 2 4 4 | 2 |
+| 0, 2 | 0, 0 | no, same group | 0 0 0 2 4 4 | 2 |
+
+"Parents after" lists `parent[0]` to `parent[5]`. When 1 and 3 become friends, their leaders are 0 and 2, so 2 is hung under 0, and with it 3. The groups are now {0, 1, 2, 3} and {4, 5}:
+
+```text
+    0        4
+   / \       |
+  1   2      5
+      |
+      3
+```
+
+The last friendship, 0 and 2, joins nothing: they already share leader 0. Union reports that by returning false, which turns out to be useful on its own.
+
+---
+
+## Why the two tricks matter
+
+Without any tricks, union could keep hanging a long chain under a single new item, and the chain gets longer every time. Uniting 1 with 0, then 2 with 1, then 3 with 2, and so on gives:
+
+```text
+naive parents:  1 2 3 4 4
+0 -> 1 -> 2 -> 3 -> 4
+
+by size parents:  1 1 1 1 1
+everyone -> 1
+```
+
+With union by size, the single new item always goes under the big group's leader, so the tree stays one level deep. In general, union by size alone keeps every chain at most about log₂ n long: an item only moves down a level when its group at least doubles.
+
+**Path compression** fixes chains after the fact: when `Find` walks up a long chain, it points every item on the way straight at the leader. The next `Find` for any of them is one step.
+
+Measured, with twice as many random unions and checks as items:
+
+| Items | Both tricks | Compression only | By size only | Neither |
+|---|---|---|---|---|
+| 100,000 | 3.5 ms | 7.3 ms | 8.2 ms | 36.5 s |
+| 1,000,000 | 47 ms | 95 ms | 98 ms | stopped after 9 min |
+
+Either trick alone does most of the work; both together are twice as fast again. With neither, it's 10,000 times slower. A deliberate chain of 100,000 unions took 0.73 ms with both tricks and 10 s with neither.
+
+One honest detail: when I turned path compression off, **my correctness tests still passed**. It doesn't change any answer, only how fast you get it. Only the measurement noticed. That's a good reason to have both kinds of test.
+
+---
+
+## The connection that closes a loop
+
+**The problem:** a network of computers, cables added one by one. Which cable was unnecessary, the first one whose two ends were already connected?
+
+That's exactly when `Union` returns false. No graph walk needed.
+
+<CodeTabs>
+
+```go
+// Redundant returns the first edge whose two ends were already
+// connected: the one that closes a loop. nil if there is none.
+func Redundant(n int, edges [][2]int) []int {
+	d := NewDSU(n)
+	for _, e := range edges {
+		if !d.Union(e[0], e[1]) {
+			return []int{e[0], e[1]}
+		}
+	}
+	return nil
+}
+```
+
+```ts
+/** The first edge whose ends were already connected, or null. */
+function redundant(n: number, edges: [number, number][]) {
+  const d = new DSU(n);
+  return edges.find(([a, b]) => !d.union(a, b)) ?? null;
+}
+```
+
+```rust
+/// The first edge whose ends were already connected, or None.
+fn redundant(n: usize, edges: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let mut d = Dsu::new(n);
+    edges.iter().copied().find(|&(a, b)| !d.union(a, b))
+}
+```
+
+```ruby
+# The first edge whose ends were already connected, or nil.
+def redundant(n, edges)
+  d = DSU.new(n)
+  edges.find { |a, b| !d.union(a, b) }
+end
+```
+
+</CodeTabs>
+
+For cables 0–1, 1–2, 2–3, 3–1, 3–4, the answer is 3–1: by then 3 and 1 are already connected through 2. Adding it closes the loop 1 → 2 → 3 → 1.
+
+The same idea answers "does this undirected graph have a cycle?": it does, as soon as one edge joins two items that are already connected.
+
+---
+
+## Kruskal: the cheapest way to connect everything
+
+**The problem:** five towns, and possible roads with building costs. Build roads so every town can reach every other, as cheaply as possible.
+
+The answer is a **minimum spanning tree**, and Kruskal's algorithm finds it with a greedy idea that happens to be provably right: take roads from the cheapest up. Build a road if it connects two towns that aren't connected yet; skip it if they already are, because it would only close a loop.
+
+"Are they already connected?" is exactly the union-find question.
+
+<CodeTabs>
+
+```go
+// Road is an undirected road between towns A and B.
+type Road struct{ A, B, Cost int }
+
+// MinSpanning returns the cheapest total cost of roads that connect all
+// n towns, or -1 if they can't be (Kruskal). Take the cheapest road
+// first, and skip any that joins towns already connected.
+func MinSpanning(n int, roads []Road) int {
+	r := slices.Clone(roads)
+	slices.SortStableFunc(r, func(a, b Road) int { return a.Cost - b.Cost })
+	d := NewDSU(n)
+	total := 0
+	for _, x := range r {
+		if d.Union(x.A, x.B) { // false: it would only close a loop
+			total += x.Cost
+		}
+	}
+	if d.Groups > 1 {
+		return -1 // some towns are still cut off
+	}
+	return total
+}
+```
+
+```ts
+type Road = { a: number; b: number; cost: number };
+
+/** Cheapest total cost to connect all n towns, or -1 (Kruskal). */
+function minSpanning(n: number, roads: Road[]): number {
+  const d = new DSU(n);
+  let total = 0;
+  for (const r of [...roads].sort((x, y) => x.cost - y.cost)) {
+    if (d.union(r.a, r.b)) total += r.cost; // false: closes a loop
+  }
+  return d.groups > 1 ? -1 : total; // -1: some towns are cut off
+}
+```
+
+```rust
+/// Cheapest total cost to connect all n towns, or None (Kruskal).
+/// roads holds (a, b, cost).
+fn min_spanning(n: usize, roads: &[(usize, usize, u64)]) -> Option<u64> {
+    let mut sorted = roads.to_vec();
+    sorted.sort_by_key(|r| r.2);
+    let mut d = Dsu::new(n);
+    let mut total = 0;
+    for (a, b, cost) in sorted {
+        if d.union(a, b) {
+            total += cost; // false would mean: it only closes a loop
+        }
+    }
+    (d.groups <= 1).then_some(total) // None: some towns are cut off
+}
+```
+
+```ruby
+# Cheapest total cost to connect all n towns, or -1 (Kruskal).
+# roads holds [a, b, cost].
+def min_spanning(n, roads)
+  d = DSU.new(n)
+  total = 0
+  roads.sort_by { |r| r[2] }.each do |a, b, cost|
+    total += cost if d.union(a, b) # false: it only closes a loop
+  end
+  d.groups > 1 ? -1 : total # -1: some towns are cut off
+end
+```
+
+</CodeTabs>
+
+The towns A to E, with roads A–B 4, A–C 1, B–C 2, B–D 5, C–D 8, D–E 3, C–E 9:
+
+| Road | Cost | Build? | Total |
+|---|---|---|---|
+| A–C | 1 | yes | 1 |
+| B–C | 2 | yes | 3 |
+| D–E | 3 | yes | 6 |
+| A–B | 4 | no: already connected | 6 |
+| B–D | 5 | yes | 11 |
+| C–D | 8 | no: already connected | 11 |
+| C–E | 9 | no: already connected | 11 |
+
+Four roads for five towns, total 11. A–B is skipped even though it's cheap, because A and B are already connected through C. Every connected network of n towns with no loops has exactly n − 1 roads, so you could even stop after the fourth one.
+
+This is how you'd plan cables, pipes or a power grid. The tests compare it with trying every subset of roads, on small inputs.
+
+---
+
+## How to recognise it
+
+| The problem says | Try |
+|---|---|
+| connections arrive one by one; how many groups now? | union-find |
+| are these two connected (through anything)? | union-find |
+| the extra edge, the redundant cable, does it have a cycle (undirected) | union returns false |
+| connect everything as cheaply as possible | Kruskal with union-find |
+| accounts, emails or names that belong to the same person | union-find on shared values |
+| connections also get removed, or you need the path itself | graph search ([part 10](/blog/graphs)) |
+
+---
+
+## Common questions
+
+**Can I split a group again?** No. Union-find only joins. If connections can be removed, you need a different structure, or rebuild.
+
+**Why not just store a group number for each item?** Then merging two groups means relabelling every item of one of them. With union by size you'd always relabel the smaller group, which works, but union-find gets the same effect by moving one pointer.
+
+**How fast is it, exactly?** With both tricks, the cost per operation grows like the inverse Ackermann function, which is below 5 for any number of items you could store in this universe. In practice: constant.
+
+**What about directed graphs?** Union-find treats connections as two-way. For "who can reach whom" along one-way edges, use graph search or topological order.
+
+---
+
+## Looking back
+
+Union-find is an array of parents and two functions. Find follows the parents to a group's leader; union points one leader at another. Union by size keeps the trees shallow, and path compression flattens whatever's left.
+
+That tiny structure counted groups 5,000 times faster than rebuilding them, spotted the cable that closes a loop for free, and turned "connect all towns cheaply" into a sorted list and a loop. And it showed something worth remembering beyond this part: the tricks that made it 10,000 times faster didn't change a single answer, so only a measurement could tell they were missing.
+
+Next bonus part: greedy algorithms and intervals, where taking the best-looking choice at each step works, and how to tell when it doesn't.
