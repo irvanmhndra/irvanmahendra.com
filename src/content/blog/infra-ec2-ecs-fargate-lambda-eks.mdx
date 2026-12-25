@@ -24,15 +24,15 @@ Here's the trick that makes them simple: there are only two questions.
 ```mermaid
 flowchart TB
   Q1{"What do you hand over?"}
-  Q1 -->|"a machine"| EC2["EC2"]
+  Q1 -->|"a machine"| EC2@{ icon: "aws:ec2", form: "square", label: "EC2" }
   Q1 -->|"a container image"| Q2{"Which orchestrator?"}
-  Q1 -->|"a function"| L["Lambda"]
-  Q2 -->|"AWS's own, simpler"| ECS["ECS"]
-  Q2 -->|"Kubernetes"| EKS["EKS"]
+  Q1 -->|"a function"| L@{ icon: "aws:lambda", form: "square", label: "Lambda" }
+  Q2 -->|"AWS's own, simpler"| ECS@{ icon: "aws:ecs", form: "square", label: "ECS" }
+  Q2 -->|"Kubernetes"| EKS@{ icon: "aws:eks", form: "square", label: "EKS" }
   ECS --> Q3{"Who runs the machines<br/>under the containers?"}
   EKS --> Q3
-  Q3 -->|"you: EC2 instances"| N["EC2 capacity /<br/>node groups"]
-  Q3 -->|"AWS"| F["Fargate<br/>(or EKS Auto Mode)"]
+  Q3 -->|"you: EC2 instances"| N@{ icon: "aws:ec2", form: "square", label: "EC2 capacity /<br/>node groups" }
+  Q3 -->|"AWS"| F@{ icon: "aws:fargate", form: "square", label: "Fargate<br/>(or EKS Auto Mode)" }
 ```
 
 | | You give it | Machines underneath | Scales to zero | Good for |
@@ -74,7 +74,7 @@ flowchart TB
     end
   end
   TD["Task definition 'api:42'<br/>image, CPU, memory, ports,<br/>env, secrets, logs, IAM role"] -.->|"blueprint for"| T1
-  ALB["Load balancer<br/>target group"] --> T1
+  ALB@{ icon: "aws:elb", form: "square", label: "Load balancer<br/>target group" } --> T1
   ALB --> T2
   ALB --> T3
 ```
@@ -105,16 +105,16 @@ With plain ECS, you also run the EC2 instances in the cluster: choose sizes, pat
 flowchart TB
   subgraph EC2mode["ECS on EC2"]
     direction TB
-    E1["Your EC2 instance"] --> TA["task"]
+    E1@{ icon: "aws:ec2", form: "square", label: "Your EC2 instance" } --> TA["task"]
     E1 --> TB["task"]
-    E2["Your EC2 instance"] --> TC["task"]
+    E2@{ icon: "aws:ec2", form: "square", label: "Your EC2 instance" } --> TC["task"]
     Y["You: size, patch,<br/>scale the instances"] -.-> E1
   end
   subgraph FGmode["ECS on Fargate"]
     direction TB
-    F1["task (own micro-VM)"]
-    F2["task (own micro-VM)"]
-    F3["task (own micro-VM)"]
+    F1@{ icon: "aws:fargate", form: "square", label: "task (own micro-VM)" }
+    F2@{ icon: "aws:fargate", form: "square", label: "task (own micro-VM)" }
+    F3@{ icon: "aws:fargate", form: "square", label: "task (own micro-VM)" }
     A["AWS: finds capacity"] -.-> F1
   end
   EC2mode ~~~ FGmode
@@ -194,12 +194,12 @@ Kubernetes is more powerful and more work. Stage 5 of this series explains it fr
 ```mermaid
 flowchart TB
   S["What are you running?"] --> Q1{"Runs only on events,<br/>short, bursty?"}
-  Q1 -->|"yes"| L["Lambda"]
+  Q1 -->|"yes"| L@{ icon: "aws:lambda", form: "square", label: "Lambda" }
   Q1 -->|"no: a server<br/>or worker"| Q2{"Already using Kubernetes,<br/>or need it across clouds?"}
-  Q2 -->|"yes"| EKS["EKS<br/>(nodes: Karpenter, Auto Mode or Fargate)"]
+  Q2 -->|"yes"| EKS@{ icon: "aws:eks", form: "square", label: "EKS<br/>(nodes: Karpenter,<br/>Auto Mode or Fargate)" }
   Q2 -->|"no"| Q3{"Need special hardware,<br/>a GPU, or host access?"}
-  Q3 -->|"yes"| E["ECS on EC2,<br/>or EC2 directly"]
-  Q3 -->|"no"| F["ECS on Fargate"]
+  Q3 -->|"yes"| E@{ icon: "aws:ec2", form: "square", label: "ECS on EC2,<br/>or EC2 directly" }
+  Q3 -->|"no"| F@{ icon: "aws:fargate", form: "square", label: "ECS on Fargate" }
 ```
 
 And outside AWS, the same shapes: Google **Cloud Run** is roughly *Fargate with Lambda's scale-to-zero*; **GKE** and **AKS** are EKS's siblings; a **VPS with Docker Compose** is a perfectly good *"EC2 with containers"* for a small product.

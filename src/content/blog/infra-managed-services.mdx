@@ -50,9 +50,9 @@ You pay more per hour than for the bare VM. You save the hours, and you avoid th
 
 ```mermaid
 flowchart LR
-  APP["App in private subnets"] -->|"db.xxxx.rds.amazonaws.com:5432"| P[("Primary<br/>zone a")]
-  P -. "synchronous copy" .-> S[("Standby<br/>zone b")]
-  P -. "async copy" .-> R[("Read replica<br/>for reports")]
+  APP["App in private subnets"] -->|"db.xxxx.rds.amazonaws.com:5432"| P@{ icon: "aws:rds", form: "square", label: "Primary<br/>zone a" }
+  P -. "synchronous copy" .-> S@{ icon: "aws:rds", form: "square", label: "Standby<br/>zone b" }
+  P -. "async copy" .-> R@{ icon: "aws:rds", form: "square", label: "Read replica<br/>for reports" }
   APP -.->|"reads"| R
 ```
 
@@ -83,13 +83,13 @@ Managed **Redis** or **Valkey** (or Memcached), with replicas and failover. For 
 
 ```mermaid
 flowchart LR
-  API["API: order placed"] -->|"send message"| Q["SQS queue"]
+  API["API: order placed"] -->|"send message"| Q@{ icon: "aws:sqs", form: "square", label: "SQS queue" }
   Q -->|"receive, process,<br/>delete"| W1["Worker"]
   Q --> W2["Worker"]
-  API2["Something happened"] -->|"publish"| T["SNS topic"]
+  API2["Something happened"] -->|"publish"| T@{ icon: "aws:sns", form: "square", label: "SNS topic" }
   T --> E1["email"]
-  T --> E2["another queue"]
-  T --> E3["a Lambda"]
+  T --> E2@{ icon: "aws:sqs", form: "square", label: "another queue" }
+  T --> E3@{ icon: "aws:lambda", form: "square", label: "a Lambda" }
 ```
 
 - **SQS** is a queue: producers put messages in, workers take them out and delete them when done. If a worker crashes mid-job, the message becomes visible again and another worker takes it. It decouples the fast part (accept the order) from the slow part (send the invoice email).
@@ -117,7 +117,7 @@ Your app needs a database password and API keys. Where do they live?
 
 ```mermaid
 flowchart LR
-  SM["Secrets Manager /<br/>Parameter Store<br/>(encrypted)"] -->|"read at start,<br/>allowed by the task role"| APP["App container"]
+  SM@{ icon: "aws:secrets", form: "square", label: "Secrets Manager /<br/>Parameter Store<br/>(encrypted)" } -->|"read at start,<br/>allowed by the task role"| APP["App container"]
   APP -->|"env var or file<br/>inside the container"| C["Code reads<br/>DATABASE_URL"]
 ```
 
@@ -149,8 +149,8 @@ Who's the caller?
 
 ```mermaid
 flowchart LR
-  T["ECS task / Lambda / pod"] -->|"assumes"| R["IAM role 'shop-api'<br/>policy: read/write shop-uploads"]
-  R -->|"temporary credentials,<br/>rotated automatically"| S3["S3"]
+  T["ECS task / Lambda / pod"] -->|"assumes"| R@{ icon: "aws:iam", form: "square", label: "IAM role 'shop-api'<br/>policy: read/write shop-uploads" }
+  R -->|"temporary credentials,<br/>rotated automatically"| S3@{ icon: "aws:s3", form: "square", label: "S3" }
   K["Access key in a .env file"] -. "don't" .-> S3
 ```
 
