@@ -1,0 +1,216 @@
+---
+title: "What Happens When You Type a URL: The Whole Networking Stage in One Request"
+excerpt: "The classic interview question, answered with everything from this stage and real timings: DNS 40 ms, TCP 30 ms, TLS 50 ms, waiting 50 ms. Where the time goes, which part fails how, and why reusing a connection makes the second request four times faster."
+publishedAt: 2026-12-26T02:10:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "networking"]
+series: infra
+level: Networking
+---
+
+*"What happens when you type a URL into the browser and press Enter?"* It's a famous interview question because a good answer touches everything: names, addresses, routing, connections, encryption, servers. After the last six parts, you can answer it. Let's put it together, with real numbers.
+
+**The short version:** the browser **parses** the URL, asks **DNS** for the address, opens a **TCP** connection (one round trip), does the **TLS** handshake (another round trip), sends the **HTTP** request, and waits while the request crosses **routers**, maybe **NAT** and **firewalls**, reaches a **load balancer**, and is passed to **one copy** of the app, which may call a database. The response comes back the same way, and the browser starts drawing the page and fetching everything it links to. On a real measurement to example.com: DNS 40 ms, TCP 30 ms, TLS 50 ms, waiting for the server 50 ms. A **reused connection** skips DNS, TCP and TLS: the second request took 34 ms instead of 128.
+
+---
+
+## The whole journey
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant D as DNS resolver
+  participant LB as Load balancer
+  participant A as App
+  participant DB as Database
+  B->>D: 1. example.com?
+  D-->>B: 172.66.147.243
+  B->>LB: 2. TCP: SYN
+  LB-->>B: SYN-ACK
+  B->>LB: ACK
+  B->>LB: 3. TLS hello
+  LB-->>B: certificate, key exchange
+  B->>LB: key exchange, done
+  B->>LB: 4. GET / (encrypted)
+  LB->>A: 5. GET / (plain HTTP, private network)
+  A->>DB: query
+  DB-->>A: rows
+  A-->>LB: 200 OK + HTML
+  LB-->>B: 6. 200 OK (encrypted)
+  Note over B: 7. draw, then fetch CSS, JS, images
+```
+
+---
+
+## Step by step
+
+### 0. Reading the URL
+
+```text
+https://shop.example.id:443/products?page=2
+\___/   \_____________/ \_/ \______/ \____/
+scheme  host            port path    query
+```
+
+`https` means TLS on port 443 unless another port is given. The **host** goes to DNS and into the `Host` header. The path and query go into the request line.
+
+### 1. DNS: name to address ([part 7](/blog/infra-dns))
+
+The browser checks its own cache, then the operating system's, then asks the resolver. If nobody has it cached, the resolver walks root → `.id` → `example.id`'s name servers.
+
+Fails as: `could not resolve host`, `NXDOMAIN`. Slow when: the resolver is far or the cache is cold.
+
+### 2. TCP: a connection ([part 6](/blog/infra-tcp-udp-and-ports))
+
+SYN, SYN-ACK, ACK to port 443 on that address. The packets travel hop by hop through routers ([part 4](/blog/infra-how-the-internet-works)), out through your home router's NAT ([part 9](/blog/infra-nat-firewalls-proxies-load-balancers)).
+
+Fails as: **refused** (nothing listens) or **timed out** (a firewall drops it, wrong address).
+
+### 3. TLS: encryption and identity ([part 8](/blog/infra-http-and-tls))
+
+The browser sends the name it wants (so a server with many certificates can pick the right one), checks the certificate's name, dates and chain, and both sides agree on a key.
+
+Fails as: *certificate has expired*, *name mismatch*, *unable to get local issuer certificate* (a missing intermediate).
+
+### 4. HTTP: the request
+
+`GET /products?page=2` with headers: `Host`, cookies, `Accept`, and so on. Encrypted, so only the two ends can read it.
+
+### 5. Inside the data center
+
+The request reaches a **load balancer**, which ends TLS, picks a healthy copy of the app, adds `X-Forwarded-For`, and forwards plain HTTP over the private network:
+
+```mermaid
+flowchart TB
+  I["Internet"] --> FW["Firewall /<br/>security group:<br/>443 allowed"]
+  FW --> LB["Load balancer:<br/>TLS ends here"]
+  subgraph Private subnets
+    LB --> A1["App copy 1"]
+    LB --> A2["App copy 2"]
+    A1 --> DB[("Database")]
+    A2 --> DB
+  end
+```
+
+The app runs your code, which probably talks to a database, a cache, maybe other services, each its own small version of steps 1 to 6.
+
+Fails as: **502** (app crashed or refused), **503** (no healthy copy), **504** (app too slow), or a **500** from your own code.
+
+### 6. The response
+
+Back through the load balancer, re-encrypted, across the internet. Big responses come in many packets; TCP puts them in order.
+
+### 7. The browser
+
+It reads the HTML, finds CSS, JavaScript and images, and fetches each one: often from other hosts, like a CDN, each with its own DNS, TCP and TLS. A typical page makes dozens of requests. That's why browsers keep connections open and HTTP/2 sends many requests over one connection.
+
+---
+
+## Where the time goes, measured
+
+`curl` can report how long each phase took. The real output from the lab (times are cumulative, from the start):
+
+```text
+$ curl https://example.com/
+  dns      0.040483s
+  tcp      0.070751s
+  tls      0.122098s
+  first byte 0.170375s
+  total    0.170431s  (http 200, 577 bytes, 172.66.147.243)
+$ curl https://www.wikipedia.org/
+  dns      0.073592s
+  tcp      0.103825s
+  tls      0.147186s
+  first byte 0.190621s
+  total    0.272650s  (http 200, 122176 bytes, 103.102.166.224)
+```
+
+Turned into durations, for example.com:
+
+| Phase | Time | What it was |
+|---|---|---|
+| DNS | 40 ms | ask the resolver |
+| TCP | 30 ms | one round trip |
+| TLS | 51 ms | about one more round trip, plus the crypto |
+| waiting | 48 ms | request travels, server works, first byte comes back |
+| download | ~0 ms | 577 bytes |
+| **total** | **170 ms** | |
+
+```mermaid
+flowchart LR
+  D["DNS<br/>40 ms"] --> T["TCP<br/>30 ms"] --> L["TLS<br/>51 ms"] --> W["Server works<br/>and answers<br/>48 ms"]
+  style W stroke-width:3px
+```
+
+Look at that: **only the last 48 ms involved the server doing anything.** Over two thirds of the time was spent setting up: finding the address and building an encrypted connection. Wikipedia's page was bigger, so 82 ms of download came on top.
+
+### The second request
+
+Now the same URL twice, in one `curl`, which keeps the connection open:
+
+```text
+$ the same URL twice in one curl (second reuses the connection)
+  connect 0.035933s  tls 0.085483s  total 0.127967s  new connections: 1
+  connect 0.000000s  tls 0.000000s  total 0.033788s  new connections: 0
+```
+
+128 ms the first time, **34 ms** the second. No DNS, no TCP handshake, no TLS: only the request and the answer.
+
+That single measurement is the reason for so much advice:
+
+- **HTTP keep-alive** and **HTTP/2**: keep the connection, reuse it.
+- **Connection pools** to the database: the handshake to Postgres costs round trips too, plus authentication.
+- **Don't create a new HTTP client per request** in your code. Many languages' default clients pool connections only if you reuse the client.
+- **CDNs**: the expensive handshakes happen with a server a few milliseconds away.
+
+---
+
+## A map of failures
+
+Every step can fail, and each failure has its own face. This table is worth keeping:
+
+| Step | Typical error | First thing to check |
+|---|---|---|
+| DNS | `could not resolve host`, `NXDOMAIN` | `dig name` |
+| TCP | `connection refused` | is the app running, right port, bound to 0.0.0.0? |
+| TCP | `connection timed out` | firewall / security group, route, address |
+| TLS | `certificate has expired`, `name mismatch` | the certificate: `openssl s_client` |
+| Proxy | `502` | the app behind it: crashed? restarting? |
+| Proxy | `503` | are any copies healthy? |
+| Proxy | `504` | the app is too slow: database? another service? |
+| App | `500` | your app's logs |
+
+```mermaid
+flowchart TB
+  Q["Request fails"] --> D{"dig works?"}
+  D -->|"no"| DNS["DNS problem"]
+  D -->|"yes"| T{"nc -vz host port?"}
+  T -->|"refused"| P["Nothing listening"]
+  T -->|"timeout"| F["Firewall or route"]
+  T -->|"open"| H{"curl -v shows?"}
+  H -->|"TLS error"| C["Certificate"]
+  H -->|"5xx"| A["The app or what's behind it"]
+```
+
+You've just learned a debugging method that works on a laptop, a VPS, ECS and Kubernetes alike. The tools change; the layers don't.
+
+---
+
+## Try it yourself
+
+```bash
+curl -s -o /dev/null -w 'dns %{time_namelookup}\ntcp %{time_connect}\ntls %{time_appconnect}\nfirst byte %{time_starttransfer}\ntotal %{time_total}\n' https://example.com/
+```
+
+Try a site far away, and one near you. Try your own app. Then open your browser's developer tools, *Network* tab, click a request and look at *Timing*: the same phases, drawn as bars.
+
+---
+
+## Remember
+
+- URL → **DNS** → **TCP** → **TLS** → **HTTP** → load balancer → app → back.
+- Most of a first request's time is **setup**, not work. Reuse connections.
+- Each step fails in its own way: resolve errors, refused, timed out, certificate errors, 502/503/504.
+- Debug from the bottom up: `dig`, `nc -vz`, `curl -v`, then the app.
+
+That's the networking stage. Next, we put an app on a real server, by hand: [a real Linux server](/blog/infra-a-real-linux-server).

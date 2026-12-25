@@ -1,0 +1,212 @@
+---
+title: "How the Internet Works: Packets, Routers and Ten Hops to Cloudflare"
+excerpt: "The internet isn't a cloud. It's thousands of networks that agreed to pass each other's packets. Layers, packets, routers and routing tables, with a real traceroute from Jakarta to 1.1.1.1."
+publishedAt: 2026-12-26T02:04:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "networking"]
+series: infra
+level: Networking
+---
+
+You type a command, and a server on another continent answers in a fifth of a second. Between you and it there are cables under the sea, buildings full of machines, and companies that have never heard of you. Nobody planned the whole path. So how does your data find its way?
+
+**The short version:** the internet is a **network of networks**: your home network, your provider's network, Cloudflare's network, and tens of thousands of others, joined at meeting points. Data travels in small pieces called **packets**, each carrying a **destination address**. **Routers** pass packets along, one **hop** at a time, and each router only decides the **next** step, using its **routing table**. Nobody knows the whole map, and nobody needs to. Rules for how to talk, the **protocols**, are stacked in **layers**: cables and radio at the bottom, then local delivery, then **IP** (addresses and routing), then **TCP/UDP** (conversations between programs), then **HTTP** and friends on top.
+
+---
+
+## A network of networks
+
+```mermaid
+flowchart TB
+  subgraph Home["Your home or office"]
+    L["Laptop"] --> W["Wi-Fi router"]
+  end
+  subgraph ISP["Your internet provider"]
+    R1["Router"] --> R2["Router"]
+  end
+  subgraph IX["Exchange point"]
+    X["Shared switch"]
+  end
+  subgraph CF["Cloudflare's network"]
+    C1["Router"] --> S["Server 1.1.1.1"]
+  end
+  W --> R1
+  R2 --> X --> C1
+```
+
+Every box with a border is a separate network, run by a different organisation. They connect in two ways:
+
+- **Transit**: a small network pays a bigger one to carry its traffic everywhere.
+- **Peering**: two networks agree to exchange traffic directly, often for free, at an **internet exchange point** (IX): a building where many networks plug into the same switch. Jakarta has several.
+
+Big companies like Google, Cloudflare and Amazon peer with almost everyone, which is why they feel fast from anywhere.
+
+---
+
+## Packets, not streams
+
+When you download a 5 MB image, it doesn't travel as one piece. It's cut into **packets**, usually up to about 1,500 bytes each, so around 3,500 of them.
+
+```mermaid
+flowchart LR
+  F["5 MB file"] --> P1["packet 1<br/>to: 1.1.1.1"]
+  F --> P2["packet 2<br/>to: 1.1.1.1"]
+  F --> P3["… packet 3,500"]
+  P1 --> N["The network"]
+  P2 --> N
+  P3 --> N
+  N --> R["Reassembled<br/>at the other end"]
+```
+
+Each packet carries a small **header** at the front, like an envelope: where it comes from, where it goes, and some bookkeeping. The data is inside.
+
+Why packets?
+
+- **Sharing**: thousands of people use the same cable at once, packets take turns.
+- **Survival**: if a link breaks, later packets can take another route.
+- **Simplicity**: routers don't need to know about *conversations*, only about single packets.
+
+The cost: packets can arrive **late, out of order, twice, or not at all**. Fixing that is the job of TCP, in [part 6](/blog/infra-tcp-udp-and-ports).
+
+---
+
+## Routers and hops
+
+A **router** is a machine with several network connections. For every packet it receives, it asks one question: *which of my connections brings this closer to its destination?* Then it sends it out that way. That step is a **hop**.
+
+Here's the real path from a laptop in Jakarta to Cloudflare's 1.1.1.1, measured with `traceroute`:
+
+```text
+$ traceroute -n 1.1.1.1
+ 1  172.20.10.1   4.055 ms
+ 2  *
+ 3  10.6.0.97    20.308 ms
+ 4  114.0.x.x    14.024 ms
+ 5  114.0.x.x    15.863 ms
+ 6  114.0.x.x    23.541 ms
+ 7  114.0.x.x    35.287 ms
+ 8  114.0.x.x    37.850 ms
+ 9  *
+10  1.1.1.1      27.796 ms
+```
+
+(The provider's addresses are shortened to `x.x`.)
+
+How to read it:
+
+- **Hop 1** is the local router (here, a phone used as a hotspot).
+- **Hops 3–8** are the internet provider's routers.
+- **Hop 10** is Cloudflare. Ten hops, 28 ms.
+- A `*` means that router didn't answer `traceroute`'s question. It still passed the packet on: many routers are set up to stay quiet.
+- The times jump up and down, because each line is a separate measurement and routers answer `traceroute` with low priority. The last line is the one that counts.
+
+`traceroute` uses a clever trick. Every packet has a counter called **TTL** (time to live). Each router subtracts 1, and when it reaches 0 the router throws the packet away and sends back a small *"time exceeded"* message. `traceroute` sends packets with TTL 1, 2, 3, … and each router on the way reveals itself by complaining.
+
+```mermaid
+sequenceDiagram
+  participant L as Laptop
+  participant R1 as Router 1
+  participant R2 as Router 2
+  participant S as 1.1.1.1
+  L->>R1: packet, TTL=1
+  R1-->>L: time exceeded (I'm router 1)
+  L->>R1: packet, TTL=2
+  R1->>R2: TTL=1
+  R2-->>L: time exceeded (I'm router 2)
+  L->>R1: packet, TTL=3
+  R1->>R2: TTL=2
+  R2->>S: TTL=1
+  S-->>L: reply (I'm the destination)
+```
+
+The TTL exists so that a packet caught in a loop between broken routers dies instead of circling forever.
+
+---
+
+## The routing table
+
+How does a router know which way to send something? It has a **routing table**: a list of *"for these addresses, go that way"*. Your laptop has one too, and it's tiny:
+
+```text
+default via 10.10.1.1 dev eth0
+10.10.1.0/24 dev eth0 scope link
+```
+
+That's from a container in the lab, and it's how most machines look:
+
+- **"10.10.1.0/24 … link"**: addresses in my own local network, I can reach directly.
+- **"default via 10.10.1.1"**: everything else, give it to the router at 10.10.1.1 and let it worry.
+
+That default router is called the **gateway**. What `/24` means is the next part. For now: *"my neighbours"* versus *"everyone else"*.
+
+```mermaid
+flowchart TB
+  P["Packet for 1.1.1.1"] --> Q{"Is 1.1.1.1 in<br/>my local network?"}
+  Q -->|"yes"| D["Send directly"]
+  Q -->|"no"| G["Send to the gateway"]
+```
+
+Routers in the middle of the internet have much bigger tables, with about a million entries, and they learn them from each other with a protocol called **BGP**: each network announces *"I can deliver to these addresses"*, and its neighbours pass that on. When a big company mis-announces its routes, parts of the internet can't find it. That's the kind of outage that makes the news.
+
+---
+
+## Layers
+
+Network talk is full of *"layer 4"* and *"layer 7"*. Here's what that means. Each layer solves one problem and uses the layer below:
+
+```mermaid
+flowchart TB
+  A["Application: HTTP, DNS, SSH<br/>'GET /index.html'"] --> T["Transport: TCP, UDP<br/>which program, reliable or not"]
+  T --> N["Network: IP<br/>which machine, across networks"]
+  N --> L["Link: Ethernet, Wi-Fi<br/>to the next device on this wire"]
+  L --> P["Physical: copper, fibre, radio"]
+```
+
+When your app sends a request, each layer wraps the data in its own envelope, like letters inside letters:
+
+```mermaid
+flowchart LR
+  E["Ethernet header"] --- I["IP header<br/>from, to"] --- T["TCP header<br/>ports"] --- H["HTTP<br/>GET /"]
+```
+
+Each router only opens the outer envelopes as far as it needs: Ethernet to receive it, IP to decide where it goes next. It doesn't care whether there's HTTP or a video call inside.
+
+People number the layers from an old model called OSI, where IP is **layer 3**, TCP and UDP are **layer 4**, and HTTP is **layer 7**. That's why:
+
+- a **layer 4 load balancer** looks at addresses and ports only;
+- a **layer 7 load balancer** reads the HTTP request and can send `/api` one way and `/images` another.
+
+You'll meet both in [part 9](/blog/infra-nat-firewalls-proxies-load-balancers) and again in Kubernetes.
+
+---
+
+## Why it's slow far away
+
+In the [first part](/blog/infra-how-a-computer-runs-a-program), the internet was the slowest place data could be. Part of the reason is unavoidable: light in fibre travels about 200,000 km per second. Jakarta to the US west coast is roughly 14,000 km, so even a perfect cable takes 70 ms one way and 140 ms there and back. Real cables don't go straight, so 180–220 ms is normal.
+
+No software can fix physics. The only fix is to be **closer**: that's why CDNs and cloud regions exist. A server in Singapore is about 15 ms from Jakarta.
+
+---
+
+## Try it yourself
+
+```bash
+traceroute -n 1.1.1.1        # macOS and Linux
+tracert 1.1.1.1              # Windows
+traceroute -n google.com     # often fewer hops: Google peers locally
+netstat -rn | head           # your own routing table (macOS); ip route on Linux
+```
+
+Compare a server near you with one far away. Watch which hop the time jumps at: that's usually where the packet crosses an ocean.
+
+---
+
+## Remember
+
+- The internet is many independent networks, joined by **transit** and **peering**.
+- Data moves in **packets** with a destination address in the header.
+- **Routers** decide only the next hop, from their **routing table**. Everything not local goes to the **gateway**.
+- Layers: physical, link, **IP (3)**, **TCP/UDP (4)**, **application (7)**.
+- Distance costs time, and only being closer fixes it.
+
+Next: what an address like `10.0.1.0/24` means, in [IP addresses and subnets](/blog/infra-ip-addresses-and-subnets).

@@ -1,0 +1,226 @@
+---
+title: "IP Addresses, Subnets and CIDR, Finally Explained"
+excerpt: "What 10.0.0.0/16 means, why every cloud console asks for it, private and public addresses, and how a machine decides whether to talk to a neighbour directly or through the router. With a calculator and a real two-network experiment."
+publishedAt: 2026-12-26T02:05:00Z
+readingTime: 8
+tags: ["infrastructure", "devops", "learning", "networking"]
+series: infra
+level: Networking
+---
+
+The cloud console asks you for a *VPC CIDR block*, and suggests `10.0.0.0/16`. Then it wants subnets: `10.0.1.0/24`, `10.0.2.0/24`. You click next, because the defaults are probably fine, and hope you never have to understand them.
+
+Then one day two networks overlap and can't be connected, or a subnet runs out of addresses and new servers won't start. This part makes those numbers readable. It's the part many people skipped at university. It's less hard than it looked.
+
+**The short version:** an **IPv4 address** is 32 bits, written as four numbers from 0 to 255: `10.0.1.25`. A **subnet** is a range of addresses that sit together, written in **CIDR** notation: `10.0.1.0/24` means *the first 24 bits are fixed, the rest can be anything*, so 256 addresses from `10.0.1.0` to `10.0.1.255`. **Smaller number after the slash = bigger network**: `/16` is 65,536 addresses, `/24` is 256, `/32` is one. Some ranges are **private** (`10.x`, `172.16–31.x`, `192.168.x`) and can be used inside any network, but never appear on the public internet. A machine sends packets for its **own subnet directly**, and everything else to its **gateway**.
+
+---
+
+## What an address is
+
+An IPv4 address is just a 32-bit number. We write it as four bytes in decimal, separated by dots:
+
+```text
+10.0.1.25 in binary: 00001010 00000000 00000001 00011001
+```
+
+Each of the four numbers is one byte, 8 bits, so it goes from 0 to 255. There are about 4.3 billion possible addresses, which turned out to be too few for the world. That shortage explains a lot: private addresses, NAT, and IPv6.
+
+**IPv6** addresses are 128 bits, written like `2606:4700:4700::1111`. There are enough for every grain of sand. Clouds and phones use them more every year, but inside company networks, IPv4 is still what you'll see most. The ideas below work the same way for both.
+
+---
+
+## Network part and host part
+
+An address has two parts, like a phone number with an area code:
+
+```mermaid
+flowchart LR
+  A["10.0.1"] --- B[".25"]
+  A2["network part<br/>which street"] -.- A
+  B2["host part<br/>which house"] -.- B
+```
+
+The **network part** says which subnet. The **host part** says which machine in it. Where does one end and the other begin? That's what the **/number** says.
+
+---
+
+## CIDR: the slash
+
+`10.0.1.0/24` means: **the first 24 bits are the network**, the remaining 8 bits are for hosts.
+
+```text
+/24 mask in binary:  11111111 11111111 11111111 00000000
+10.0.1.25 in binary: 00001010 00000000 00000001 00011001
+                     \________ fixed: 10.0.1 _______/ \free/
+```
+
+8 free bits = 2⁸ = 256 addresses: `10.0.1.0` to `10.0.1.255`.
+
+The lab has a small calculator using Python's standard library. Its real output:
+
+```text
+10.0.0.0/16           65,536 addresses  10.0.0.0 - 10.0.255.255  mask 255.255.0.0
+10.0.1.0/24              256 addresses  10.0.1.0 - 10.0.1.255  mask 255.255.255.0
+10.0.1.0/28               16 addresses  10.0.1.0 - 10.0.1.15  mask 255.255.255.240
+0.0.0.0/0      4,294,967,296 addresses  0.0.0.0 - 255.255.255.255  mask 0.0.0.0
+```
+
+The cheat sheet you actually need:
+
+| CIDR | Addresses | Typical use |
+|---|---|---|
+| /32 | 1 | exactly one machine, e.g. *allow only my office IP* |
+| /28 | 16 | a tiny subnet |
+| /24 | 256 | a normal subnet: *10.0.1.x* |
+| /20 | 4,096 | a big subnet, e.g. for Kubernetes Pods |
+| /16 | 65,536 | a whole VPC: *10.0.x.x* |
+| /0 | all of them | *anywhere*, as in *0.0.0.0/0* |
+
+Two tricks:
+
+- **Each step of 1 doubles or halves.** /23 is twice a /24, /25 is half.
+- **/8, /16, /24 line up with the dots.** `10.0.0.0/16` = *anything starting 10.0*. `10.0.1.0/24` = *anything starting 10.0.1*.
+
+You'll also meet the old style, the **subnet mask**: `255.255.255.0` is the same as `/24`. It's the mask in decimal.
+
+And `0.0.0.0/0` appears in every firewall rule and route table: it means *every address*. A rule that allows `0.0.0.0/0` on port 22 allows the whole internet to try logging in.
+
+---
+
+## Splitting a network into subnets
+
+A cloud VPC is usually a /16, split into /24 subnets:
+
+```text
+split 10.0.0.0/16 into /24 subnets: 10.0.0.0/24, 10.0.1.0/24, 10.0.2.0/24, 10.0.3.0/24 ... 256 in all
+```
+
+```mermaid
+flowchart TB
+  V["VPC 10.0.0.0/16<br/>65,536 addresses"] --> A["10.0.1.0/24<br/>public subnet, zone A"]
+  V --> B["10.0.2.0/24<br/>public subnet, zone B"]
+  V --> C["10.0.11.0/24<br/>private subnet, zone A"]
+  V --> D["10.0.12.0/24<br/>private subnet, zone B"]
+```
+
+Why split at all? Because subnets are where you attach **rules**: this subnet can be reached from the internet, that one can't. More in [the VPC part](/blog/infra-vpc).
+
+Two things bite people:
+
+- **Clouds keep a few addresses per subnet.** AWS reserves 5 in each, so a /24 gives you 251, and a /28 only 11.
+- **Kubernetes eats addresses.** On EKS, by default every Pod gets a real address from the subnet. A /24 fills up fast. Plan big subnets for clusters.
+
+---
+
+## Private and public addresses
+
+Some ranges are set aside as **private**. Anyone can use them inside their own network, and routers on the public internet refuse to carry them:
+
+| Range | CIDR | Seen in |
+|---|---|---|
+| 10.0.0.0 – 10.255.255.255 | 10.0.0.0/8 | clouds, companies |
+| 172.16.0.0 – 172.31.255.255 | 172.16.0.0/12 | Docker's defaults |
+| 192.168.0.0 – 192.168.255.255 | 192.168.0.0/16 | home routers |
+| 127.0.0.0/8 | | this machine (loopback) |
+
+```text
+10.0.1.25     in 10.0.1.0/24? True   private? True
+10.0.2.25     in 10.0.1.0/24? False  private? True
+192.168.1.10  in 10.0.1.0/24? False  private? True
+8.8.8.8       in 10.0.1.0/24? False  private? False
+```
+
+Millions of homes use `192.168.1.x` at the same time. That's fine, because those addresses never leave the house. To reach the internet, the home router swaps them for its one public address: that's **NAT**, in [part 9](/blog/infra-nat-firewalls-proxies-load-balancers).
+
+**The overlap trap.** If your office uses `10.0.0.0/16` and the cloud VPC also uses `10.0.0.0/16`, you can't connect them with a VPN later: a machine wouldn't know which `10.0.1.5` you mean. Pick ranges that don't collide with anything you might want to connect to one day. It's the single most annoying mistake to fix afterwards.
+
+---
+
+## Neighbour or router? The experiment
+
+The lab makes two Docker networks, `10.10.1.0/24` and `10.10.2.0/24`, with containers `a1` and `a2` in the first and `b1` in the second:
+
+```mermaid
+flowchart LR
+  subgraph NA["10.10.1.0/24"]
+    a1["a1<br/>10.10.1.2"]
+    a2["a2<br/>10.10.1.3"]
+  end
+  R["router<br/>10.10.1.1 / 10.10.2.1"]
+  subgraph NB["10.10.2.0/24"]
+    b1["b1<br/>10.10.2.2"]
+  end
+  a1 --- a2
+  a1 --> R --> b1
+```
+
+What `a1` sees:
+
+```text
+$ a1: ip -4 addr show eth0
+eth0@if25        UP             10.10.1.2/24
+$ a1: ip route
+default via 10.10.1.1 dev eth0
+10.10.1.0/24 dev eth0 proto kernel scope link src 10.10.1.2
+```
+
+Its address is `10.10.1.2/24`, which tells it: *my neighbours are 10.10.1.anything*. Now `traceroute` to a neighbour and to the other network:
+
+```text
+$ a1: traceroute a2 (10.10.1.3, same subnet)
+ 1  10.10.1.3  0.005 ms
+$ a1: traceroute b1 (10.10.2.2, other subnet)
+ 1  10.10.1.1  0.027 ms
+ 2  10.10.2.2  0.003 ms
+```
+
+To `a2`: one hop, directly. To `b1`: first to the gateway `10.10.1.1`, then on. That's the decision every machine makes for every packet:
+
+```mermaid
+flowchart TB
+  P["Packet to X"] --> Q{"X inside my subnet?<br/>(compare the network bits)"}
+  Q -->|"yes"| D["Send straight to X"]
+  Q -->|"no"| G["Send to the gateway"]
+```
+
+(On Linux, Docker usually also *blocks* traffic between two separate networks with firewall rules. The Docker setup used for this lab routes it. Either way, the path is the same: through the router.)
+
+That's also the most common cause of *"I can't reach the database"* in the cloud: the app and the database are in different subnets, and somewhere on the way, a route or a rule is missing.
+
+---
+
+## Try it yourself
+
+```bash
+python3 subnets.py                # the calculator from the lab
+ipcalc 10.0.1.0/24                # if your system has it
+ifconfig | grep "inet "           # your addresses on macOS; ip -br addr on Linux
+```
+
+Exercises, with answers below:
+
+1. How many addresses in `10.0.0.0/20`?
+2. Is `10.0.17.5` inside `10.0.16.0/20`?
+3. Your VPC is `10.0.0.0/16`. Can you add a subnet `10.1.0.0/24` to it?
+
+<details>
+<summary>Answers</summary>
+
+1. 32 − 20 = 12 free bits, 2¹² = **4,096**.
+2. **Yes.** A /20 starting at 10.0.16.0 covers 16 blocks of 256: 10.0.16.0 to 10.0.31.255.
+3. **No.** `10.1.x.x` isn't inside `10.0.x.x`. A subnet must sit inside its VPC.
+
+</details>
+
+---
+
+## Remember
+
+- IPv4 = 32 bits = four numbers 0–255.
+- `/n` = the first *n* bits are the network. **Smaller n, bigger network.** /16 = 65,536, /24 = 256, /32 = one.
+- Private ranges: `10/8`, `172.16/12`, `192.168/16`. They never travel on the internet.
+- Same subnet: direct. Different subnet: via the gateway.
+- Pick ranges that won't overlap with anything you'll connect later.
+
+Next: once a packet reaches the right machine, how does it find the right **program**? [TCP, UDP and ports](/blog/infra-tcp-udp-and-ports).

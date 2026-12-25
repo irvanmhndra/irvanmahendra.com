@@ -1,0 +1,200 @@
+---
+title: "TCP, UDP and Ports: Watching a Handshake Packet by Packet"
+excerpt: "IP gets a packet to the right machine. TCP turns lost, jumbled packets into a reliable conversation; UDP doesn't bother. A real capture of SYN, SYN-ACK, ACK, a refused port, and why 'connection refused' and 'timed out' mean very different things."
+publishedAt: 2026-12-26T02:06:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "networking"]
+series: infra
+level: Networking
+---
+
+Two error messages that look alike:
+
+- `Connection refused`
+- `Connection timed out`
+
+Most people treat them the same: *"can't connect"*. They mean completely different things, and knowing which one you have tells you where to look. By the end of this part, you'll know why.
+
+**The short version:** IP delivers packets to a **machine**, with no promises. **TCP** builds a reliable **connection** on top: it starts with a **three-way handshake** (SYN, SYN-ACK, ACK), numbers every byte so it can put them back in order and resend what's lost, and ends with FIN. **UDP** just sends packets, with no connection, no order and no resending: less safe, faster, used for DNS, video calls and games. Both use **ports** to pick the program on the machine. A connection is identified by four things: **source address, source port, destination address, destination port**. *Connection refused* means the machine answered *"nobody's here"* (a **RST** packet). *Timed out* means **nobody answered at all**: a firewall dropped it, the machine is off, or the route is wrong.
+
+---
+
+## What IP doesn't promise
+
+From [part 4](/blog/infra-how-the-internet-works): packets can arrive late, out of order, twice, or never. For a web page or a bank transfer, that's unacceptable. Somebody has to fix it, and that somebody is **TCP**, running inside the operating system on both ends.
+
+```mermaid
+flowchart TB
+  A["Your app: 'send these 10,000 bytes'"] --> T["TCP: cut, number,<br/>resend the lost ones,<br/>reorder at the other end"]
+  T --> I["IP: deliver each packet,<br/>maybe"]
+  I --> T2["TCP on the server:<br/>'got bytes 1–10,000, in order'"]
+  T2 --> B["Server app reads<br/>10,000 bytes"]
+```
+
+Your app never sees packets. It sees a **stream** of bytes that arrive complete and in order, or an error.
+
+---
+
+## The handshake, captured
+
+The lab puts a web server and a client in two containers and records every packet with `tcpdump` while the client makes one request. Here's the real capture, slightly trimmed. `.3` is the client, `.2` is the server:
+
+```text
+client.34390 > server.80: Flags [S],  seq 875190961
+server.80 > client.34390: Flags [S.], seq 605229534, ack 875190962
+client.34390 > server.80: Flags [.],  ack 605229535
+client.34390 > server.80: Flags [P.], length 75: HTTP: GET /hostname HTTP/1.1
+server.80 > client.34390: Flags [.],  ack 875191037
+server.80 > client.34390: Flags [P.], length 183: HTTP: HTTP/1.1 200 OK
+client.34390 > server.80: Flags [.]
+server.80 > client.34390: Flags [P.], length 13: HTTP
+client.34390 > server.80: Flags [.]
+server.80 > client.34390: Flags [F.]
+client.34390 > server.80: Flags [F.]
+server.80 > client.34390: Flags [.]
+```
+
+The flags: **S** = SYN, **.** = ACK, **P** = push (data), **F** = FIN, **R** = reset. Drawn out:
+
+```mermaid
+sequenceDiagram
+  participant C as Client :34390
+  participant S as Server :80
+  C->>S: SYN (my numbers start at 875190961)
+  S->>C: SYN-ACK (mine start at 605229534, I expect yours +1)
+  C->>S: ACK
+  Note over C,S: connection open: one full round trip spent
+  C->>S: data: GET /hostname (75 bytes)
+  S->>C: ACK (got them)
+  S->>C: data: 200 OK + body
+  C->>S: ACK
+  S->>C: FIN (I'm done)
+  C->>S: FIN (me too)
+  S->>C: ACK
+```
+
+Three things to notice:
+
+1. **The handshake costs a full round trip before any data moves.** To a server 200 ms away, that's 200 ms of nothing. This is why connection reuse (*keep-alive*) and **connection pools** matter so much.
+2. **The numbers.** Each side picks a random starting number, and every byte after that is counted. The server's `ack 875191037` means *"I have everything up to byte 875191036, send the next one"*. If a packet is lost, the ack doesn't move, and the sender sends it again.
+3. **The client uses a random port**, 34390, picked by its operating system. Only the server's port, 80, is fixed. Those temporary client ports are called **ephemeral ports**.
+
+---
+
+## A connection has four numbers
+
+The server is on port 80. Thousands of clients connect to that same port at the same time. How does it keep them apart?
+
+```mermaid
+flowchart LR
+  C1["10.0.0.5 : 34390"] --> S["server 10.0.0.2 : 80"]
+  C2["10.0.0.5 : 34391"] --> S
+  C3["10.0.0.9 : 50122"] --> S
+```
+
+Every TCP connection is identified by **four** values: source IP, source port, destination IP, destination port. As long as one differs, it's a different connection. The same browser opening two tabs uses two different source ports.
+
+This four-tuple shows up later: load balancers use it to keep a connection on the same server, and NAT keeps a table of them.
+
+---
+
+## Refused versus timed out
+
+Now the two errors from the top. The lab tries port 81, where nothing listens:
+
+```text
+$ curl http://web:81/   (nobody listens on 81)
+error: Failed to connect to web port 81 after 0 ms: Could not connect to server
+```
+
+And the capture:
+
+```text
+client.35100 > server.81: Flags [S],  seq 1914375702
+server.81 > client.35100: Flags [R.], seq 0, ack 1914375703
+```
+
+The client knocked (SYN). The server's operating system answered immediately: **RST**, *"nobody here"*. That's **connection refused**: fast, and it proves a lot. The machine exists, the network path works, packets get through. Only the program is missing, or listening on another port, or on 127.0.0.1 ([part 3](/blog/infra-what-is-a-server)).
+
+**Timed out** is the opposite: the SYN went out, and **nothing came back**. The client waits, retries, and gives up after many seconds. You'll see this in [part 9](/blog/infra-nat-firewalls-proxies-load-balancers), when a firewall silently drops packets.
+
+```mermaid
+flowchart TB
+  E{"Which error?"} -->|"Connection refused<br/>(instant)"| R["The machine is reachable.<br/>Nothing listens on that port.<br/>Check: is the app running?<br/>Right port? Bound to 0.0.0.0?"]
+  E -->|"Timed out<br/>(after seconds)"| T["Nobody answered.<br/>Check: firewall or security group,<br/>routes, the address itself,<br/>is the machine up?"]
+  E -->|"Could not resolve host"| D["DNS: the name didn't<br/>become an address.<br/>See part 7."]
+```
+
+This one table settles a surprising number of production problems in minutes.
+
+---
+
+## UDP: just send it
+
+UDP has no handshake, no numbering, no resending. You send a packet; maybe it arrives. The lab sends `hello` over UDP to port 9999, where nobody listens:
+
+```text
+$ echo hello | nc -u -w1 web 9999   (UDP, nobody listens)
+nc exit code: 0
+```
+
+```text
+client.48061 > server.9999: UDP, length 6
+```
+
+One packet, no answer, and `nc` reports **success**. With UDP, the sender doesn't know whether anyone received anything.
+
+So why use it?
+
+| | TCP | UDP |
+|---|---|---|
+| connection setup | handshake, one round trip | none |
+| lost data | resent | lost |
+| order | guaranteed | not guaranteed |
+| good for | web, APIs, databases, files | DNS, video and voice calls, games, metrics |
+
+For a video call, a frame that arrives late is useless anyway: better to skip it than wait. For DNS, the question fits in one packet, and if no answer comes, just ask again. And newer protocols like **QUIC** (under HTTP/3) build their own reliability on top of UDP, to avoid TCP's extra round trips.
+
+---
+
+## Ports, once more
+
+From [part 3](/blog/infra-what-is-a-server): a port picks the program. TCP and UDP each have their own 65,535 ports, so TCP 53 and UDP 53 are different doors (DNS uses both).
+
+Where you'll see TCP-level things at work:
+
+- `lsof -nP -iTCP -sTCP:LISTEN` or `ss -tlnp`: who listens where.
+- `ss -tn` or `netstat -an`: every open connection, with all four numbers and its state (`ESTABLISHED`, `TIME_WAIT`, …).
+- `nc -vz host 5432`: *can I open a TCP connection to this port?* The quickest network test there is.
+
+A pile of connections in `TIME_WAIT` on a busy server is normal: it's a short pause after a connection closes, so late packets don't confuse the next one. Thousands in `CLOSE_WAIT` are not: it means your program got the other side's FIN and never closed its end. That's a bug in the app, usually a connection that's never closed.
+
+---
+
+## Try it yourself
+
+The full lab, `06-tcp-udp/run.sh`, needs only Docker. The quick version:
+
+```bash
+nc -vz example.com 443        # open a TCP connection, and close it
+nc -vz localhost 1            # almost certainly: refused
+nc -vz -w 3 10.255.255.1 80   # almost certainly: timed out (nobody's there)
+```
+
+And if you can run `tcpdump` (Linux, or inside a container), watch your own handshake:
+
+```bash
+sudo tcpdump -n -i any 'tcp port 443 and host example.com'
+```
+
+---
+
+## Remember
+
+- TCP = reliable, ordered stream. Handshake **SYN, SYN-ACK, ACK** costs a round trip.
+- UDP = single packets, no promises, no handshake.
+- A connection = **source IP:port + destination IP:port**.
+- **Refused** = reachable, nothing listening (RST). **Timed out** = no answer at all (firewall, route, machine down).
+- Reuse connections. The handshake is the expensive part.
+
+Next: how a name like `example.com` becomes an address. [DNS](/blog/infra-dns).

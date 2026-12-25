@@ -1,0 +1,230 @@
+---
+title: "DNS: How a Name Becomes an Address, From the Root Down"
+excerpt: "Every request starts with a DNS lookup, and 'it's always DNS' is a joke because it's true. Records, resolvers, a real walk from the root servers to example.com, TTLs and caching, and the small DNS server inside every Docker and Kubernetes network."
+publishedAt: 2026-12-26T02:07:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "networking"]
+series: infra
+level: Networking
+---
+
+There's a running joke among people who run systems:
+
+> It's not DNS. There's no way it's DNS. It was DNS.
+
+You change a domain to a new server and half your users still reach the old one. A service in Kubernetes can't find another service. A deploy works everywhere except one office. Very often, the answer is DNS. It's worth understanding properly.
+
+**The short version:** computers connect to **IP addresses**, people remember **names**. **DNS** (the Domain Name System) turns one into the other. It's a giant, shared **tree**: the **root** knows who runs `.com`, `.com` knows who runs `example.com`, and `example.com`'s own **name servers** know its addresses. Your machine asks a **resolver** (your provider's, or 1.1.1.1, or 8.8.8.8), which walks the tree for you and **caches** the answer for as long as its **TTL** says. **Records** have types: **A** (an IPv4 address), **AAAA** (IPv6), **CNAME** (*this name is an alias for that name*), **MX** (mail servers), **NS** (who's in charge of this name), **TXT** (notes, used for verification). Inside Docker and Kubernetes, a small DNS server turns **service names** into container addresses.
+
+---
+
+## Why names
+
+Without DNS, you'd type `172.66.147.243` to visit example.com. Worse: if example.com moved to another server, everyone would need the new number.
+
+A name adds a layer of **indirection**: you remember the name, and the name points wherever it needs to point today.
+
+```mermaid
+flowchart LR
+  U["You: example.com"] --> D["DNS"]
+  D --> I["172.66.147.243"]
+  I --> S["The server"]
+```
+
+That indirection is also how many deploys work: you start a new server, then **move the name** to it.
+
+---
+
+## Record types
+
+The lab asks for a few record types. The real answers:
+
+```text
+$ dig +short example.com A
+104.20.23.154
+172.66.147.243
+$ dig +short www.github.com CNAME
+github.com.
+$ dig +short gmail.com MX
+5 gmail-smtp-in.l.google.com.
+10 alt1.gmail-smtp-in.l.google.com.
+20 alt2.gmail-smtp-in.l.google.com.
+$ dig +short example.com NS
+hera.ns.cloudflare.com.
+elliott.ns.cloudflare.com.
+```
+
+| Type | Means | Example above |
+|---|---|---|
+| **A** | name → IPv4 address | example.com has two addresses; clients pick one |
+| **AAAA** | name → IPv6 address | |
+| **CNAME** | this name is another name for that name | www.github.com → github.com |
+| **MX** | mail for this domain goes to these servers (lowest number first) | Gmail has a main and backups |
+| **NS** | these servers are in charge of this name | example.com is run by Cloudflare's name servers |
+| **TXT** | free text | used to prove you own a domain, and for email security |
+
+**CNAME** deserves a second look, because the cloud uses it everywhere. A load balancer on AWS gets a long name like `my-lb-123.ap-southeast-1.elb.amazonaws.com`, and its addresses change over time. You don't copy its addresses into your DNS. You point your name at its name:
+
+```mermaid
+flowchart LR
+  A["api.myshop.id"] -->|"CNAME"| B["my-lb-123.ap-southeast-1<br/>.elb.amazonaws.com"]
+  B -->|"A"| C["13.x.x.x"]
+  B -->|"A"| D["52.x.x.x"]
+```
+
+Now AWS can change the addresses whenever it likes, and your name follows.
+
+---
+
+## The tree
+
+Names are read **right to left**. `api.myshop.id.` is really `api` under `myshop` under `id` under the root (that invisible last dot).
+
+```mermaid
+flowchart TB
+  R["root: ."] --> COM[".com"]
+  R --> ID[".id"]
+  R --> ORG[".org"]
+  COM --> EX["example.com"]
+  COM --> GH["github.com"]
+  ID --> MS["myshop.id"]
+  MS --> API["api.myshop.id"]
+  MS --> WWW["www.myshop.id"]
+```
+
+Nobody has the whole tree. Each level only knows who's in charge of the level below. That's what makes DNS work at the size of the internet.
+
+---
+
+## Walking the tree, for real
+
+`dig +trace` asks every level itself, starting at the root. The real output, trimmed to one line per level:
+
+```text
+$ dig +trace +nodnssec example.com   (from the root down)
+. 4502 NS a.root-servers.net.
+   ^ from 0.250.250.200#53(0.250.250.200)
+com. 172800 NS a.gtld-servers.net.
+   ^ from 192.203.230.10#53(e.root-servers.net)
+example.com. 172800 NS hera.ns.cloudflare.com.
+   ^ from 192.43.172.30#53(i.gtld-servers.net)
+example.com. 300 A 172.66.147.243
+   ^ from 173.245.58.162#53(hera.ns.cloudflare.com)
+```
+
+```mermaid
+sequenceDiagram
+  participant R as Resolver
+  participant Root as Root server
+  participant TLD as .com server
+  participant NS as Cloudflare's name server
+  R->>Root: where is example.com?
+  Root-->>R: ask the .com servers (a.gtld-servers.net …)
+  R->>TLD: where is example.com?
+  TLD-->>R: ask hera.ns.cloudflare.com
+  R->>NS: where is example.com?
+  NS-->>R: 172.66.147.243, valid for 300 seconds
+```
+
+Four questions, to four different organisations: the root servers, Verisign (which runs `.com`), and Cloudflare. The answer comes from the domain's own name servers, the **authoritative** ones.
+
+The **NS** step is where *"pointing a domain"* happens. When you buy a domain and set its name servers to Cloudflare or Route 53, you're asking `.com` (or `.id`) to say *"ask them"*.
+
+---
+
+## Resolvers and caching
+
+Your laptop doesn't walk the tree itself. It asks a **resolver**, which does the walk and remembers:
+
+```mermaid
+flowchart LR
+  L["Laptop<br/>(small cache)"] --> RS["Resolver: ISP, 1.1.1.1, 8.8.8.8<br/>(big cache)"]
+  RS --> Root["root"]
+  RS --> TLD[".com"]
+  RS --> Auth["example.com's<br/>name servers"]
+```
+
+Every answer comes with a **TTL** (time to live), in seconds:
+
+```text
+$ dig +noall +answer example.com A   (the second column is the TTL in seconds)
+example.com.		27	IN	A	104.20.23.154
+```
+
+The owner set 300 seconds. This answer came from a cache that already had it, with 27 seconds left. Until then, the resolver won't ask again.
+
+That's the reason behind *"DNS takes time to propagate"*. Nothing propagates. Caches around the world simply keep the old answer **until its TTL runs out**. If the TTL was one day, some users see the old server for a day.
+
+**The practical trick:** before moving a domain to a new server, **lower the TTL** (to 60 seconds, say) a day ahead. Move it. Raise it again later.
+
+Caches also exist in places you don't expect: the operating system, the browser, the language runtime (some Java setups cache forever by default), and connection pools that keep talking to an old address. When *"the DNS is right but the app still goes to the old server"*, look there.
+
+---
+
+## DNS inside Docker and Kubernetes
+
+Inside a Docker network, containers find each other **by name**. The lab:
+
+```text
+$ cat /etc/resolv.conf
+nameserver 127.0.0.11
+$ dig +short api
+192.168.148.2
+$ dig +short nothing-here
+(empty: no such name)
+```
+
+`/etc/resolv.conf` is the file that tells a Linux machine which resolver to ask. In a Docker network, it points to `127.0.0.11`: a small DNS server built into Docker, which knows every container in that network by name. That's why, in Compose, your app can connect to `postgres:5432` instead of an address.
+
+Kubernetes does the same with a cluster DNS server (**CoreDNS**). A Service called `api` in the namespace `shop` gets the name:
+
+```text
+api.shop.svc.cluster.local
+```
+
+Inside the same namespace, `api` alone is enough. More in [part 23](/blog/infra-kubernetes-networking).
+
+```mermaid
+flowchart LR
+  P["Pod: connect to 'api'"] --> C["CoreDNS"]
+  C -->|"api.shop.svc.cluster.local<br/>= 10.96.12.7"| P
+  P --> S["Service api<br/>10.96.12.7"]
+```
+
+---
+
+## When DNS breaks
+
+| You see | Likely | Check |
+|---|---|---|
+| `Could not resolve host`, `NXDOMAIN`, `no such host` | the name doesn't exist, or a typo | `dig name` |
+| some users get the old server | caches still hold the old answer | the TTL; `dig @1.1.1.1 name` vs `dig @8.8.8.8 name` |
+| works by IP, not by name | DNS, not the network | `dig`, `/etc/resolv.conf` |
+| slow first request, fast after | slow resolver | `dig` shows `Query time` |
+| a Pod can't reach `api` | wrong namespace, or a typo in the Service name | `nslookup api.<namespace>` from inside the Pod |
+
+---
+
+## Try it yourself
+
+```bash
+dig example.com               # full answer, with TTL and query time
+dig +short example.com MX
+dig +trace example.com        # walk the tree yourself
+dig @1.1.1.1 example.com      # ask a specific resolver
+cat /etc/resolv.conf          # which resolver this machine uses (Linux)
+```
+
+On Windows, `nslookup example.com` does a simpler version.
+
+---
+
+## Remember
+
+- DNS turns **names into addresses**, through a tree: root → `.com` → the domain's own name servers.
+- **A** = IPv4, **AAAA** = IPv6, **CNAME** = alias, **MX** = mail, **NS** = who's in charge.
+- Resolvers **cache** answers for their **TTL**. "Propagation" is just caches expiring. Lower the TTL before a move.
+- Docker and Kubernetes run their own DNS, so services find each other **by name**.
+- If something works by IP and not by name, it's DNS.
+
+Next: what travels inside those connections. [HTTP and TLS](/blog/infra-http-and-tls).

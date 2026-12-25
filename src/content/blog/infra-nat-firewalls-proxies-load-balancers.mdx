@@ -1,0 +1,250 @@
+---
+title: "NAT, Firewalls, Proxies and Load Balancers: The Boxes in the Middle"
+excerpt: "Between a user and your app sit machines that rewrite addresses, drop packets, and spread traffic. Built for real with containers: a router doing NAT, a firewall that rejects versus one that drops, and nginx balancing three copies of an app when one dies."
+publishedAt: 2026-12-26T02:09:00Z
+readingTime: 7
+tags: ["infrastructure", "devops", "learning", "networking"]
+series: infra
+level: Networking
+---
+
+Almost no request goes straight from a user to your app. On the way, something changes its addresses, something decides whether it's allowed, and something picks which copy of your app gets it. These boxes are where most of the confusing names in the cloud come from: NAT gateway, security group, ALB, NLB, Ingress, reverse proxy.
+
+The good news: there are only four ideas. We'll build each one with containers.
+
+**The short version:** **NAT** (network address translation) rewrites addresses so many private machines can share one public address; it also means outsiders **can't start** connections to them. A **firewall** decides which packets may pass, by address, port and direction; it can **REJECT** (answer *no*, instantly) or **DROP** (say nothing, so the client waits and times out). A **reverse proxy** receives requests on behalf of your app and passes them on, adding TLS, caching or routing by path. A **load balancer** is a reverse proxy with many copies behind it: it spreads requests and stops sending to copies that fail. **Layer 4** balancers look at addresses and ports; **layer 7** balancers read the HTTP request.
+
+---
+
+## The picture
+
+```mermaid
+flowchart TB
+  U["User"] --> FW["Firewall<br/>may it enter?"]
+  FW --> LB["Load balancer<br/>which copy?"]
+  subgraph Private network
+    LB --> A1["App 1"]
+    LB --> A2["App 2"]
+    A1 --> NAT["NAT<br/>to reach the internet"]
+    A2 --> NAT
+  end
+  NAT --> API["External API"]
+```
+
+Requests come **in** through the firewall and load balancer. When the app calls something **out** on the internet, a payment API say, it goes through NAT. Keep that in/out distinction: it explains why a cloud has *both* a load balancer and a *NAT gateway*.
+
+---
+
+## NAT: many private machines, one public address
+
+From [part 5](/blog/infra-ip-addresses-and-subnets): private addresses like `10.x` never travel on the internet. So how does a machine at `10.20.1.5` download anything?
+
+A router in between **rewrites** the source address on the way out, and remembers it did, so it can rewrite the reply on the way back.
+
+The lab builds exactly that: a client on a private network `10.20.1.0/24`, a server on another network `10.20.2.0/24`, and a router container on both. The server records the address each connection comes from:
+
+```text
+$ client (10.20.1.5) connects to server (10.20.2.10), no NAT:
+  server sees: 10.20.1.5.39433 > 10.20.2.10.80
+$ router: iptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE
+  server sees: 10.20.2.254.32985 > 10.20.2.10.80
+```
+
+Before the rule, the server sees the client's private address. After one line of `iptables` (Linux's built-in firewall and NAT tool), it sees **the router's** address. The client is hidden behind it.
+
+```mermaid
+sequenceDiagram
+  participant C as Client 10.20.1.5
+  participant R as Router (NAT)
+  participant S as Server 10.20.2.10
+  C->>R: from 10.20.1.5:39433 to 10.20.2.10:80
+  Note over R: rewrite source,<br/>remember the pair in its table
+  R->>S: from 10.20.2.254:32985 to 10.20.2.10:80
+  S->>R: reply to 10.20.2.254:32985
+  Note over R: look up the table,<br/>rewrite back
+  R->>C: reply to 10.20.1.5:39433
+```
+
+The router keeps a **connection table**: *"port 32985 on my side belongs to 10.20.1.5:39433"*. That's the four numbers from [part 6](/blog/infra-tcp-udp-and-ports) again.
+
+### NAT is a one-way door
+
+A server on the outside can't start a connection to `10.20.1.5`: that address means nothing out there, and the router has no table entry for a connection nobody inside started. So NAT gives you a side effect: **machines behind it can go out, but nobody can come in.**
+
+That's exactly what you want for app servers and databases, and it's what a cloud **NAT gateway** is: a managed NAT router for your private subnets ([part 17](/blog/infra-vpc)). Your home Wi-Fi router does the same thing for your laptop and phone.
+
+Your Docker containers use NAT too: when a container reaches the internet, Docker rewrites its `172.17.x.x` address to your machine's. And `-p 8080:80` is NAT in the other direction, called **port forwarding**: *traffic arriving at port 8080 here, rewrite and send to the container's port 80.*
+
+---
+
+## Firewalls: allow, reject, drop
+
+A **firewall** checks each packet against a list of rules: source address, destination port, direction, and decides. On Linux, that's `iptables` or its successor `nftables`. In the cloud, it's **security groups** and **network ACLs**.
+
+The lab runs a web server, then adds rules on it:
+
+```text
+$ no rules
+  http 200 after 0.025558s
+$ iptables -A INPUT -p tcp --dport 80 -j REJECT
+  http 000 after 0.001847s Failed to connect to web port 80 after 1 ms: Could not connect to server
+$ iptables -A INPUT -p tcp --dport 80 -j DROP
+  http 000 after 5.003297s Connection timed out after 5003 milliseconds
+```
+
+Same port, same server, two kinds of "no":
+
+```mermaid
+flowchart TB
+  S["SYN arrives at port 80"] --> F{"Firewall rule"}
+  F -->|"ACCEPT"| A["Passes to the app"]
+  F -->|"REJECT"| R["Answers RST: 'no'<br/>client fails in 2 ms:<br/>Connection refused"]
+  F -->|"DROP"| D["Throws it away silently<br/>client waits…<br/>Connection timed out"]
+```
+
+Now [the refused versus timed out table](/blog/infra-tcp-udp-and-ports) makes even more sense. **A timeout almost always means something dropped your packets.** In the cloud, nine times out of ten that's a **security group** that doesn't allow the port. Cloud firewalls drop; they don't reject.
+
+Two more words:
+
+- **Stateful** firewalls (security groups, iptables with connection tracking) remember connections: if you allowed a request **out**, the reply is allowed **in** automatically.
+- **Stateless** firewalls (AWS network ACLs) check every packet on its own, so you need rules for both directions, including the random ephemeral ports replies come back on. That's why people find ACLs confusing, and why most teams leave them open and use security groups.
+
+---
+
+## Proxies
+
+A **proxy** is a program that receives a connection and makes another one on your behalf.
+
+```mermaid
+flowchart LR
+  subgraph "Forward proxy (for clients)"
+    C1["Office laptops"] --> FP["Proxy"] --> I["Internet"]
+  end
+```
+
+```mermaid
+flowchart LR
+  subgraph "Reverse proxy (for servers)"
+    U["Internet"] --> RP["nginx"] --> A["Your app"]
+  end
+```
+
+- A **forward proxy** sits in front of **clients**: companies use them to filter or log outgoing traffic.
+- A **reverse proxy** sits in front of **servers**. That's the one you'll work with. nginx, Caddy, HAProxy, Envoy, Traefik and every cloud load balancer are reverse proxies.
+
+A reverse proxy is the natural place to do things once, for every app behind it:
+
+- **TLS termination** ([part 8](/blog/infra-http-and-tls)): one place holds the certificates.
+- **Routing**: `/api` to the API, everything else to the frontend; `shop.example.id` to one app, `blog.example.id` to another.
+- **Limits**: maximum body size, timeouts, rate limits.
+- **Compression and caching** of static files.
+- Adding `X-Forwarded-For` so the app knows the real client.
+
+---
+
+## Load balancers
+
+A **load balancer** is a reverse proxy with several copies of the app behind it. The lab puts nginx in front of three tiny web servers, each answering with its own name:
+
+```nginx
+upstream app {
+  server app1:80;
+  server app2:80;
+  server app3:80;
+}
+server {
+  listen 80;
+  location / { proxy_pass http://app; }
+}
+```
+
+Six requests:
+
+```text
+$ for i in 1..6: curl localhost:8404/hostname
+  app1
+  app2
+  app3
+  app1
+  app2
+  app3
+```
+
+Each copy in turn: that's **round robin**. Then the lab stops `app2`, and sends six more:
+
+```text
+$ docker stop app2; again
+  app1
+  app3
+  app3
+  app1
+  app3
+  app1
+```
+
+No errors. nginx tried app2, couldn't connect, retried the request on another copy, and stopped sending to app2 for a while.
+
+```mermaid
+flowchart LR
+  U["Requests"] --> LB["Load balancer"]
+  LB --> A1["app1 ✓"]
+  LB -. "connect failed:<br/>skip for a while" .-> A2["app2 ✗"]
+  LB --> A3["app3 ✓"]
+```
+
+That's **passive** health checking: noticing failures on real requests. Cloud load balancers and Kubernetes also do **active** health checks: every few seconds they call something like `/health` on each copy, and take a copy out after a few failures. Your app's health endpoint is how it tells the world it's ready.
+
+Strategies you'll see in settings:
+
+| Strategy | Picks | Good when |
+|---|---|---|
+| round robin | the next one in turn | requests are similar |
+| least connections | the one with fewest open requests | some requests are slow |
+| hash on client IP or a cookie (*sticky sessions*) | the same copy for the same user | sessions live in the app's memory (better to avoid) |
+
+### Layer 4 and layer 7
+
+From [part 4](/blog/infra-how-the-internet-works):
+
+```mermaid
+flowchart TB
+  subgraph L4["Layer 4 (AWS NLB, kube-proxy)"]
+    A["sees: IP and port<br/>forwards whole TCP connections<br/>very fast, any protocol"]
+  end
+  subgraph L7["Layer 7 (nginx, AWS ALB, Ingress)"]
+    B["sees: HTTP: host, path, headers<br/>routes /api and /web separately<br/>terminates TLS, retries"]
+  end
+```
+
+- A **layer 4** balancer moves TCP connections without reading them. It works for anything: Postgres, Redis, gRPC, game servers.
+- A **layer 7** balancer reads each HTTP request. It can route by path or host, add headers, and retry a failed request on another copy, like nginx did above.
+
+On AWS that's the difference between an **NLB** (network load balancer, layer 4) and an **ALB** (application load balancer, layer 7). In Kubernetes, a **Service** is layer 4 and an **Ingress** is layer 7. Same ideas, new names.
+
+---
+
+## Try it yourself
+
+All three labs need only Docker: `09-nat-lb/nat.sh`, `firewall.sh` and `lb.sh`. The load balancer one, by hand:
+
+```bash
+docker network create lb
+for i in 1 2 3; do docker run -d --rm --name app$i --hostname app$i --network lb busybox httpd -f -p 80 -h /etc; done
+docker run -d --rm --name lb --network lb -p 8404:80 -v $PWD/nginx.conf:/etc/nginx/nginx.conf:ro nginx:alpine
+for i in 1 2 3 4 5 6; do curl -s localhost:8404/hostname; done
+docker stop app2      # and again
+```
+
+Clean up with `docker rm -f lb app1 app3; docker network rm lb`.
+
+---
+
+## Remember
+
+- **NAT** rewrites addresses so private machines can go out. Nobody can come in uninvited. A cloud NAT gateway is that, managed.
+- Firewalls **REJECT** (instant *refused*) or **DROP** (slow *timed out*). Cloud security groups drop.
+- A **reverse proxy** stands in front of your app: TLS, routing, limits.
+- A **load balancer** spreads requests and skips failed copies. **Health checks** decide who's healthy.
+- **Layer 4** = connections (NLB, Kubernetes Service). **Layer 7** = HTTP requests (ALB, nginx, Ingress).
+
+Next: everything from this stage in one story. [What happens when you type a URL](/blog/infra-what-happens-when-you-type-a-url).
