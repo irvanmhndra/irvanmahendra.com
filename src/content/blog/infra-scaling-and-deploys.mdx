@@ -1,0 +1,235 @@
+---
+title: "Scaling and Safe Deploys: Autoscaling, Zero Downtime, Blue-Green and Canary"
+excerpt: "More Pods when it's busy, more nodes when Pods don't fit, and new versions that don't drop requests. A real autoscaler going from 2 to 10 Pods under load, a measurement of failed requests during rollouts with and without graceful settings, and the deploy strategies teams use."
+publishedAt: 2026-12-26T02:29:00Z
+readingTime: 7
+tags: ["infrastructure", "devops", "learning", "kubernetes"]
+series: infra
+level: Operating it
+---
+
+Two things change in production all the time: **how much traffic** you get, and **which version** you run. Both mean adding and removing Pods, and both can quietly drop requests if you get the details wrong.
+
+This part measures both on the lab cluster.
+
+**The short version:** the **Horizontal Pod Autoscaler (HPA)** changes a Deployment's replica count to keep a metric (usually CPU as a share of the request) near a target. When Pods don't fit on the nodes, a **node autoscaler** (Cluster Autoscaler or Karpenter) adds machines. For deploys, a rolling update is safe only with three things: a **readiness probe** (no traffic until ready), **`maxUnavailable: 0`** (never fewer ready Pods than asked), and **graceful shutdown**: a short **preStop** pause so every node stops routing to the Pod before it stops, then the app finishing in-flight requests on SIGTERM. In the lab, a plain rolling update failed 14 to 32 requests each time; with those settings, 3 to 7, the same as the background noise with no deploy at all. **Blue-green** switches all traffic at once to a full new copy; **canary** sends a small share first and widens it if the metrics stay good.
+
+---
+
+## Two kinds of scaling
+
+```mermaid
+flowchart TB
+  L["Traffic grows"] --> H["HPA: CPU above target<br/>→ more Pods"]
+  H --> F{"Do the new Pods<br/>fit on the nodes?"}
+  F -->|"yes"| R["Running"]
+  F -->|"no: Pending"| N["Node autoscaler<br/>(Cluster Autoscaler, Karpenter)<br/>→ a new machine"]
+  N --> R
+```
+
+- **Pods**: the HPA, built in.
+- **Nodes**: an add-on that watches for Pods stuck **Pending** because no node has room ([part 25](/blog/infra-control-plane)), and adds machines; it also removes nodes that are nearly empty. On EKS, **Karpenter** is common: it picks the instance type to fit what's waiting.
+
+There's also **vertical** scaling (bigger requests per Pod: the Vertical Pod Autoscaler suggests them) and **event-driven** scaling (**KEDA**: scale on a queue's length, down to zero).
+
+---
+
+## The HPA, under real load
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: app
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: app }
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 50 }
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 30   # default is 300; shortened for the lab
+```
+
+*"Keep average CPU at 50% of what each Pod requests, with 2 to 10 Pods."* The lab gives each Pod a request of 200m CPU, then runs 8 loops calling `/work` (200 ms of CPU each) for 150 seconds:
+
+```text
+02:04:23 start: 8 loops of /work + 1 s rest, for 150 s (each Pod requests 200m CPU)
+02:04:38 cpu 0% of request, replicas 2 (wants 2)
+02:04:53 cpu 212% of request, replicas 2 (wants 6)
+02:05:08 cpu 275% of request, replicas 6 (wants 10)
+02:05:23 cpu 124% of request, replicas 10 (wants 10)
+02:05:38 cpu 70% of request, replicas 10 (wants 10)
+02:05:53 cpu 58% of request, replicas 10 (wants 10)
+...
+02:07:08 cpu 61% of request, replicas 10 (wants 10)
+02:07:23 cpu 28% of request, replicas 10 (wants 10)
+02:07:39 cpu 3% of request, replicas 10 (wants 6)
+02:07:39 load stopped
+02:08:09 cpu 0% of request, replicas 2 (wants 2)
+```
+
+Read it as the loop it is:
+
+```mermaid
+flowchart LR
+  M["Every 15 s: read CPU<br/>from metrics-server"] --> C["desired = current ×<br/>(actual ÷ target)<br/>2 × 212/50 ≈ 8.5"]
+  C --> S["Scale, within limits:<br/>at most double per step,<br/>min 2, max 10"]
+  S --> M
+```
+
+- At 212%, the formula wants about 8 Pods; the HPA's default step limit allowed 6 first, then the maximum of 10.
+- With 10 Pods, CPU settled at about 60%: above the target, but at the maximum.
+- When the load stopped, it waited for the stabilization window, then returned to 2.
+
+Things this makes clear:
+
+- **The HPA works from requests.** "50%" means half of the 200m each Pod asked for. Wrong requests make autoscaling wrong.
+- **It's not instant**: 15 s to notice, then Pods start, then they must be ready. A sudden spike needs some spare capacity already running.
+- **Scale-down is slow on purpose** (5 minutes by default), so a short dip doesn't throw away Pods you need again a minute later.
+- An earlier run, with only 50m requested per Pod and no rest between calls, sat at its maximum (8 then) the whole time, at about 1400% of request. An autoscaler stuck at its maximum is a capacity alert.
+
+---
+
+## Zero-downtime rollouts
+
+[Part 22](/blog/infra-pods-deployments-services) showed a rolling update. Here's the question that matters in production: **does any request fail while it runs?**
+
+The lab sends requests non-stop for 30 seconds while rolling 4 Pods from v1 to v2, three times with each setup:
+
+| Run | Plain Deployment | With graceful settings |
+|---|---|---|
+| 1 | 14 failed of 31,797 | 7 failed of 24,410 |
+| 2 | 32 failed of 19,199 | 3 failed of 34,768 |
+| 3 | 26 failed of 16,983 | 6 failed of 28,130 |
+| no deploy at all (noise) | | 3, then 0 |
+
+The plain runs' failures were mostly `Connection refused`; the graceful runs had none of those, only a few timeouts, at the same level as running with **no deploy at all** (the lab's busybox client on a laptop cluster loses a couple of requests on its own). So the graceful settings removed the deploy's failures; what's left is the lab, not the rollout.
+
+### Why requests fail during a rollout
+
+```mermaid
+sequenceDiagram
+  participant API as Control plane
+  participant KP as kube-proxy (every node)
+  participant P as Old Pod
+  API->>P: delete: send SIGTERM
+  API->>KP: remove Pod from the Service
+  Note over P: app stops listening at once
+  Note over KP: some nodes haven't updated<br/>their rules yet (a second or so)
+  KP->>P: new connection → refused ✗
+```
+
+Two things happen **at the same time** when a Pod is deleted: the container gets SIGTERM, and the Pod is removed from the Service's endpoints. But the endpoints change must travel to kube-proxy on **every** node ([part 23](/blog/infra-kubernetes-networking)), and ingress controllers and cloud load balancers have their own delay. If the app stops listening immediately, connections arriving in that gap are refused.
+
+### The fix
+
+```yaml
+spec:
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }   # add one new, then remove one old
+  template:
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: app
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sleep", "5"] }   # keep serving while routes update
+```
+
+```mermaid
+sequenceDiagram
+  participant API as Control plane
+  participant KP as kube-proxy (every node)
+  participant P as Old Pod
+  API->>P: delete: run preStop (sleep 5)
+  API->>KP: remove Pod from the Service
+  Note over P: still serving during the sleep
+  KP-->>KP: all nodes updated (~1 s)
+  Note over P: no new connections arrive
+  API->>P: SIGTERM after preStop
+  P->>P: finish in-flight requests, exit
+```
+
+Each part has a job:
+
+- **readiness probe**: new Pods get traffic only once they can serve it;
+- **`maxUnavailable: 0`**: capacity never drops during the rollout;
+- **preStop sleep**: the Pod keeps serving for a few seconds while everyone stops sending to it;
+- **graceful shutdown in the app**: on SIGTERM, stop accepting, finish what's running, then exit ([part 11](/blog/infra-a-real-linux-server)). The series' app also marks itself not-ready on SIGTERM;
+- **terminationGracePeriodSeconds**: the total time allowed (preStop + shutdown) before Kubernetes sends SIGKILL. It must be longer than your slowest request.
+
+Add a **PodDisruptionBudget** (*"never fewer than 2 ready during voluntary disruptions"*) so node upgrades and autoscaler scale-downs don't take out too many Pods at once.
+
+---
+
+## Deploy strategies
+
+A rolling update replaces Pods a few at a time; old and new **run side by side** for a while. That's fine for most changes, but you need to be sure v1 and v2 can coexist: both versions must work with the database schema during the rollout ([migrate first, then deploy](/blog/infra-ci-cd)). Two other strategies give more control:
+
+### Blue-green
+
+```mermaid
+flowchart TB
+  U["Users"] --> R["Router / Service selector"]
+  R -->|"100%"| B["Blue: v1<br/>(all Pods)"]
+  R -.->|"0%, being tested"| G["Green: v2<br/>(all Pods)"]
+```
+
+Run a **complete** copy of the new version next to the old one. Test it. Then switch **all** traffic at once (in Kubernetes: change the Service's selector from `version: blue` to `version: green`). Roll back = switch back, instantly. Cost: double the capacity during the deploy.
+
+### Canary
+
+```mermaid
+flowchart TB
+  U["Users"] --> R["Router<br/>(Ingress, Gateway,<br/>service mesh)"]
+  R -->|"95%"| S["Stable: v1"]
+  R -->|"5%"| C["Canary: v2"]
+  C --> M{"Error rate and latency<br/>as good as v1?"}
+  M -->|"yes"| W["25% → 50% → 100%"]
+  M -->|"no"| B["Send 0% to v2: rolled back,<br/>only 5% were affected"]
+```
+
+Send a **small share** of real traffic to the new version, compare its metrics with the old one ([part 28](/blog/infra-observability)), and widen step by step. A bad version hurts 5% of users for a few minutes instead of everyone. Tools such as **Argo Rollouts** and **Flagger** automate the steps and the comparison; the traffic split itself needs a router that can do weights (Gateway API, Traefik, a service mesh, [part 32](/blog/infra-service-mesh)).
+
+| | Rolling | Blue-green | Canary |
+|---|---|---|---|
+| Extra capacity | a little | double | a little |
+| Old and new at once | yes | no (switch) | yes, on purpose |
+| Users hit by a bad version | gradually, all | all, until switched back | a small share |
+| Rollback | another rollout | instant switch | set weight to 0 |
+| Needs | built in | two Deployments + a switch | weighted routing + metrics |
+
+**Feature flags** are the other half: deploy code switched off, then turn it on for some users in the app. Deploying and releasing become separate decisions.
+
+---
+
+## Try it yourself
+
+The labs: `k8s/29/hpa.sh` (autoscaling) and `k8s/29/rollout.sh` (failed requests during rollouts). The shape of the rollout test, if you want to try it on your own app:
+
+```bash
+# terminal 1: requests non-stop, count failures
+while true; do curl -s -o /dev/null -w "%{http_code}\n" http://app.localtest.me:8480/; done | sort | uniq -c
+# terminal 2
+kubectl set image deploy/app app=infra-app:v2 && kubectl rollout status deploy/app
+```
+
+---
+
+## Remember
+
+- **HPA**: replicas from a metric vs target, based on **requests**; not instant; slow to scale down on purpose.
+- **Node autoscaler** (Karpenter, Cluster Autoscaler) adds machines when Pods are **Pending**.
+- Zero downtime needs **readiness**, **`maxUnavailable: 0`**, a **preStop pause**, and **graceful shutdown**. Measured here: from 14–32 failures to noise level.
+- **Blue-green**: full copy, instant switch. **Canary**: small share first, widen if metrics hold.
+- Old and new versions run together during most deploys: keep them compatible.
+
+Next: who may do what, and how to limit the damage when something is compromised. [Security](/blog/infra-security).

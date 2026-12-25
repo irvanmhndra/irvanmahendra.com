@@ -1,0 +1,242 @@
+---
+title: "Security: Least Privilege, From the Cloud Account to the Container"
+excerpt: "Security in infrastructure is mostly one idea applied at every layer: give each person and program only what it needs, so one mistake or one stolen key can't reach everything. RBAC, non-root containers, network policies, secrets, image scanning and cloud identities, with each tested on a real cluster."
+publishedAt: 2026-12-26T02:30:00Z
+readingTime: 7
+tags: ["infrastructure", "devops", "learning", "kubernetes", "security"]
+series: infra
+level: Operating it
+---
+
+Most infrastructure breaches aren't clever. A key was committed to Git. A dashboard was left open to the internet. A container ran as root with every permission, so one bug in the app became control of the node. A CI token could delete production.
+
+You can't make every layer perfect. You **can** make sure that when one layer fails, the damage stops there.
+
+**The short version:** the principle is **least privilege**: every person, program and machine gets only the access it needs, and nothing more. In Kubernetes, that means **RBAC** (Roles that list exactly which actions on which objects, bound to users or ServiceAccounts), containers that run **as non-root** with a **read-only filesystem** and **no extra Linux capabilities**, **NetworkPolicies** so Pods can reach only what they need, **Secrets** kept out of Git and readable only by those who need them, **scanned, pinned images** from trusted registries, and, on AWS, **an IAM role per workload** (Pod Identity / IRSA) instead of shared keys. Layer them, so an attacker has to beat several things, not one. That idea is called **defense in depth**.
+
+---
+
+## Layers
+
+```mermaid
+flowchart TB
+  A["Cloud account<br/>IAM users and roles, MFA,<br/>no long-lived keys"] --> N["Network<br/>private subnets, security groups,<br/>only the load balancer public"]
+  N --> C["Cluster<br/>API access, RBAC,<br/>admission policies"]
+  C --> W["Workload<br/>non-root, read-only, no caps,<br/>network policies"]
+  W --> I["Image and code<br/>scanned, pinned,<br/>dependencies updated"]
+  I --> D["Data<br/>secrets in a store,<br/>encryption, backups"]
+```
+
+The question at each layer is the same: *"if this is compromised, what can it reach?"* Let's go through the ones you can try on a cluster.
+
+---
+
+## RBAC: who may do what
+
+Every request to the API server is checked ([part 25](/blog/infra-control-plane)): **who** (a user, or a **ServiceAccount**, the identity of a program in the cluster), **which verb** (get, list, create, delete…), **which resource** (pods, secrets, deployments…), **in which namespace**.
+
+```mermaid
+flowchart LR
+  SA["ServiceAccount 'reader'<br/>(who)"] --- RB["RoleBinding<br/>(connects them)"] --- R["Role 'pod-reader'<br/>get, list, watch<br/>on pods, pods/log<br/>(what)"]
+  R -.- NS["only in namespace 'sec'"]
+```
+
+The lab creates exactly that:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: pod-reader }
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: reader-reads-pods }
+subjects: [{ kind: ServiceAccount, name: reader }]
+roleRef: { kind: Role, name: pod-reader, apiGroup: rbac.authorization.k8s.io }
+```
+
+Then asks the API server what `reader` may do, with `kubectl auth can-i … --as`:
+
+```text
+can-i get pods -n sec        yes
+can-i list pods -n sec       yes
+can-i delete pods -n sec     no
+can-i get secrets -n sec     no
+can-i get pods -n default    no
+can-i create deployments -n sec no
+```
+
+Exactly what the Role lists, nothing else: not deleting, not Secrets, not another namespace. Things to know:
+
+- **Role** + **RoleBinding** work in one namespace. **ClusterRole** + **ClusterRoleBinding** work cluster-wide. Prefer the namespaced ones.
+- RBAC only **allows**; there's no deny. Anything not granted is refused.
+- Every Pod runs as a ServiceAccount (`default` if you don't say). Most apps need **no** API access: don't give them any, and set `automountServiceAccountToken: false`.
+- Watch for broad grants: `cluster-admin`, `*` verbs, and anything that can read Secrets, create Pods (a Pod can mount any Secret in its namespace) or exec into Pods.
+- On EKS, people log in with AWS IAM, and access entries map IAM roles to Kubernetes groups.
+
+---
+
+## The container: as little power as possible
+
+By default, many images run as **root** (user 0) inside the container. Thanks to namespaces ([part 12](/blog/infra-containers-from-scratch)), that root is limited, but if a bug lets an attacker escape the container, root makes it far worse. The lab runs two Pods side by side:
+
+```yaml
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: c
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: ["ALL"] }
+```
+
+```text
+root-default: id=0, write /etc: allowed
+hardened:     id=10001, write /etc: touch: /etc/x: Read-only file system
+```
+
+The default container is root and can change its own system files. The hardened one runs as user 10001 and can't write anywhere outside the volumes you give it. If an attacker gets code running in it, they can't install tools, can't change binaries, and have no special kernel powers.
+
+| Setting | What it stops |
+|---|---|
+| `runAsNonRoot`, `runAsUser` | running as root |
+| `readOnlyRootFilesystem` | changing files in the image (mount an `emptyDir` for `/tmp` if the app needs it) |
+| `capabilities: drop: [ALL]` | special kernel powers (changing the network, mounting, …) |
+| `allowPrivilegeEscalation: false` | gaining more rights through setuid programs |
+| `seccompProfile: RuntimeDefault` | rarely needed, dangerous system calls |
+| never `privileged: true` | a privileged container is effectively root on the node |
+
+The series' own Dockerfile already sets `USER 10001` ([part 13](/blog/infra-images-and-registries)). **Pod Security Admission** can enforce this per namespace: label a namespace `pod-security.kubernetes.io/enforce: restricted` and Pods that don't meet these rules are rejected.
+
+---
+
+## Network policies: not everyone talks to everyone
+
+By default, every Pod can reach every Pod ([part 23](/blog/infra-kubernetes-networking)). A compromised web Pod can connect straight to the database. The lab starts a `db` Pod and two clients, then adds a policy:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: db-only-from-api }
+spec:
+  podSelector: { matchLabels: { app: db } }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { role: api } } }]
+      ports: [{ port: 8080 }]
+```
+
+```text
+before the policy: api -> db: reached, other -> db: reached
+after the policy:  api -> db: reached, other -> db: blocked
+```
+
+```mermaid
+flowchart LR
+  API["Pod role=api"] -->|"allowed"| DB["Pod app=db"]
+  O["Pod role=other"] -.-x|"blocked"| DB
+```
+
+Once a policy selects a Pod, everything not allowed **is denied** for that direction. Common practice: a **default-deny** policy per namespace, then small policies opening only the paths you need. Policies only work if the CNI enforces them (kind's kindnet does, as the lab shows; on EKS, the VPC CNI can, or you add Calico or Cilium). AWS **security groups** do the same job between machines and managed services ([part 17](/blog/infra-vpc)).
+
+---
+
+## Secrets
+
+From [part 24](/blog/infra-config-secrets-storage): a Kubernetes Secret is base64, not encrypted. So:
+
+```mermaid
+flowchart LR
+  S[("Secrets store<br/>AWS Secrets Manager,<br/>Vault")] -->|"External Secrets<br/>Operator syncs"| K["Kubernetes Secret<br/>(encrypted at rest in etcd)"]
+  K -->|"only this app's<br/>ServiceAccount reads it"| P["Pod"]
+  G["Git"] -.-x|"never real values"| K
+```
+
+- Real values live in a **secrets store**; the cluster gets copies, or the app fetches them.
+- Turn on **encryption at rest** for Secrets (EKS: a KMS key).
+- Limit `get secrets` in RBAC to the few who need it.
+- **Scan Git for leaks** (gitleaks, GitHub secret scanning). A key that reached Git must be **rotated**, not just deleted: history keeps it.
+- Rotate keys regularly; short-lived credentials are better still.
+
+---
+
+## Images and the supply chain
+
+What runs in your Pods is your code plus hundreds of dependencies and a base image.
+
+- **Small base images** (alpine, distroless): fewer packages, fewer holes. The series' app image is 22.8 MB ([part 13](/blog/infra-images-and-registries)).
+- **Scan** images in CI (Trivy, Grype, the registry's own scanner) and fail the build on serious, fixable vulnerabilities.
+- **Pin** images by tag and ideally by digest (`@sha256:…`), so what you tested is what runs.
+- Pull only from **your registries** (an admission policy can enforce this).
+- **Update dependencies** regularly (Dependabot, Renovate): most real risk is old, known holes.
+- **Sign** images (cosign) and verify signatures before running, for higher assurance.
+
+---
+
+## Cloud identities: no keys in Pods
+
+Your app needs to read from S3. The bad way: create an IAM user, put its access key in a Secret. That key never expires, works from anywhere, and usually ends up with too many permissions.
+
+The right way on EKS: give the **ServiceAccount** an **IAM role** (**EKS Pod Identity**, or the older **IRSA**):
+
+```mermaid
+sequenceDiagram
+  participant P as Pod (ServiceAccount 'orders')
+  participant A as EKS Pod Identity agent
+  participant STS as AWS STS
+  participant S3 as S3
+  P->>A: SDK asks for credentials
+  A->>STS: this Pod is 'orders' in 'shop'
+  STS-->>P: temporary credentials for role 'orders-s3-read'<br/>(expire within hours)
+  P->>S3: read bucket 'orders-invoices' ✓
+  P->>S3: delete bucket ✗ (not in the role)
+```
+
+No stored keys, credentials that expire on their own, and one role per workload with only what it needs. The same idea applies to the pipeline from [part 15](/blog/infra-ci-cd): GitHub Actions can get short-lived AWS credentials through **OIDC** instead of storing an access key.
+
+---
+
+## A checklist
+
+| Layer | Minimum |
+|---|---|
+| Cloud account | MFA for everyone; no root account use; no long-lived access keys; least-privilege IAM roles |
+| Network | databases and nodes in private subnets; only load balancers public; security groups by reference |
+| Cluster API | private or IP-restricted endpoint; RBAC by team and namespace; no shared admin accounts |
+| Workloads | non-root, read-only, drop all capabilities; Pod Security `restricted`; default-deny network policies |
+| Secrets | in a store; encrypted at rest; never in Git; rotated |
+| Images | small bases, scanned in CI, pinned, from your registry; dependencies updated |
+| Detection | audit logs on (AWS CloudTrail, the Kubernetes audit log); alerts on unusual access |
+
+---
+
+## Try it yourself
+
+The lab, `k8s/30/run.sh`, runs all three experiments in a throwaway namespace. A quick check of your own access on any cluster:
+
+```bash
+kubectl auth can-i --list                     # everything you may do in this namespace
+kubectl auth can-i get secrets -A             # can you read every Secret?
+kubectl get pods -A -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.securityContext.runAsNonRoot}{"\n"}{end}' | head
+```
+
+---
+
+## Remember
+
+- **Least privilege** at every layer; **defense in depth** so one failure isn't the end.
+- **RBAC**: Roles list exact verbs on exact resources; bind them to ServiceAccounts; allow only, no deny.
+- Containers: **non-root, read-only, no capabilities**, never privileged.
+- **NetworkPolicies**: default-deny, then open what's needed (if the CNI enforces them).
+- Secrets in a **store**, not Git; leaked = **rotate**.
+- On AWS, **an IAM role per workload** (Pod Identity / IRSA), never access keys in Pods.
+
+Next: when it breaks anyway. [Debugging production: the playbook](/blog/infra-debugging-production).

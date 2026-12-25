@@ -1,0 +1,177 @@
+---
+title: "Service Meshes: Istio, Linkerd and What They Actually Add"
+excerpt: "A service mesh moves retries, timeouts, encryption between services, traffic splitting and per-request metrics out of your code and into a proxy next to every Pod. How sidecars and the newer ambient mode work, what mTLS gives you, and how to tell whether you need one at all."
+publishedAt: 2026-12-26T02:32:00Z
+readingTime: 5
+tags: ["infrastructure", "devops", "learning", "kubernetes", "networking"]
+series: infra
+level: Operating it
+---
+
+You have twenty services calling each other. Each one should retry failed calls (but not too much), give up after a timeout, encrypt its traffic, prove who it is to the others, and report how its calls are going. Writing that into twenty codebases, in four languages, the same way, is a lot of work that has nothing to do with your product.
+
+A **service mesh** offers to do all of it for you, outside your code. It's also the most complex thing in this series. This part explains what it does, and when it's worth the cost.
+
+**The short version:** a service mesh puts a **proxy** in the path of every connection between services, usually as a **sidecar** container in each Pod (Envoy for Istio, a small Rust proxy for Linkerd), or, in Istio's newer **ambient mode**, as a shared agent per node plus optional layer 7 proxies. The proxies, configured by a central **control plane**, give you **mutual TLS** (every connection encrypted, and both sides proven by certificates the mesh issues and rotates), **traffic control** (retries, timeouts, circuit breaking, weighted splits for canaries), **policies** (*"only `orders` may call `payments`"*, by identity rather than IP) and **uniform metrics and traces** for every call. The cost: more moving parts, more memory, some latency, and a new thing to debug. Many teams don't need one; it pays off with many services, strict security requirements, or many languages.
+
+---
+
+## The problem, in a picture
+
+```mermaid
+flowchart LR
+  subgraph Without["Without a mesh"]
+    A1["orders<br/>(Go: retries,<br/>TLS, metrics)"] --> B1["payments<br/>(Java: retries,<br/>TLS, metrics)"]
+    A1 --> C1["stock<br/>(Python: retries,<br/>TLS, metrics)"]
+  end
+```
+
+Every service reimplements the same networking features, slightly differently, in its own language. A mesh moves them into one place:
+
+```mermaid
+flowchart TB
+  subgraph With["With a sidecar mesh"]
+    subgraph PA["Pod: orders"]
+      A2["app"] --> XA["proxy"]
+    end
+    subgraph PB["Pod: payments"]
+      XB["proxy"] --> B2["app"]
+    end
+    XA -->|"mTLS, retries,<br/>timeouts, metrics"| XB
+  end
+  CP["Mesh control plane<br/>config + certificates"] -.-> XA
+  CP -.-> XB
+```
+
+The apps talk plain HTTP to `localhost`; their proxies do the rest.
+
+---
+
+## How the traffic gets into the proxy
+
+With **sidecars**, the mesh adds a proxy container to every Pod automatically (an admission webhook, [part 25](/blog/infra-control-plane), edits Pods as they're created), and an init container adds **iptables rules** inside the Pod's network namespace ([part 9](/blog/infra-nat-firewalls-proxies-load-balancers)): all traffic in and out goes through the proxy first. The app doesn't know.
+
+```mermaid
+sequenceDiagram
+  participant A as orders app
+  participant PA as orders proxy
+  participant PB as payments proxy
+  participant B as payments app
+  A->>PA: GET http://payments/charge (redirected by iptables)
+  PA->>PB: mTLS: "I am orders" (certificate)
+  PB->>PB: policy: may orders call payments? yes
+  PB->>B: plain HTTP on localhost
+  B-->>PB: 503
+  PB-->>PA: 503
+  PA->>PB: retry (policy: 2 retries, 200 ms apart)
+  PB->>B: plain HTTP
+  B-->>PB: 200
+  PB-->>PA: 200
+  PA-->>A: 200, and metrics: 1 retry, 340 ms
+```
+
+**Ambient mode** (Istio) removes the sidecars: a shared per-node agent (**ztunnel**) handles mTLS and layer 4 for all Pods on the node, and optional **waypoint** proxies handle layer 7 features only for the services that need them. Less memory, no restarting Pods to add sidecars; newer, so fewer people have run it for years.
+
+---
+
+## What you get
+
+### Mutual TLS, by default
+
+Regular TLS ([part 8](/blog/infra-http-and-tls)) proves the **server** to the client. **Mutual TLS** proves **both** sides, with certificates the mesh's control plane issues to each workload (based on its ServiceAccount, [part 30](/blog/infra-security)) and rotates automatically, often every day.
+
+```mermaid
+flowchart LR
+  O["orders<br/>cert: spiffe://cluster/ns/shop/sa/orders"] <-->|"both prove identity,<br/>traffic encrypted"| P["payments<br/>cert: spiffe://cluster/ns/shop/sa/payments"]
+```
+
+That gives two things at once:
+
+- **encryption inside the cluster**, which compliance often requires and which plain Kubernetes doesn't provide;
+- **identity-based policy**: *"only the `orders` identity may call `payments`"*, which keeps working when IPs change, unlike IP-based rules.
+
+### Traffic control
+
+Configured per service, without code changes:
+
+| Feature | What it does |
+|---|---|
+| **timeouts** | give up after N ms instead of waiting forever |
+| **retries** | retry failed calls, with limits (careless retries multiply load during an outage) |
+| **circuit breaking** | stop sending to an instance that keeps failing, for a while |
+| **traffic splitting** | 95% to v1, 5% to v2: the **canary** from [part 29](/blog/infra-scaling-and-deploys) |
+| **mirroring** | send a copy of real traffic to a new version, ignoring its answers |
+| **fault injection** | add delays or errors on purpose, to test resilience |
+
+### Uniform observability
+
+Every proxy reports the same metrics for every call: rate, errors, latency per source and destination, the **golden signals** of [part 28](/blog/infra-observability), for every service, whatever its language. With header propagation from the apps, the proxies also produce **trace spans**. Tools like Kiali draw the live map of who calls whom.
+
+---
+
+## Istio, Linkerd, and the rest
+
+| | Istio | Linkerd | Cilium service mesh |
+|---|---|---|---|
+| Data plane | Envoy sidecars, or ambient (ztunnel + waypoints) | small Rust proxy sidecars | eBPF in the kernel + Envoy per node |
+| Feature set | the largest | focused: mTLS, retries, metrics, splits | tied to Cilium networking |
+| Complexity | highest | lowest | medium, if you already use Cilium |
+| Fits | large platforms, many features needed | teams that want mTLS and metrics simply | clusters already on Cilium |
+
+On AWS, **VPC Lattice** offers some of the same features (service-to-service connectivity, auth policies) as a managed service across VPCs and accounts, without proxies in your Pods. AWS App Mesh, its older mesh, has been retired.
+
+(This part has no lab: installing a mesh on the small laptop cluster used in this series would be possible, but the diagrams above show its behaviour more clearly than a short demo would.)
+
+---
+
+## Do you need one?
+
+```mermaid
+flowchart TB
+  Q1{"Must traffic between services<br/>be encrypted and authenticated?<br/>(compliance, zero trust)"} -->|"yes"| M["A mesh is a strong option<br/>(or ambient / Cilium for less overhead)"]
+  Q1 -->|"no"| Q2{"Many services, many languages,<br/>retries and timeouts done<br/>inconsistently?"}
+  Q2 -->|"yes"| M
+  Q2 -->|"no"| Q3{"Need weighted canaries<br/>or per-call metrics everywhere?"}
+  Q3 -->|"yes"| G["Try the Gateway API, Argo Rollouts,<br/>OpenTelemetry first"]
+  Q3 -->|"no"| N["You probably don't need a mesh yet"]
+```
+
+What a mesh costs:
+
+- **another control plane** to install, upgrade and understand;
+- **memory and CPU** for every sidecar (ambient mode reduces this);
+- **a little latency** per hop, usually a millisecond or less;
+- **a new layer to debug**: when a call fails, it might be the app, the proxy, the policy or a certificate.
+
+Start without one. Add it when the problems it solves are problems you actually have.
+
+---
+
+## The whole journey
+
+That's the end of the series. Look back at how one request travels now:
+
+```mermaid
+flowchart TB
+  U["Browser"] -->|"DNS (7), TCP (6), TLS (8)"| LB["Cloud load balancer (9, 17)"]
+  LB --> IC["Ingress controller (23)"]
+  IC -->|"Service IP → kube-proxy rules (23)"| PX["Pod: proxy (32)"]
+  PX --> APP["Your app in a container:<br/>namespaces + cgroups (12),<br/>a process on Linux (1, 2)"]
+  APP -->|"mTLS via the mesh (32)"| DB2["Another service"]
+  APP --> RDS[("Managed database (19)")]
+  K["Desired state in Git (27)<br/>applied by controllers (21, 25)"] -.-> APP
+  O["Logs, metrics, traces (28)"] -.-> APP
+```
+
+Every box is something you've now seen working, most of them on your own machine. When something at work is confusing, find its box, and remember what's underneath it.
+
+---
+
+## Remember
+
+- A service mesh puts a **proxy on every connection**: as a **sidecar** per Pod, or **ambient** (per-node agent + optional layer 7 proxies).
+- It gives **mTLS** (encryption + identity), **traffic control** (timeouts, retries, splits), **identity-based policy** and **uniform metrics**, without code changes.
+- **Istio**: the most features. **Linkerd**: the simplest. **Cilium**: eBPF, if you already run it.
+- It costs complexity, resources and a new layer to debug. **Add it when you have the problems it solves.**
+
+That's all 32 parts. If you're just arriving, the [roadmap](/blog/infra-roadmap) shows the whole map.

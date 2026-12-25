@@ -1,0 +1,229 @@
+---
+title: "Observability: Logs, Metrics and Traces"
+excerpt: "You can't fix what you can't see. Logs tell you what happened, metrics tell you how much and how often, traces tell you where the time went. What each one is good at, how they're collected in Kubernetes, the four golden signals, and alerts that wake you for the right reasons."
+publishedAt: 2026-12-26T02:28:00Z
+readingTime: 7
+tags: ["infrastructure", "devops", "learning", "kubernetes", "observability"]
+series: infra
+level: Operating it
+---
+
+The app is in production. A customer says *"checkout is slow"*. Is it? For everyone, or one customer? Since when? Is it the app, the database, or the payment provider? Without the right signals, you're guessing.
+
+**Observability** is being able to answer questions like that from the outside, using what your system emits.
+
+**The short version:** there are three kinds of signal. **Logs** are events with detail: *"payment 1234 failed: card declined"*. Great for *what exactly happened*, expensive at volume. **Metrics** are numbers over time: requests per second, error rate, latency, memory. Cheap, great for dashboards and **alerts**, but no detail. **Traces** follow one request across services and show where its time went. In Kubernetes, apps write logs to **stdout**, an agent on each node ships them to a store (Loki, Elasticsearch, CloudWatch); **Prometheus** scrapes `/metrics` endpoints; traces are sent with **OpenTelemetry** to a tracing backend. Watch the **four golden signals** (latency, traffic, errors, saturation) and alert on what **users feel**, not on every CPU spike.
+
+---
+
+## Three signals, three questions
+
+```mermaid
+flowchart TB
+  Q["'Checkout is slow'"] --> M["Metrics:<br/>is it? since when? how bad?<br/>p95 latency jumped at 14:05"]
+  M --> T["Traces:<br/>where does a slow request<br/>spend its time?<br/>1.8 s in the payment call"]
+  T --> L["Logs:<br/>what exactly happened?<br/>'payment provider timeout,<br/>retrying'"]
+```
+
+That's the usual path: **metrics** notice something is wrong, **traces** narrow it down to a place, **logs** explain it.
+
+| | Logs | Metrics | Traces |
+|---|---|---|---|
+| Shape | text or JSON lines | numbers with labels, over time | a tree of timed steps for one request |
+| Answers | what happened, exactly? | how much, how often, is it normal? | where did the time go? |
+| Cost at volume | high | low | medium (usually sampled) |
+| Good for alerts | sometimes | **yes** | rarely |
+
+---
+
+## Logs
+
+### Where logs go in Kubernetes
+
+The rule: **write logs to stdout and stderr**, not to files. The container runtime saves that output on the node, and `kubectl logs` reads it:
+
+```text
+$ kubectl logs deploy/app --tail=3
+Found 3 pods, using pod/app-8768fd4d8-kfz4h
+18:34:30 listening on 0.0.0.0:8080, version v1, host app-8768fd4d8-kfz4h
+
+$ kubectl logs -l app=app --prefix --tail=1
+[pod/app-8768fd4d8-kfz4h/app] listening on 0.0.0.0:8080, version v1, host app-8768fd4d8-kfz4h
+[pod/app-8768fd4d8-tzdk5/app] listening on 0.0.0.0:8080, version v1, host app-8768fd4d8-tzdk5
+[pod/app-8768fd4d8-zqnrb/app] listening on 0.0.0.0:8080, version v1, host app-8768fd4d8-zqnrb
+```
+
+`deploy/app` picks **one** Pod. `-l app=app --prefix` reads all of them. But these logs live **on the node**: when a Pod is deleted or its node dies, its logs go with it. So real clusters ship them somewhere:
+
+```mermaid
+flowchart LR
+  subgraph Node
+    P1["Pod: stdout"] --> F["/var/log/pods/…<br/>on the node"]
+    P2["Pod: stdout"] --> F
+    A["Log agent (DaemonSet)<br/>Fluent Bit, Vector,<br/>Promtail, CloudWatch agent"] -->|"reads"| F
+  end
+  A --> S[("Log store<br/>Loki, Elasticsearch,<br/>CloudWatch Logs")]
+  S --> UI["Search UI<br/>Grafana, Kibana"]
+```
+
+A **DaemonSet** ([part 22](/blog/infra-pods-deployments-services)) runs one agent per node, reads every Pod's log file, adds labels (namespace, Pod, app) and sends them on.
+
+### Logs worth having
+
+- **Structured** (JSON), so you can search by field: `{"level":"error","order_id":1234,"msg":"payment failed","reason":"timeout"}`.
+- **A request id** in every line, passed between services, so you can find all lines for one request.
+- **Levels**: `error` for things someone must look at, `info` for normal events, `debug` off in production.
+- **Never** passwords, tokens or full card numbers. Logs are copied to many places and kept for a long time.
+
+---
+
+## Metrics
+
+### Numbers with labels
+
+A metric is a named number, with labels, sampled over time. The lab's app exposes its own at `/metrics`, in the **Prometheus text format**:
+
+```text
+$ wget -qO- http://10.244.1.17:8080/metrics
+app_requests_total{version="v1"} 1
+app_memory_held_bytes 0
+$ (30 requests later) wget -qO- http://10.244.1.17:8080/metrics
+app_requests_total{version="v1"} 9
+app_memory_held_bytes 0
+```
+
+30 requests went to the Service; this one Pod (of three) got 8 of them, as the Service spread them out ([part 23](/blog/infra-kubernetes-networking)). `app_requests_total` is a **counter**: it only goes up. You never look at it directly; you ask *"how fast is it growing?"*, which is the **request rate**.
+
+The main metric types:
+
+| Type | Example | You ask |
+|---|---|---|
+| **counter** (only goes up) | requests served, errors | rate per second over the last 5 minutes |
+| **gauge** (up and down) | memory in use, queue length | the current value, the max |
+| **histogram** (counts in buckets) | request duration | **percentiles**: p50, p95, p99 |
+
+**Percentiles** matter more than averages. If p50 latency is 80 ms and p99 is 3 s, the average hides that 1 in 100 requests is awful — and a page load that makes 20 requests hits that 1-in-100 often.
+
+### How Prometheus collects them
+
+```mermaid
+flowchart LR
+  P["Prometheus"] -->|"every 15–30 s:<br/>GET /metrics"| A1["app Pods"]
+  P -->|"GET /metrics"| N["node exporter<br/>(CPU, disk, network)"]
+  P -->|"GET /metrics"| K["kube-state-metrics<br/>(Deployments, Pods,<br/>restarts)"]
+  P --> DB[("time-series storage")]
+  DB --> G["Grafana dashboards"]
+  DB --> AM["Alertmanager → Slack,<br/>PagerDuty, phone"]
+```
+
+Prometheus **pulls**: it finds targets through the Kubernetes API (*"every Pod with this label"*) and scrapes them. It's usually installed with the `kube-prometheus-stack` Helm chart ([part 27](/blog/infra-helm-and-gitops)), which brings Grafana, Alertmanager and the exporters. On AWS, CloudWatch Container Insights or Amazon Managed Prometheus do the same.
+
+### The cluster's own numbers
+
+**metrics-server** gives the cluster live CPU and memory per node and Pod. It's what `kubectl top` reads, and what autoscaling uses ([part 29](/blog/infra-scaling-and-deploys)):
+
+```text
+$ kubectl top nodes
+NAME               CPU(cores)  CPU(%)  MEMORY(bytes)  MEMORY(%)
+lab-control-plane  94m         1%      852Mi          10%
+lab-worker         24m         0%      178Mi          2%
+lab-worker2        20m         0%      211Mi          2%
+
+$ kubectl top pods -l app=app
+NAME                 CPU(cores)  MEMORY(bytes)
+app-8768fd4d8-kfz4h  1m          3Mi
+app-8768fd4d8-tzdk5  1m          3Mi
+app-8768fd4d8-zqnrb  1m          3Mi
+```
+
+Each app Pod uses 1 millicore and 3 MiB at rest, against a request of 50m and 32Mi ([part 24](/blog/infra-config-secrets-storage)). Numbers like these are how you tune requests: measure, then set.
+
+### The four golden signals
+
+If you watch only four things per service:
+
+```mermaid
+flowchart LR
+  L["Latency<br/>how long requests take<br/>(p95, p99)"]
+  T["Traffic<br/>requests per second"]
+  E["Errors<br/>share of requests failing"]
+  S["Saturation<br/>how full: CPU, memory,<br/>connections, queue"]
+  L ~~~ T ~~~ E ~~~ S
+```
+
+---
+
+## Traces
+
+When one request goes through a gateway, an API, a payment service and a database, logs from each are in different places. A **trace** ties them together:
+
+```text
+one checkout request, 2,100 ms                       0 ms               2,100 ms
+gateway   route request                              |████████████████████████|
+api         load cart              20 → 120 ms       |█                       |
+api         call payment service  130 → 2,000 ms     | ██████████████████████ |
+payment       call card provider  150 → 1,950 ms     | █████████████████████  |
+db          save order          2,010 → 2,080 ms     |                       █|
+```
+
+Each bar is a **span**: one step, with a start, a duration, and the service that did it. The trace says immediately: 1.8 of the 2.1 seconds were spent waiting for the card provider.
+
+How it works: the first service creates a **trace id**, every service passes it on in a header (`traceparent`), and each sends its spans to a collector. **OpenTelemetry** is the standard library and protocol for this (and for metrics and logs too); backends include Jaeger, Grafana Tempo, AWS X-Ray, and commercial tools like Datadog and Honeycomb. Traces are usually **sampled** (keep 1 in 100, plus all slow or failed ones) to keep cost down.
+
+---
+
+## Events: Kubernetes' own log
+
+One more source, specific to Kubernetes: **events**, which the control plane writes when it does something or fails to ([part 25](/blog/infra-control-plane)):
+
+```text
+$ kubectl get events -A --field-selector type=Warning
+NS                   REASON             OBJECT
+kube-system          Unhealthy          metrics-server-54bc594d6f-m9rk8
+local-path-storage   FailedScheduling   local-path-provisioner-75f7fc7dc5-cg4sg
+traefik              Unhealthy          traefik-557c99f9c9-xl6df
+```
+
+Probe failures while Pods were starting, and a scheduling delay: normal noise in this lab, but this is the list to read when something is wrong. Events are kept for only about an hour; ship them too if you want history.
+
+---
+
+## Alerts that mean something
+
+The most common mistake is alerting on **causes** (*"CPU is above 80%"*) instead of **symptoms** (*"5% of checkouts are failing"*). High CPU that nobody feels isn't an emergency. Users failing to pay is, whatever the CPU says.
+
+```mermaid
+flowchart TB
+  A["Alert"] --> Q1{"Are users affected,<br/>or will they be soon?"}
+  Q1 -->|"no"| D["Dashboard or ticket,<br/>not a page"]
+  Q1 -->|"yes"| Q2{"Can a human<br/>do something now?"}
+  Q2 -->|"no"| D
+  Q2 -->|"yes"| P["Page someone,<br/>with a link to a runbook"]
+```
+
+A useful frame is the **SLO** (service level objective): *"99.9% of checkout requests succeed in under 1 s, over 30 days."* That leaves an **error budget** of 0.1%. Alert when you're burning it too fast. Then everything else (deploy speed, how much risk to take) can be argued from the same number.
+
+---
+
+## Try it yourself
+
+The lab, `k8s/28/run.sh`, reads logs, the app's `/metrics` and `kubectl top`. metrics-server on kind needs one extra flag:
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+kubectl patch deploy metrics-server -n kube-system --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+kubectl top pods -A
+```
+
+---
+
+## Remember
+
+- **Metrics** notice, **traces** locate, **logs** explain.
+- Log to **stdout**, structured, with a request id; ship with a node agent; never log secrets.
+- Prometheus **pulls** `/metrics`. Counters → rates; histograms → **percentiles**, not averages.
+- **Golden signals**: latency, traffic, errors, saturation.
+- Alert on **symptoms users feel**, tied to an SLO; everything else is a dashboard.
+
+Next: more copies when it's busy, and new versions without errors. [Scaling and safe deploys](/blog/infra-scaling-and-deploys).

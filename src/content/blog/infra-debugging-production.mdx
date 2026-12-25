@@ -1,0 +1,258 @@
+---
+title: "Debugging Production: The Kubernetes Playbook"
+excerpt: "CrashLoopBackOff, ImagePullBackOff, OOMKilled, Pending, 0/1 Ready, a Service with no endpoints, a name that won't resolve, a 502. Each one reproduced on a real cluster, with what Kubernetes says about it, what it means, and the command that finds the cause."
+publishedAt: 2026-12-26T02:31:00Z
+readingTime: 8
+tags: ["infrastructure", "devops", "learning", "kubernetes"]
+series: infra
+level: Operating it
+---
+
+Something is broken. Slack is busy, someone is asking *"is it fixed yet?"*, and the cluster speaks in words like `CrashLoopBackOff` and `0/3 nodes are available`.
+
+The good news: Kubernetes almost always **tells you** what's wrong. You just need to know where it says it, and what each message means. This part breaks things on purpose, the common ways, and records exactly what you'll see.
+
+**The short version:** start with `kubectl get pods` and read the **STATUS** and **READY** columns; then `kubectl describe pod` and read **Last State** and the **Events** at the bottom; then `kubectl logs` (add `--previous` for the crashed attempt). Each failure has a signature: **CrashLoopBackOff** = the app keeps exiting (read its logs and exit code); **ImagePullBackOff** = the image can't be pulled (name, tag, registry access); **OOMKilled / exit 137** = over the memory limit; **Pending** = nowhere to schedule it (the event says why); **Running but 0/1 Ready** = the readiness probe fails; a Service that refuses connections = **no endpoints** (selector doesn't match); `bad address` = DNS, usually the wrong namespace. And from outside, **502** means the proxy reached no healthy backend. Work **from the outside in**, one layer at a time.
+
+---
+
+## The scene
+
+The lab creates five broken Pods in a namespace, waits a minute, and looks:
+
+```text
+$ kubectl get pods
+NAME       READY   STATUS         RESTARTS      AGE
+badtag     0/1     ErrImagePull   0             61s
+crash      0/1     Error          3 (42s ago)   61s
+huge       0/1     Pending        0             60s
+notready   0/1     Running        0             60s
+oom        1/1     Running        1 (40s ago)   60s
+
+$ (15 s later) kubectl get pods
+NAME       READY   STATUS             RESTARTS      AGE
+badtag     0/1     ImagePullBackOff   0             77s
+crash      0/1     Error              3 (58s ago)   77s
+...
+```
+
+Already useful: **STATUS changes** as Kubernetes retries. `ErrImagePull` becomes `ImagePullBackOff`; `crash` flips between `Error` and `CrashLoopBackOff`. And `oom` looks healthy (`1/1 Running`) — only the **RESTARTS** column gives it away. Always read all the columns.
+
+---
+
+## The three commands
+
+```mermaid
+flowchart LR
+  G["kubectl get pods<br/>STATUS, READY,<br/>RESTARTS"] --> D["kubectl describe pod X<br/>Last State, exit code,<br/>Events at the bottom"]
+  D --> L["kubectl logs X<br/>(--previous for<br/>the crashed attempt)"]
+```
+
+Ninety percent of Pod problems are solved by these three, in this order.
+
+---
+
+## CrashLoopBackOff: the app keeps exiting
+
+```text
+$ kubectl get pod crash
+crash   0/1   CrashLoopBackOff   3 (58s ago)   108s
+
+$ kubectl logs crash
+starting
+missing DATABASE_URL
+
+$ kubectl describe pod crash   (Last State)
+Last State:     Terminated
+Reason:       Error
+Exit Code:    1
+```
+
+**What it means:** the container starts, then exits. Kubernetes restarts it, waiting longer each time (10 s, 20 s, 40 s… up to 5 minutes): that wait is the *back-off*. The problem is **in your app or its config**, not in Kubernetes.
+
+**Find the cause:** the logs. Here, the app says it: a missing setting. Use `kubectl logs --previous` when the current attempt hasn't printed anything yet. Then the exit code:
+
+| Exit code | Usually |
+|---|---|
+| 1 (or another small number) | the app quit with an error: read the logs |
+| 137 | killed with SIGKILL: **OOMKilled**, or failed a liveness probe |
+| 143 | stopped with SIGTERM ([part 2](/blog/infra-linux-basics)) |
+| 127 | command not found: wrong `command` or entrypoint |
+| 126 | not executable: permissions |
+
+Common causes: missing env var or Secret, can't connect to the database at start, a bad migration, wrong command. A **liveness probe** that's too strict also causes restart loops: the app is fine but slow to start, the probe kills it, again and again.
+
+---
+
+## ImagePullBackOff: the image can't be pulled
+
+```text
+$ kubectl describe pod badtag   (Events)
+BackOff     Back-off pulling image "infra-app:v9"
+Failed      Error: ImagePullBackOff
+```
+
+**What it means:** the kubelet can't get the image. Look at the earlier `Failed to pull image` event for the exact reason:
+
+- **wrong name or tag** (here: `v9` was never built);
+- **private registry, no credentials**: needs an `imagePullSecret`, or on EKS, node permissions for ECR;
+- the node **can't reach** the registry (private subnet without a NAT gateway or VPC endpoint, [part 17](/blog/infra-vpc));
+- **rate limits** on public registries.
+
+---
+
+## OOMKilled: over the memory limit
+
+```text
+$ kubectl get pod oom
+oom   1/1   Running   1 (40s ago)   60s
+
+$ kubectl describe pod oom   (Last State)
+Last State:     Terminated
+Reason:       OOMKilled
+Exit Code:    137
+```
+
+**What it means:** the container went over its **memory limit** and the kernel killed it ([part 12](/blog/infra-containers-from-scratch) did the same with plain Docker). Here, the lab called the app's `/leak` endpoint (20 MiB more per call) until it passed the 48 MiB limit. It restarted and looks fine now, which is exactly why OOM kills are missed: the only signs are **RESTARTS** and **Last State**.
+
+**Next:** is it a real leak (memory keeps growing; check the graph in [part 28](/blog/infra-observability)), or is the limit simply too low for normal work (raise it)? Also check whether the **node** ran out of memory: then Pods get **evicted**, with a different message.
+
+---
+
+## Pending: nowhere to run
+
+```text
+$ kubectl describe pod huge   (Events)
+FailedScheduling   0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient memory.
+```
+
+**What it means:** the scheduler couldn't place the Pod ([part 25](/blog/infra-control-plane)), and its message counts the reasons per node. Read it literally: the control-plane node has a taint that keeps normal Pods off, and the two workers don't have 64 GiB free to reserve.
+
+| Message contains | Cause |
+|---|---|
+| `Insufficient cpu` / `memory` | requests larger than free capacity: lower them, or add nodes (the node autoscaler should, [part 29](/blog/infra-scaling-and-deploys)) |
+| `untolerated taint` | nodes reserved for something else |
+| `didn't match node affinity/selector` | the Pod asks for nodes with a label none has |
+| `volume node affinity conflict` | its disk is in another zone ([part 24](/blog/infra-config-secrets-storage)) |
+| `unbound PersistentVolumeClaim` | the claim can't get a disk: StorageClass problem |
+
+---
+
+## Running, but 0/1 Ready
+
+```text
+$ kubectl describe pod notready   (Events)
+Unhealthy   Readiness probe failed: Get "http://10.244.1.52:9090/readyz": dial tcp 10.244.1.52:9090: connect: connection refused
+```
+
+**What it means:** the container runs, but its **readiness probe** fails, so it gets **no traffic** ([part 22](/blog/infra-pods-deployments-services)). The event says exactly what was tried. Here the probe uses port 9090 but the app listens on 8080: a typo in the YAML. Other causes: the wrong path, the app's `/readyz` checking a database that's down, or a probe timeout shorter than the app's response time.
+
+During a rollout, new Pods stuck at 0/1 also **stop the rollout**: old Pods keep serving, and `kubectl rollout status` waits. That's the safety net working.
+
+---
+
+## A Service with no endpoints
+
+The Pods are fine, but connecting through the Service fails:
+
+```text
+$ kubectl get endpointslices -l kubernetes.io/service-name=shop
+NAME         ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+shop-st4nk   IPv4          <unset>   <unset>     2s
+
+$ wget http://shop.dbg
+wget: can't connect to remote host (10.96.77.73): Connection refused
+```
+
+**What it means:** the Service exists, but **no ready Pod matches its selector**. Here the selector says `app: notredy`: a typo. Compare `kubectl get svc shop -o yaml` (selector) with `kubectl get pods --show-labels`. Also check `targetPort` matches the container's port, and that the matching Pods are actually **Ready** (not-ready Pods aren't endpoints).
+
+---
+
+## DNS: "bad address"
+
+```text
+$ wget http://app.dbg    (Service app lives in default)
+wget: bad address 'app.dbg'
+$ wget http://app.default
+hello from app-8768fd4d8-sw59s, version v1
+```
+
+**What it means:** the name doesn't resolve. By far the most common reason is the **namespace**: `app` alone works only in the same namespace ([part 23](/blog/infra-kubernetes-networking)). Otherwise:
+
+- test from a Pod: `kubectl run tmp --rm -it --image=busybox -- nslookup app.default`;
+- check CoreDNS is running: `kubectl get pods -n kube-system -l k8s-app=kube-dns`;
+- a NetworkPolicy may be blocking DNS (port 53) — default-deny policies often forget it.
+
+---
+
+## From outside: 502, 503, 504
+
+When users see an error, the response comes from whichever layer gave up:
+
+```mermaid
+flowchart LR
+  U["User"] --> LB["Cloud load balancer"] --> IC["Ingress controller"] --> S["Service"] --> P["Pod"]
+```
+
+| Users see | Who answered | Usually means |
+|---|---|---|
+| **502 Bad Gateway** | a proxy (LB or ingress) | it reached a backend that refused, reset or sent garbage: Pods restarting, wrong port, app crashed mid-request |
+| **503 Service Unavailable** | a proxy | **no healthy backend at all**: no ready Pods, no endpoints |
+| **504 Gateway Timeout** | a proxy | the backend was too slow: a slow query, a stuck dependency |
+| **404** from the ingress | the ingress controller | no rule for that host or path ([part 23](/blog/infra-kubernetes-networking)) |
+| **500** | your app | a bug or an unhandled error: read **app** logs |
+
+A 502 right after every deploy is the graceful-shutdown problem from [part 29](/blog/infra-scaling-and-deploys).
+
+---
+
+## The playbook
+
+```mermaid
+flowchart TB
+  S["Something is broken"] --> Q0{"Did something just change?<br/>a deploy, config, traffic"}
+  Q0 -->|"yes, a deploy"| RB["Roll back first,<br/>investigate after"]
+  Q0 -->|"no / not sure"| Q1{"kubectl get pods:<br/>all Running, Ready,<br/>RESTARTS steady?"}
+  Q1 -->|"no"| T["Match the status<br/>to the table below"]
+  Q1 -->|"yes"| Q2{"Service has endpoints?"}
+  Q2 -->|"no"| A6["selector vs labels,<br/>targetPort"]
+  Q2 -->|"yes"| Q3{"Works from inside<br/>the cluster?"}
+  Q3 -->|"no"| A7["DNS, network policy,<br/>app logs"]
+  Q3 -->|"yes"| A8["Ingress rule, load balancer,<br/>outside DNS, certificates"]
+```
+
+| Pod shows | Look at |
+|---|---|
+| CrashLoopBackOff | `logs` (`--previous`), the exit code |
+| ImagePullBackOff | `describe`: the image name, registry access |
+| Pending | `describe`: the scheduler's message |
+| Running, 0/1 Ready | `describe`: the probe failure event |
+| RESTARTS growing | `describe`: Last State, OOMKilled? |
+
+And habits that make incidents shorter:
+
+- **Roll back first** when a deploy just happened. Understand it after users are fine.
+- Change **one thing at a time**, and write down what you tried.
+- Check **`kubectl config current-context`** before every command that changes something.
+- `kubectl get events -A --sort-by=.lastTimestamp | tail -30` gives a quick picture of the whole cluster.
+- Write a short **post-incident note**: what happened, how it was found, what will stop it next time. Blame the system, not the person.
+
+---
+
+## Try it yourself
+
+The lab, `k8s/31/run.sh`, creates all of these in a namespace called `dbg` and deletes it at the end. To practise on your own: break one thing at a time in your app's YAML (a wrong tag, a wrong port in the probe, a 32Mi limit, a typo in the Service selector) and diagnose it using only the three commands.
+
+---
+
+## Remember
+
+- **get → describe → logs.** Read every column, especially RESTARTS.
+- **CrashLoopBackOff**: app exits; logs and exit code. **137** = OOM or SIGKILL.
+- **ImagePullBackOff**: name, tag, registry credentials, network.
+- **Pending**: read the scheduler's message literally.
+- **0/1 Ready**: the probe event says what failed.
+- **No endpoints**: selector vs labels. **bad address**: usually the namespace.
+- **502/503/504** come from proxies: refused, none healthy, too slow.
+
+Last part: what a service mesh adds, and when it's worth it. [Service meshes](/blog/infra-service-mesh).
