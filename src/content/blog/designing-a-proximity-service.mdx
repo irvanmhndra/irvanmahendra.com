@@ -1,0 +1,827 @@
+---
+title: "Designing a Proximity Service: Who Is Near Me, 250,000 Times a Second"
+excerpt: "\"Find the drivers near me\" sounds like one query, and no database index answers it. A grid of geohash cells against a quadtree, measured, including the airport where the grid got 50 times slower. Places in Redis that may be lost, trips in Postgres that may not, one unique index instead of a lock, and why an overloaded server looks like a city with no drivers."
+publishedAt: 2026-12-26T09:20:00Z
+readingTime: 17
+tags: ["system-design", "geospatial", "redis", "postgres"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Inside every ride-hailing app, every food delivery app and every "restaurants near me" search is the same small question: **who is near this point?**
+
+It sounds like one database query. It isn't. A database index finds things that are *equal* to a value, or in a *range* of one value. "Near" is a range in two directions at once, on a ball, and the things you're searching for move every few seconds.
+
+I built the core of a ride-hailing app around that question: drivers report where they are every four seconds, riders ask who's nearby, and at the end exactly one driver drives to exactly one rider. This article is about the "near" part and the data around it. The bigger version, many cities and a trip that survives any crash, is in [Designing Uber](/blog/designing-uber); this one stays in one city and looks closely at the search.
+
+**The short version:** turn every place into a short name, a **geohash cell** about 1.2 × 0.6 km, so "who is near" becomes "who is in these few cells", which any key-value store can answer. Search in a **growing circle** and count only what's inside it, or you'll miss the driver across the street. A **quadtree** is faster in crowded spots (77 µs against 3,500 µs at an airport, in my measurements), but it lives in one process's memory; cells are just keys, so the grid won. Driver **places go to Redis**, because there are 250,000 writes a second and losing them costs four seconds. **Trips go to Postgres**, where one unique index guarantees that a driver never has two. And watch how old the places are: an overloaded server made the city look empty while nothing was wrong in the data.
+
+The code samples are trimmed to what matters. The Ruby tab is the app's own code; Go, TypeScript and Rust are translations. All four were run on the same 300 places, including the poles and the date line, and give the same cells, distances and nearest drivers as the app's own code.
+
+---
+
+## What it has to do
+
+- Drivers send where they are. Riders see free cars around them.
+- A rider asks for a ride and gets one driver, who may say no.
+- Both see each other's progress and may cancel. Nobody found after two minutes: say so.
+
+And how well:
+
+- **Never two riders for one driver, nor two drivers for one rider.** This is the one rule that must never break.
+- A search takes milliseconds, also downtown at rush hour.
+- An offer reaches a driver within about a second.
+- Places may be a few seconds old. A lost place doesn't matter; a lost trip does.
+
+Left out on purpose: streets and traffic, prices, payment, chat.
+
+---
+
+## The numbers
+
+One big country, 1 million drivers online, 10 million trips a day:
+
+| | |
+|---|---|
+| Places | 1M drivers / every 4 s = **250,000 writes a second** |
+| Trips | 10M / 86,400 s ≈ 116 a second, perhaps 500 in the evening |
+| Changes to trips | about 6 each: 3,000 a second at peak |
+| Memory for places | 1M × ~300 bytes = 300 MB |
+| Trips in Postgres | 10M × ~250 bytes = 2.5 GB a day |
+
+Three things follow:
+
+- **Places are written 80 times more often than trips, and are worthless after 15 seconds.** They don't belong in the same database. A place is like a reading on a thermometer; a trip is like a bank transfer.
+- **250,000 writes a second is too much for one Redis**, but nobody in Jakarta looks for a driver in Medan. Split by city.
+- **A driver's phone talks to the server 15 times a minute anyway**, so the answer to "here I am" can carry an offer. No second connection needed.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart LR
+  D["drivers' phones"] -- "every 4 s: I am here<br/>answer: your trip" --> A[API]
+  R["riders' phones"] -- "I need a ride<br/>how far is it?" --> A
+  A -- "places" --> K[("Redis<br/>a hash for each cell")]
+  A -- "trips" --> P[("Postgres<br/>one trip for each driver")]
+  M["matchers<br/>once a second"] -- "who is near?" --> K
+  M -- "offer" --> P
+```
+
+From tapping "ride" to a driver on the way:
+
+```mermaid
+sequenceDiagram
+  participant R as rider
+  participant A as API
+  participant P as Postgres
+  participant M as matcher
+  participant D as driver
+  R->>A: I need a ride
+  A->>P: new trip: searching
+  loop once a second
+    M->>P: who is waiting?
+    Note over M: free drivers from Redis,<br/>best pairs for all
+    M->>P: offer it to driver 7
+    Note over P: the index allows<br/>one trip per driver
+  end
+  D->>A: I am here
+  A-->>D: an offer, 10 s
+  D->>A: accept
+  A->>P: still offered to 7?<br/>then accepted
+  R->>A: how far is it?
+  A-->>R: here is your car
+```
+
+| Part | How many | If it dies |
+|---|---|---|
+| API | as many as needed | phones try again |
+| Matcher | two or more, all doing the same work | the other goes on |
+| Redis | one per city | in 4 seconds every phone has sent its place again |
+| Postgres | one | nothing new starts; rides in progress go on |
+
+---
+
+## "Near" isn't a key
+
+Here's the problem with putting drivers in a database table with a latitude and a longitude column. An index on latitude finds everyone in a band across the whole country, east to west. An index on longitude finds a band north to south. "Near me" is where the two bands cross, and neither index can find only that.
+
+The trick is to give every place a **name**, so that nearby places get similar names, and then "near" becomes "has one of these names".
+
+### Geohash cells
+
+Cut the world in half by longitude: west is 0, east is 1. Cut it in half by latitude: south is 0, north is 1. Then cut each half in half again, and again, alternating. After 30 cuts, you have a cell about 1.2 km wide and 0.6 km tall, and its 30 bits, written in a 32-letter alphabet, are a 6-letter name like `qqguyu`.
+
+<CodeTabs>
+
+```go
+const letters = "0123456789bcdefghjkmnpqrstuvwxyz"
+const side = 1 << 15 // 15 bits for the longitude, 15 for the latitude
+
+// Cell is a column and row of the grid: geohashes of 6 letters, about
+// 1.2 × 0.6 km at the equator.
+type Cell struct{ Col, Row int }
+
+func At(lat, lng float64) Cell {
+	col := int(math.Floor((lng+180)/360*side)) % side
+	if col < 0 {
+		col += side // Go's % keeps the sign
+	}
+	row := int(math.Floor((lat + 90) / 180 * side))
+	return Cell{col, min(max(row, 0), side-1)}
+}
+
+// Name interleaves the bits of both: places with the same beginning
+// are near. Not the other way round: two houses on both sides of a
+// line can have names that share nothing.
+func (c Cell) Name() string {
+	bits := 0
+	for i := 14; i >= 0; i-- {
+		bits = bits<<2 | (c.Col>>i&1)<<1 | c.Row>>i&1
+	}
+	out := make([]byte, 6)
+	for i := range 6 {
+		out[i] = letters[bits>>(5*(5-i))&31]
+	}
+	return string(out)
+}
+```
+
+```ts
+const LETTERS = "0123456789bcdefghjkmnpqrstuvwxyz";
+const SIDE = 2 ** 15; // 15 bits for the longitude, 15 for the latitude
+
+type Cell = [column: number, row: number];
+
+/** Geohashes of 6 letters, about 1.2 × 0.6 km at the equator. */
+function at(lat: number, lng: number): Cell {
+  const column = Math.floor(((lng + 180) / 360) * SIDE);
+  const row = Math.floor(((lat + 90) / 180) * SIDE);
+  const wrapped = ((column % SIDE) + SIDE) % SIDE; // across the date line
+  return [wrapped, Math.min(Math.max(row, 0), SIDE - 1)];
+}
+
+/** Bits of both, in turn: places with the same beginning are near. */
+function cellName([column, row]: Cell): string {
+  let bits = 0;
+  for (let i = 14; i >= 0; i--) {
+    bits = (bits << 2) | (((column >> i) & 1) << 1) | ((row >> i) & 1);
+  }
+  let out = "";
+  for (let i = 5; i >= 0; i--) out += LETTERS[(bits >> (5 * i)) & 31];
+  return out;
+}
+```
+
+```rust
+const LETTERS: &[u8] = b"0123456789bcdefghjkmnpqrstuvwxyz";
+const SIDE: i64 = 1 << 15; // 15 bits for the longitude, 15 for the latitude
+
+/// (column, row): geohashes of 6 letters, about 1.2 × 0.6 km.
+fn at(lat: f64, lng: f64) -> (i64, i64) {
+    let column = ((lng + 180.0) / 360.0 * SIDE as f64).floor() as i64;
+    let row = ((lat + 90.0) / 180.0 * SIDE as f64).floor() as i64;
+    (column.rem_euclid(SIDE), row.clamp(0, SIDE - 1))
+}
+
+/// Bits of both, in turn: places with the same beginning are near.
+fn cell_name((column, row): (i64, i64)) -> String {
+    let mut bits = 0i64;
+    for i in (0..15).rev() {
+        bits = bits << 2 | (column >> i & 1) << 1 | (row >> i & 1);
+    }
+    (0..6)
+        .rev()
+        .map(|i| LETTERS[(bits >> (5 * i) & 31) as usize] as char)
+        .collect()
+}
+```
+
+```ruby
+# A grid over the world: geohashes of 6 letters, about 1.2 × 0.6 km
+# at the equator. "Who is near me" becomes "who is in these cells".
+module Cells
+  LETTERS = "0123456789bcdefghjkmnpqrstuvwxyz"
+  SIDE = 2**15 # 15 bits for the longitude, 15 for the latitude
+
+  module_function
+
+  def at(lat, lng) = [column(lng), row(lat)]
+  def column(lng) = ((lng + 180) / 360.0 * SIDE).floor % SIDE
+  def row(lat) = ((lat + 90) / 180.0 * SIDE).floor.clamp(0, SIDE - 1)
+
+  # Bits of both, in turn: places with the same beginning are near.
+  # Not the other way round: two houses on both sides of a line can
+  # have names that share nothing.
+  def name(column, row)
+    bits = 0
+    14.downto(0) { |i| bits = bits << 2 | column[i] << 1 | row[i] }
+    5.downto(0).map { |i| LETTERS[bits >> (5 * i) & 31] }.join
+  end
+end
+```
+
+</CodeTabs>
+
+Because the bits alternate between the two directions, places whose names start the same are close together: every cell starting with `qqgu` is inside the same bigger square. The app keeps one Redis hash per cell, `cell:qqguyu`, holding the free drivers in it.
+
+But read the comment in the code again, because it's the classic mistake: **the other way round isn't true.** Two houses on opposite sides of a cell border can have names that share nothing:
+
+```text
+  +--------+--------+
+  |        |        |
+  | 7zzzzz | kpbpbp |
+  |      A | B      |
+  +--------+--------+
+
+  A and B are 22 m apart,
+  their names share no letter
+```
+
+A and B here are 22 m apart, just south of the equator, on either side of the meridian at 0°. The very first bit of their names differs, so nothing after it matches either. So a search can never look at "names starting like mine". It has to look at **every cell the search area touches**.
+
+### Three easy mistakes
+
+**1. Looking only in your own cell.** The driver across the street may be in the next one. The search has to read all cells that touch a circle around the rider.
+
+**2. Stopping at the first drivers found.** Say you want the 10 nearest, and the cells within 500 m hold 12 drivers. Done? Not yet. A driver in the corner of a cell you read may be 700 m away, while a cell you haven't read yet, just outside, holds one at 520 m. Only drivers **inside the circle** you've fully covered count. So the search grows: 500 m, 1 km, 2 km, until it has enough drivers inside.
+
+**3. Forgetting that the world is round.** A degree of longitude is 111 km in Jakarta and 38 km in Tromsø, so a circle covers more degrees of longitude the further you are from the equator. At the date line, 179.99° is next to −179.99°. And near a pole, a circle can contain the pole, and then every longitude.
+
+<CodeTabs>
+
+```go
+const radius = 6_371_008.8
+const rad = math.Pi / 180
+
+// Distance is the haversine: straight through the air.
+func Distance(lat1, lng1, lat2, lng2 float64) float64 {
+	a := math.Pow(math.Sin((lat2-lat1)*rad/2), 2) +
+		math.Cos(lat1*rad)*math.Cos(lat2*rad)*
+			math.Pow(math.Sin((lng2-lng1)*rad/2), 2)
+	return 2 * radius * math.Asin(math.Min(math.Sqrt(a), 1))
+}
+
+// Box is the smallest box of latitudes and longitudes around a circle.
+// A degree of longitude is 111 km at the equator and nothing at the
+// poles, so the box widens with the latitude.
+func Box(lat, lng, meters float64) (south, north, west, east float64) {
+	angle := meters / radius
+	north, south = lat+angle/rad, lat-angle/rad
+	if north >= 90 || south <= -90 { // a pole is inside
+		return max(south, -90), min(north, 90), -180, 180
+	}
+	wide := math.Asin(math.Sin(angle)/math.Cos(lat*rad)) / rad
+	return south, north, lng - wide, lng + wide
+}
+```
+
+```ts
+const RADIUS = 6_371_008.8;
+const RAD = Math.PI / 180;
+
+/** Haversine: straight through the air. A river isn't in it. */
+function distance(lat1: number, lng1: number, lat2: number, lng2: number) {
+  const a =
+    Math.sin(((lat2 - lat1) * RAD) / 2) ** 2 +
+    Math.cos(lat1 * RAD) *
+      Math.cos(lat2 * RAD) *
+      Math.sin(((lng2 - lng1) * RAD) / 2) ** 2;
+  return 2 * RADIUS * Math.asin(Math.min(Math.sqrt(a), 1));
+}
+
+/** [south, north, west, east] around a circle; wider near the poles. */
+function box(lat: number, lng: number, meters: number): number[] {
+  const angle = meters / RADIUS;
+  const north = lat + angle / RAD;
+  const south = lat - angle / RAD;
+  if (north >= 90 || south <= -90) {
+    return [Math.max(south, -90), Math.min(north, 90), -180, 180];
+  }
+  const wide = Math.asin(Math.sin(angle) / Math.cos(lat * RAD)) / RAD;
+  return [south, north, lng - wide, lng + wide];
+}
+```
+
+```rust
+const RADIUS: f64 = 6_371_008.8;
+const RAD: f64 = std::f64::consts::PI / 180.0;
+
+/// Haversine: straight through the air. A river isn't in it.
+fn distance(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+    let a = ((lat2 - lat1) * RAD / 2.0).sin().powi(2)
+        + (lat1 * RAD).cos()
+            * (lat2 * RAD).cos()
+            * ((lng2 - lng1) * RAD / 2.0).sin().powi(2);
+    2.0 * RADIUS * a.sqrt().min(1.0).asin()
+}
+
+/// (south, north, west, east) around a circle; wider near the poles.
+fn boxed(lat: f64, lng: f64, meters: f64) -> (f64, f64, f64, f64) {
+    let angle = meters / RADIUS;
+    let (north, south) = (lat + angle / RAD, lat - angle / RAD);
+    if north >= 90.0 || south <= -90.0 {
+        return (south.max(-90.0), north.min(90.0), -180.0, 180.0);
+    }
+    let wide = (angle.sin() / (lat * RAD).cos()).asin() / RAD;
+    (south, north, lng - wide, lng + wide)
+}
+```
+
+```ruby
+module Geo
+  RADIUS = 6_371_008.8
+  RAD = Math::PI / 180
+
+  module_function
+
+  # Haversine: straight through the air. A river isn't in it.
+  def distance(lat1, lng1, lat2, lng2)
+    a = Math.sin((lat2 - lat1) * RAD / 2)**2 +
+        Math.cos(lat1 * RAD) * Math.cos(lat2 * RAD) *
+        Math.sin((lng2 - lng1) * RAD / 2)**2
+    2 * RADIUS * Math.asin([Math.sqrt(a), 1.0].min)
+  end
+
+  # The smallest box of latitudes and longitudes around a circle:
+  # [south, north, west, east]. A degree of longitude is 111 km at the
+  # equator and nothing at the poles, so the box widens with latitude.
+  def box(lat, lng, meters)
+    angle = meters / RADIUS
+    north = lat + angle / RAD
+    south = lat - angle / RAD
+    if north >= 90 || south <= -90 # a pole is inside: all the way round
+      return [[south, -90.0].max, [north, 90.0].min, -180.0, 180.0]
+    end
+
+    wide = Math.asin(Math.sin(angle) / Math.cos(lat * RAD)) / RAD
+    [south, north, lng - wide, lng + wide]
+  end
+end
+```
+
+</CodeTabs>
+
+The box is computed with `asin`, not with a simple division by the cosine. On a ball, the widest point of a circle in degrees of longitude isn't at its middle latitude but a little nearer the pole. A division would make the box slightly too narrow, and a driver at the edge would never be found.
+
+Then the growing circle:
+
+<CodeTabs>
+
+```go
+// Covering returns every cell that a circle touches (and some in its
+// corners).
+func Covering(lat, lng, meters float64) []Cell {
+	south, north, west, east := Box(lat, lng, meters)
+	first := int(math.Floor((west + 180) / 360 * side))
+	last := int(math.Floor((east + 180) / 360 * side))
+	if last-first >= side {
+		first, last = 0, side-1 // the whole way round
+	}
+	out := []Cell{}
+	for c := first; c <= last; c++ {
+		col := (c%side + side) % side // across the date line
+		for r := At(south, 0).Row; r <= At(north, 0).Row; r++ {
+			out = append(out, Cell{col, r})
+		}
+	}
+	return out
+}
+
+type Found struct {
+	Meters   float64
+	ID       int
+	Lat, Lng float64
+}
+
+// Nearest finds the count nearest things in bigger and bigger circles.
+// read gets the new cells of each circle. Only what is inside the
+// circle counts: a driver in the corner of a cell may be further away
+// than one in a cell not read yet.
+func Nearest(lat, lng float64, count int, within float64,
+	read func([]Cell) []Found) []Found {
+	seen := map[Cell]bool{}
+	found := []Found{}
+	for meters := min(500, within); ; meters = min(meters*2, within) {
+		fresh := []Cell{}
+		for _, c := range Covering(lat, lng, meters) {
+			if !seen[c] {
+				seen[c] = true
+				fresh = append(fresh, c)
+			}
+		}
+		for _, f := range read(fresh) {
+			f.Meters = Distance(lat, lng, f.Lat, f.Lng)
+			found = append(found, f)
+		}
+		inside := []Found{}
+		for _, f := range found {
+			if f.Meters <= meters {
+				inside = append(inside, f)
+			}
+		}
+		if len(inside) >= count || meters >= within {
+			slices.SortFunc(inside, func(a, b Found) int {
+				return cmp.Or(cmp.Compare(a.Meters, b.Meters),
+					cmp.Compare(strconv.Itoa(a.ID), strconv.Itoa(b.ID)))
+			})
+			return inside[:min(count, len(inside))]
+		}
+	}
+}
+```
+
+```ts
+/** Every cell that a circle touches (and some in its corners). */
+function covering(lat: number, lng: number, meters: number): Cell[] {
+  const [south, north, west, east] = box(lat, lng, meters);
+  let first = Math.floor(((west + 180) / 360) * SIDE);
+  let last = Math.floor(((east + 180) / 360) * SIDE);
+  if (last - first >= SIDE) [first, last] = [0, SIDE - 1];
+  const out: Cell[] = [];
+  for (let c = first; c <= last; c++) {
+    const column = ((c % SIDE) + SIDE) % SIDE; // across the date line
+    for (let r = at(south, 0)[1]; r <= at(north, 0)[1]; r++) {
+      out.push([column, r]);
+    }
+  }
+  return out;
+}
+
+type Found = { meters: number; id: number; lat: number; lng: number };
+
+/** The count nearest, from bigger and bigger circles. */
+function nearest(
+  lat: number,
+  lng: number,
+  count: number,
+  within: number,
+  read: (cells: Cell[]) => Omit<Found, "meters">[],
+): Found[] {
+  const seen = new Set<string>();
+  const found: Found[] = [];
+  for (let meters = Math.min(500, within); ; ) {
+    const fresh = covering(lat, lng, meters).filter((c) => {
+      const key = c.join(",");
+      return !seen.has(key) && !!seen.add(key);
+    });
+    for (const f of read(fresh)) {
+      found.push({ ...f, meters: distance(lat, lng, f.lat, f.lng) });
+    }
+    // only inside the circle: a cell not read yet may hold a nearer one
+    const inside = found.filter((f) => f.meters <= meters);
+    if (inside.length >= count || meters >= within) {
+      return inside
+        .sort((a, b) =>
+          a.meters - b.meters ||
+          String(a.id).localeCompare(String(b.id)))
+        .slice(0, count);
+    }
+    meters = Math.min(meters * 2, within);
+  }
+}
+```
+
+```rust
+/// Every cell that a circle touches (and some in its corners).
+fn covering(lat: f64, lng: f64, meters: f64) -> Vec<(i64, i64)> {
+    let (south, north, west, east) = boxed(lat, lng, meters);
+    let col = |x: f64| ((x + 180.0) / 360.0 * SIDE as f64).floor() as i64;
+    let (mut first, mut last) = (col(west), col(east));
+    if last - first >= SIDE {
+        (first, last) = (0, SIDE - 1); // the whole way round
+    }
+    let rows = at(south, 0.0).1..=at(north, 0.0).1;
+    (first..=last)
+        .map(|c| c.rem_euclid(SIDE)) // across the date line
+        .flat_map(|c| rows.clone().map(move |r| (c, r)))
+        .collect()
+}
+
+/// The count nearest (meters, id, lat, lng), from bigger and bigger
+/// circles. read gets the new cells of each circle.
+fn nearest(
+    lat: f64,
+    lng: f64,
+    count: usize,
+    within: f64,
+    mut read: impl FnMut(&[(i64, i64)]) -> Vec<(u64, f64, f64)>,
+) -> Vec<(f64, u64, f64, f64)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    let mut meters = within.min(500.0);
+    loop {
+        let fresh: Vec<_> = covering(lat, lng, meters)
+            .into_iter()
+            .filter(|c| seen.insert(*c))
+            .collect();
+        for (id, a, b) in read(&fresh) {
+            found.push((distance(lat, lng, a, b), id, a, b));
+        }
+        // only inside the circle: a cell not read yet may hold a nearer one
+        let mut inside: Vec<_> =
+            found.iter().copied().filter(|f| f.0 <= meters).collect();
+        if inside.len() >= count || meters >= within {
+            inside.sort_by(|x, y| {
+                x.0.total_cmp(&y.0)
+                    .then_with(|| x.1.to_string().cmp(&y.1.to_string()))
+            });
+            inside.truncate(count);
+            return inside;
+        }
+        meters = (meters * 2.0).min(within);
+    }
+}
+```
+
+```ruby
+module Cells
+  module_function
+
+  # Every cell that a circle touches (and some in its corners).
+  def covering(lat, lng, meters)
+    south, north, west, east = Geo.box(lat, lng, meters)
+    first = ((west + 180) / 360.0 * SIDE).floor
+    last = ((east + 180) / 360.0 * SIDE).floor
+    columns = if last - first >= SIDE
+                (0...SIDE).to_a
+              else
+                (first..last).map { |c| c % SIDE } # across the date line
+              end
+    columns.product((row(south)..row(north)).to_a)
+  end
+
+  # The nearest `count`, from bigger and bigger circles. The block gets
+  # the new cells and returns [[id, lat, lng], ...]. Only what is
+  # inside the circle counts: a driver in the corner of a cell may be
+  # further away than one in a cell not read yet.
+  def nearest(lat, lng, count, within:, start: 500.0)
+    seen = Set.new
+    found = []
+    meters = [start, within].min
+    loop do
+      fresh = covering(lat, lng, meters).reject { |c| seen.include?(c) }
+      seen.merge(fresh)
+      yield(fresh).each do |id, a, b|
+        found << [Geo.distance(lat, lng, a, b), id, a, b]
+      end
+      inside = found.select { |f| f[0] <= meters }
+      if inside.size >= count || meters >= within
+        return inside.min_by(count) { |f| [f[0], f[1].to_s] }
+      end
+
+      meters = [meters * 2, within].min
+    end
+  end
+end
+```
+
+</CodeTabs>
+
+The tests compare this with simply measuring the distance to every driver, at all the awkward places: the equator, the date line, the poles, and a cell border.
+
+---
+
+## A grid or a quadtree?
+
+There's a famous alternative to a fixed grid: a **quadtree**. Start with one square for the whole map. When a square holds too many drivers, cut it into four smaller squares, and so on. Crowded areas get small squares, empty areas stay big. A search only goes down the squares near the point.
+
+I measured both against looking at everybody. 50,000 drivers, find the 10 nearest, in microseconds per operation:
+
+| | A move | Search, evenly spread | Search, a city | Search, at the airport |
+|---|---|---|---|---|
+| Look at everybody | 0.1 | 19,800 | 23,000 | 21,000 |
+| Grid | 1 | 65 | 500 | **3,500** |
+| Quadtree | 7 | 62 | 63 | 77 |
+
+The airport column is the interesting one. In the "city" test, one driver in ten waits at the airport, 3,000 cars inside one 300 m square. The grid reads that cell and has to look at all 3,000 drivers in it. The quadtree had already cut that spot into tiny squares, so it barely notices.
+
+So the quadtree wins? On speed, yes. But it's a data structure in **one process's memory**. Every one of the 250,000 updates a second has to reach that process, and if it dies, the tree has to be rebuilt. A grid cell is just a **key**. Any API process can write it, Redis can be split by it, and there's nothing to rebuild.
+
+So this app uses the grid, and knows the airport is what to watch. If it became a real problem, the fix is local: use smaller cells there, or keep a quadtree only for the few hot spots. Uber's own answer is a grid too, of hexagons (H3), whose neighbours are all the same distance away; [Designing Uber](/blog/designing-uber) uses hexagons for that reason.
+
+**And Redis's own geo commands?** `GEOADD` and `GEOSEARCH` do the same thing with one sorted set per city. That's a fine first version. Its limits: all the drivers of a city are one key, which can't be split across servers, and drivers who go silent have to be removed by hand, because sorted-set members don't expire. With one hash per cell, an empty cell simply expires.
+
+**And PostGIS?** It answers "who is near" very well, with a proper spatial index. What it doesn't like is 250,000 updates a second of an index on disk. For things that don't move, like restaurants or shops, it's the right choice.
+
+---
+
+## Places: written all the time, allowed to be lost
+
+A driver's place is a few hundred bytes that are useless after 15 seconds. Every rule in this part follows from that.
+
+### Moving is one script
+
+When a driver moves from one cell to another, two things change: they leave the old cell's hash and enter the new one's. Done as two separate commands, a search in between would see the driver in **both** cells (counted twice) or in **neither** (invisible). So moving is one Lua script, and Redis runs it as one step:
+
+```lua
+-- KEYS[1]  the driver
+-- ARGV     cell prefix, id, new cell, lat, lng, number, free, ttl
+local cells, id, cell, lat, lng, number, free, ttl = unpack(ARGV)
+local old = redis.call('HMGET', KEYS[1], 'cell', 'number', 'free')
+
+-- Mobile networks deliver out of order. The number comes from
+-- the phone and is only compared with the phone's own.
+if old[2] and tonumber(number) <= tonumber(old[2]) then
+  return 0
+end
+
+if old[3] == '1' and (old[1] ~= cell or free == '0') then
+  redis.call('HDEL', cells .. old[1], id)
+end
+
+local now = redis.call('TIME')[1]
+if free == '1' then
+  redis.call('HSET', cells .. cell, id,
+    lat .. ',' .. lng .. ',' .. now)
+  redis.call('EXPIRE', cells .. cell, ttl)
+end
+redis.call('HSET', KEYS[1], 'cell', cell, 'number', number,
+  'free', free, 'lat', lat, 'lng', lng, 'at', now)
+redis.call('EXPIRE', KEYS[1], ttl)
+return 1
+```
+
+### Messages overtake each other
+
+On a mobile network, the message sent at 10:00:04 can arrive after the one sent at 10:00:08. If the server simply wrote whatever arrived last, a driver would jump back in time. So each message carries a **number** that the phone increases with every message, and the script ignores anything not newer than what it already has.
+
+Note what the number is *not*: a time from the phone. Phones' clocks are wrong, sometimes by minutes. For "how long ago was this driver heard from", the script stores Redis's own clock, `TIME`. The phone's number is only ever compared with the same phone's earlier numbers.
+
+### Silence means gone
+
+A driver whose phone dies, or who drives into a tunnel, never says "I'm leaving". So the rule is: **silent for 15 seconds means gone.** Searches skip entries older than that and sweep them out of the cell; keys expire after a minute in any case.
+
+### Losing Redis costs four seconds
+
+What if Redis crashes and comes back empty? Every phone sends its place every four seconds, so four seconds later, the map is complete again. No backup, no replica needed for this data. The demo below does exactly that: it replaces Redis with an empty one in the middle of the run, and 124 more rides were accepted afterwards.
+
+While Redis is gone, the API answers 503 where it needs the map, and no new matches are made. Trips that already exist go on, because they live in Postgres.
+
+### An overloaded server looks like an empty city
+
+This was the most surprising thing the demo taught me. On a run where the laptop was busy with other work, the simulated phones got their messages through every **5 seconds** instead of every 0.6. Drivers' places got older than the freshness limit, so they counted as gone. Riders waited 5 seconds for a driver instead of 0.7, although nearly every driver was free.
+
+Nothing was wrong in the data. No errors, no failed requests, every check passed. The city just looked empty.
+
+The lesson: **monitor how old the places are**, not only error rates. "The median driver was last heard 9 seconds ago" is the alarm that would have caught it.
+
+### "Free" in Redis is a copy
+
+A driver is only in the cell hashes while they're free. But Redis can be wrong about that for a moment: a "here I am, I'm free" request that started just *before* the driver got an offer can finish just *after* it, and put the driver back in the cell. So with every message, the API asks Postgres "does this driver have a trip?" and corrects Redis. And if a wrong offer still gets made, it fails at the database, which is the next section.
+
+---
+
+## Trips: written rarely, must never be wrong
+
+A trip goes through a handful of states:
+
+```mermaid
+stateDiagram-v2
+  [*] --> searching
+  searching --> offered: matcher
+  offered --> accepted: driver says yes
+  offered --> searching: no, or silent for 10 s
+  accepted --> searching: driver gives up
+  accepted --> riding
+  riding --> completed
+  searching --> no_driver: after 2 minutes
+  searching --> cancelled: rider
+  offered --> cancelled: rider
+  accepted --> cancelled: rider
+```
+
+### One unique index instead of a lock
+
+The rule "a driver never has two trips" could be enforced in code: check that the driver is free, then assign. But between the check and the assignment, another matcher, a retry, or a bug can do the same. Two riders, one driver.
+
+So the rule lives in Postgres instead, as a partial unique index:
+
+```sql
+CREATE UNIQUE INDEX one_trip_for_each_driver ON trips (driver_id)
+  WHERE status IN ('offered', 'accepted', 'riding');
+```
+
+An **open offer counts as a trip**, so a driver can't even be asked by two riders at once. Whatever the matchers do, whatever runs twice, the second assignment gets an error from the database and the matcher moves on. No lock service, no coordination between matchers: they can all do the same work, and the index sorts it out.
+
+The same idea for riders: a unique index on `rider_id` for trips that aren't over turns two quick taps on "ride" into one trip. The second tap gets back the trip that already exists.
+
+Every other change (accept, cancel, start) locks the trip row and looks at its state again before changing it. So "accept" and "cancel" at the same moment can't both win: the second one sees what the first did.
+
+### A bug worth knowing
+
+"Give up after two minutes" was first measured from the moment the rider asked. Then this happened in a test: a driver accepted, drove towards the rider for three minutes, and cancelled. The trip went back to `searching`. It was now more than two minutes old, so in the same second it ended as `no_driver`. The rider never got a second chance.
+
+Now the two minutes start again every time a trip enters `searching`. The general lesson: **when a state can be entered more than once, `created_at` is the wrong clock.**
+
+---
+
+## Who goes to whom
+
+Once a second, a matcher takes everyone waiting, finds the free drivers near each, and decides the pairs. "Give everyone their nearest driver" sounds right and isn't:
+
+```text
+         driver A   driver B
+Ann        100 m      300 m
+Bob        200 m     2000 m
+
+one by one   Ann->A  Bob->B
+             100 + 2000 = 2100 m
+all at once  Ann->B  Bob->A
+             300 +  200 =  500 m
+```
+
+So the matcher collects requests for a second and solves them together (the Hungarian algorithm), and it adds a cost for waiting so that riders far away aren't left out forever. That part is covered in detail in [Designing Uber](/blog/designing-uber), so here are only the measured averages:
+
+| Average way to the rider | One by one | All at once |
+|---|---|---|
+| 10 riders, 100 drivers | 352 m | 348 m |
+| 30 riders, 40 drivers | 725 m | 670 m |
+| 40 riders, 30 drivers | 942 m | 658 m |
+
+With plenty of drivers, it hardly matters. When drivers are scarce, solving together saves a lot, but the last row is also a trap: the cheapest overall answer keeps leaving out the rider who lives far away, every second again. Counting each second of waiting as 50 extra meters fixed that.
+
+---
+
+## The demo
+
+The demo runs 240 simulated drivers and 90 riders over HTTP, against two API processes and two matchers. In the middle, it kills a matcher, freezes the other, replaces Redis with an empty one, and kills an API process. At the end, it compares what every phone remembers with what the database says.
+
+```text
+417 completed, 45 cancelled
+540 offers, 13 repeated requests
+a driver said yes after
+  0.7 s (median), 3.0 s (95%)
+ok no driver had two trips
+ok no rider had two trips
+ok two taps never made two trips
+ok phones and database agree
+   about all 417 rides
+ok no offer is left open
+ok after an empty Redis:
+   124 rides accepted
+```
+
+---
+
+## When things break
+
+| Broken | What happens |
+|---|---|
+| Redis is gone | no new matches and no map; accepted rides go on; normal 4 seconds after it's back |
+| Redis is wrong about "free" | the offer fails at the unique index, and the driver is hidden |
+| Two matchers make the same offer | one changes the row, the other finds nothing to change |
+| A matcher dies mid-round | the rest is matched a second later by the other |
+| A driver's phone goes silent | off the map after 15 s; an open offer ends after 10 s |
+| A driver taps accept twice, or the answer is lost | accepting again says yes again |
+| Accept and cancel at the same moment | both lock the row; the second sees the first |
+| The server is too slow | drivers look silent though they aren't; watch the age of places |
+
+---
+
+## Scaling further
+
+- **Streets.** A driver 300 m away across a river may be 15 minutes away. Real systems take the nearest by air as candidates and ask a routing service for driving times.
+- **A city is a shard.** Each city gets its own Redis, matchers and trips table. In a Redis cluster, the move script needs the old and new cell on the same server; with the city in the key, they are.
+- **Don't ask Postgres with every message.** At 100,000 messages a second, "does this driver have a trip?" comes from a cache.
+- **Push instead of poll.** A WebSocket or MQTT connection can deliver an offer the moment it's made, instead of on the next "here I am".
+- **Fake places.** Some drivers report the airport's location from home. Real systems check speed, sensors and cell towers.
+
+---
+
+## Trade-offs
+
+| Choice | What we get | What we pay |
+|---|---|---|
+| Grid, not quadtree | works in any key-value store, across many processes | crowded cells are slow |
+| Places only in Redis | hundreds of thousands of writes a second | a few seconds of blindness after a crash |
+| The unique index decides | no lock service, no race | matchers must accept being told no |
+| Collect for a second | better pairs, nobody left out | one second more to wait |
+| Phones ask, nobody pushes | no open connections, simple servers | an offer can be up to 4 s late |
+| One driver asked at a time | drivers don't race each other | 10 s lost when one doesn't look |
+
+---
+
+## Questions you might get
+
+**How do you choose the cell size?** So that a usual search reads a few cells holding a few dozen drivers. Too small, and one search reads hundreds of cells. Too big, and it reads thousands of drivers to find ten.
+
+**Two riders tap at the same moment, and there's one driver.** Both may see the driver as free, and both matchers may try. Both `UPDATE`s set `driver_id = 7`, and the unique index lets exactly one commit. The other rider gets the next driver a second later.
+
+**Why not offer to five drivers at once?** It would be faster, but four out of five would tap "yes" and hear "too late". Drivers quickly learn to ignore offers.
+
+**What about restaurants, which don't move?** Then the write rate is tiny and the hard part disappears. A spatial index in the database (PostGIS) or a geohash column with an ordinary index is enough, and you can cache search results by cell.
+
+**How does the rider see the car move?** They ask every few seconds and get the driver's latest place. A WebSocket makes it smoother; the data is the same.
+
+---
+
+## Looking back
+
+The search itself turned out to be the easy part to get *almost* right, and the three mistakes (own cell only, stopping too early, flat world) are exactly the "almost". Tests against "measure the distance to everybody" at the poles and the date line caught each of them.
+
+The decisions that mattered more were about the data. Places and trips look like the same kind of thing, rows about drivers, but one is written 80 times more often and is worthless in 15 seconds, while the other must never be wrong. Giving them different homes made both easy: Redis can lose everything and recover in four seconds, and Postgres needs only one unique index to make the most important rule impossible to break.
+
+And the finding I'd show anyone running something like this in production: an overloaded server doesn't throw errors. It makes the city look empty.
