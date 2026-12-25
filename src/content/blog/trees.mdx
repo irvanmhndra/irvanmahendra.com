@@ -1,0 +1,610 @@
+---
+title: "Trees: Data That Branches, and the Search Tree That Can Go Wrong"
+excerpt: "A binary search tree built from 100,000 random keys was 39 levels deep. Built from the same keys in sorted order, it was 100,000 levels deep and lookups were 500 times slower. How trees work, how to walk them, and why real code uses balanced ones."
+publishedAt: 2026-12-27T23:00:00Z
+readingTime: 9
+tags: ["algorithms", "data-structures", "trees", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+I put the numbers 0 to 99,999 into a binary search tree twice. The first time in random order, the second time in sorted order: 0, 1, 2, 3 and so on.
+
+The random tree was **39 levels deep**. Finding a number meant looking at no more than 39 nodes, and a lookup took 149 nanoseconds.
+
+The sorted tree was **100,000 levels deep**. It wasn't really a tree anymore, just a very long line. Building it took 8 seconds instead of 22 milliseconds, and a lookup took 75 microseconds, 500 times slower.
+
+Same numbers, same code, same structure on paper. This part is about trees: what they are, how to walk through them, how a search tree keeps data findable, and why the order you insert things in can quietly ruin it.
+
+**The short version:** a **tree** is made of nodes, where each node can have children and every node except the top one, the **root**, has exactly one parent. In a **binary tree**, each node has at most two children, left and right. Most tree code is recursive: do something with the node, and let the same function handle each child. A **binary search tree** keeps smaller values on the left and bigger values on the right, so finding a value means following one path down, like binary search. That's fast only while the tree stays bushy. Feed it sorted data and it turns into a linked list, which is why real libraries use **balanced** trees that reshape themselves.
+
+The code samples have a tab per language, all four versions give the same answers on 1,200 random cases, and the tables are printed by a program that runs the real code.
+
+---
+
+## What a tree looks like
+
+You already use trees every day. Folders contain folders. An HTML page has `<body>` containing `<div>`s containing more elements. A company chart has a CEO at the top. Each of these has one top, and each item belongs to exactly one parent.
+
+A binary tree limits every node to two children:
+
+```text
+        50
+      /    \
+    30      70
+   /  \    /  \
+ 20   40  60   80
+      /
+    35
+```
+
+The node at the top, 50, is the **root**. Nodes without children, like 20 and 35, are **leaves**. The **depth** is the number of levels: four here. Everything below a node is its **subtree**: the subtree of 30 is 30, 20, 40 and 35.
+
+This one happens to be a binary search tree, and we'll build it in a moment.
+
+---
+
+## Depth: let the children answer
+
+How deep is a tree? Ask each child how deep *its* subtree is, take the deeper one, and add one for yourself. An empty tree has depth 0. That's the whole algorithm.
+
+<CodeTabs>
+
+```go
+// Depth is the number of nodes on the longest path down: one for this
+// node, plus the deeper of its two subtrees.
+func Depth(root *Node) int {
+	if root == nil {
+		return 0 // an empty tree has no levels
+	}
+	return 1 + max(Depth(root.Left), Depth(root.Right))
+}
+```
+
+```ts
+/** The number of nodes on the longest path down. */
+function depth(root: TreeNode | null): number {
+  if (root === null) return 0; // an empty tree has no levels
+  return 1 + Math.max(depth(root.left), depth(root.right));
+}
+```
+
+```rust
+/// The number of nodes on the longest path down.
+fn depth(root: &Option<Box<Node>>) -> usize {
+    match root {
+        None => 0, // an empty tree has no levels
+        Some(n) => 1 + depth(&n.left).max(depth(&n.right)),
+    }
+}
+```
+
+```ruby
+# The number of nodes on the longest path down.
+def depth(node)
+  return 0 if node.nil? # an empty tree has no levels
+
+  1 + [depth(node.left), depth(node.right)].max
+end
+```
+
+</CodeTabs>
+
+This is the pattern behind almost every tree problem, and it's the recursion from [part 7](/blog/recursion-and-backtracking) at home: the answer for a node is built from the answers for its children. Counting nodes, summing values, finding the largest value, checking whether two trees are the same: all the same shape.
+
+---
+
+## Two ways to walk a tree
+
+To visit every node, there are two families of walks.
+
+**Depth first** goes all the way down one branch before trying the next. The three classic orders differ only in when you visit the node itself: before its children (**pre-order**), between them (**in-order**), or after them (**post-order**). In-order is the interesting one for search trees: left subtree, then the node, then the right subtree visits the values in sorted order.
+
+**Breadth first**, or **level order**, visits the root, then everything one level down, then the next level. That needs a queue, like the ones from [part 3](/blog/stacks-and-queues): the nodes of one level go in, and their children become the next level.
+
+<CodeTabs>
+
+```go
+// InOrder visits the left subtree, then the node, then the right
+// subtree. In a search tree, that's sorted order.
+func InOrder(root *Node) []int {
+	out := []int{}
+	var walk func(n *Node)
+	walk = func(n *Node) {
+		if n == nil {
+			return
+		}
+		walk(n.Left)
+		out = append(out, n.Val)
+		walk(n.Right)
+	}
+	walk(root)
+	return out
+}
+
+// LevelOrder lists the values level by level: the queue holds one
+// level, and its children become the next one.
+func LevelOrder(root *Node) [][]int {
+	out := [][]int{}
+	if root == nil {
+		return out
+	}
+	queue := []*Node{root}
+	for len(queue) > 0 {
+		level := []int{}
+		next := []*Node{}
+		for _, n := range queue {
+			level = append(level, n.Val)
+			if n.Left != nil {
+				next = append(next, n.Left)
+			}
+			if n.Right != nil {
+				next = append(next, n.Right)
+			}
+		}
+		out = append(out, level)
+		queue = next
+	}
+	return out
+}
+```
+
+```ts
+/** Left subtree, node, right subtree: sorted for a search tree. */
+function inOrder(root: TreeNode | null): number[] {
+  const out: number[] = [];
+  const walk = (n: TreeNode | null): void => {
+    if (n === null) return;
+    walk(n.left);
+    out.push(n.val);
+    walk(n.right);
+  };
+  walk(root);
+  return out;
+}
+
+/** The values level by level. */
+function levelOrder(root: TreeNode | null): number[][] {
+  const out: number[][] = [];
+  let queue = root === null ? [] : [root];
+  while (queue.length > 0) {
+    out.push(queue.map((n) => n.val));
+    // the children of this level are the next level
+    queue = queue.flatMap((n) =>
+      [n.left, n.right].filter((c): c is TreeNode => c !== null),
+    );
+  }
+  return out;
+}
+```
+
+```rust
+/// Left subtree, node, right subtree: sorted for a search tree.
+fn in_order(root: &Option<Box<Node>>, out: &mut Vec<i64>) {
+    if let Some(n) = root {
+        in_order(&n.left, out);
+        out.push(n.val);
+        in_order(&n.right, out);
+    }
+}
+
+/// The values level by level.
+fn level_order(root: &Option<Box<Node>>) -> Vec<Vec<i64>> {
+    let mut out = Vec::new();
+    let mut queue: Vec<&Node> = root.iter().map(|b| &**b).collect();
+    while !queue.is_empty() {
+        out.push(queue.iter().map(|n| n.val).collect());
+        // the children of this level are the next level
+        queue = queue
+            .iter()
+            .flat_map(|n| [&n.left, &n.right])
+            .flatten()
+            .map(|b| &**b)
+            .collect();
+    }
+    out
+}
+```
+
+```ruby
+# Left subtree, node, right subtree: sorted for a search tree.
+def in_order(node, out = [])
+  return out if node.nil?
+
+  in_order(node.left, out)
+  out << node.val
+  in_order(node.right, out)
+end
+
+# The values level by level.
+def level_order(root)
+  out = []
+  queue = [root].compact
+  until queue.empty?
+    out << queue.map(&:val)
+    # the children of this level are the next level
+    queue = queue.flat_map { |n| [n.left, n.right] }.compact
+  end
+  out
+end
+```
+
+</CodeTabs>
+
+For the tree above, the real code gives:
+
+| Walk | Result |
+|---|---|
+| in-order | 20 30 35 40 50 60 70 80 |
+| level order | 50 / 30 70 / 20 40 60 80 / 35 |
+
+Level order answers questions like "what does each level look like", "what's the closest leaf to the root", or "show me the right side of the tree". Depth first is the natural fit for anything that combines answers from subtrees.
+
+---
+
+## The binary search tree
+
+A **binary search tree** has one rule: for every node, everything in its left subtree is smaller, and everything in its right subtree is bigger.
+
+That rule makes finding things fast. At each node, compare: smaller goes left, bigger goes right, equal means found. Every step throws away a whole subtree, just like [binary search](/blog/binary-search) throws away half the array.
+
+Inserting is the same walk: go down until you fall off the tree, and hang the new node there.
+
+<CodeTabs>
+
+```go
+// Node is one node of a binary tree: a value and up to two children.
+type Node struct {
+	Val         int
+	Left, Right *Node
+}
+
+// Insert adds v to the search tree and returns the root: smaller values
+// go left, bigger ones right. A value already there is ignored.
+func Insert(root *Node, v int) *Node {
+	n := &Node{Val: v}
+	if root == nil {
+		return n
+	}
+	cur := root
+	for {
+		switch {
+		case v < cur.Val:
+			if cur.Left == nil {
+				cur.Left = n
+				return root
+			}
+			cur = cur.Left
+		case v > cur.Val:
+			if cur.Right == nil {
+				cur.Right = n
+				return root
+			}
+			cur = cur.Right
+		default:
+			return root // already in the tree
+		}
+	}
+}
+
+// Contains walks down one path, like a binary search.
+func Contains(root *Node, v int) bool {
+	for cur := root; cur != nil; {
+		switch {
+		case v < cur.Val:
+			cur = cur.Left
+		case v > cur.Val:
+			cur = cur.Right
+		default:
+			return true
+		}
+	}
+	return false
+}
+```
+
+```ts
+/** One node of a binary tree: a value and up to two children. */
+interface TreeNode {
+  val: number;
+  left: TreeNode | null;
+  right: TreeNode | null;
+}
+
+/** Adds v (smaller left, bigger right) and returns the root. */
+function insert(root: TreeNode | null, v: number): TreeNode {
+  const n: TreeNode = { val: v, left: null, right: null };
+  if (root === null) return n;
+  let cur = root;
+  for (;;) {
+    if (v < cur.val) {
+      if (cur.left === null) {
+        cur.left = n;
+        return root;
+      }
+      cur = cur.left;
+    } else if (v > cur.val) {
+      if (cur.right === null) {
+        cur.right = n;
+        return root;
+      }
+      cur = cur.right;
+    } else {
+      return root; // already in the tree
+    }
+  }
+}
+
+/** Walks down one path, like a binary search. */
+function contains(root: TreeNode | null, v: number): boolean {
+  let cur = root;
+  while (cur !== null) {
+    if (v === cur.val) return true;
+    cur = v < cur.val ? cur.left : cur.right;
+  }
+  return false;
+}
+```
+
+```rust
+/// One node of a binary tree: a value and up to two children.
+struct Node {
+    val: i64,
+    left: Option<Box<Node>>,
+    right: Option<Box<Node>>,
+}
+
+/// Adds v to the search tree: smaller values left, bigger right.
+fn insert(root: &mut Option<Box<Node>>, v: i64) {
+    let mut cur = root;
+    while let Some(node) = cur {
+        if v == node.val {
+            return; // already in the tree
+        }
+        cur = if v < node.val {
+            &mut node.left
+        } else {
+            &mut node.right
+        };
+    }
+    *cur = Some(Box::new(Node {
+        val: v,
+        left: None,
+        right: None,
+    }));
+}
+
+/// Walks down one path, like a binary search.
+fn contains(root: &Option<Box<Node>>, v: i64) -> bool {
+    let mut cur = root;
+    while let Some(node) = cur {
+        if v == node.val {
+            return true;
+        }
+        cur = if v < node.val {
+            &node.left
+        } else {
+            &node.right
+        };
+    }
+    false
+}
+```
+
+```ruby
+# One node of a binary tree: a value and up to two children.
+Node = Struct.new(:val, :left, :right)
+
+# Adds v (smaller left, bigger right) and returns the root.
+def insert(root, v)
+  n = Node.new(v, nil, nil)
+  return n if root.nil?
+
+  cur = root
+  loop do
+    if v < cur.val
+      if cur.left.nil?
+        cur.left = n
+        return root
+      end
+      cur = cur.left
+    elsif v > cur.val
+      if cur.right.nil?
+        cur.right = n
+        return root
+      end
+      cur = cur.right
+    else
+      return root # already in the tree
+    end
+  end
+end
+
+# Walks down one path, like a binary search.
+def contains?(root, v)
+  cur = root
+  while cur
+    return true if v == cur.val
+
+    cur = v < cur.val ? cur.left : cur.right
+  end
+  false
+end
+```
+
+</CodeTabs>
+
+Building the tree from the top of the page, one value at a time:
+
+| Value | Path | Placed |
+|---|---|---|
+| 50 | – | the tree is empty: 50 is the root |
+| 30 | 50 | left of 50 |
+| 70 | 50 | right of 50 |
+| 20 | 50 → 30 | left of 30 |
+| 40 | 50 → 30 | right of 30 |
+| 60 | 50 → 70 | left of 70 |
+| 80 | 50 → 70 | right of 70 |
+| 35 | 50 → 30 → 40 | left of 40 |
+
+The 35 is smaller than 50, so it goes left; bigger than 30, so right; smaller than 40, so left, where there's room.
+
+Why use this instead of a sorted array with binary search? Inserting into a sorted array means moving everything after the new item, as [part 4](/blog/linked-lists) measured. A search tree inserts by changing one pointer. You get fast lookups *and* fast inserts, and an in-order walk still gives you everything in order.
+
+---
+
+## When the tree becomes a line
+
+Now insert 1, 2, 3, 4, 5 into an empty tree. Each one is bigger than everything before it, so each one goes right of the last:
+
+```text
+1
+ \
+  2
+   \
+    3
+     \
+      4
+       \
+        5
+```
+
+That's a linked list wearing a tree costume. Finding 5 means walking past every node. With 100,000 keys:
+
+| Insert order | Build time | Depth | One lookup |
+|---|---|---|---|
+| random | 22 ms | 39 | 149 ns |
+| sorted | 8,246 ms | 100,000 | 74,665 ns |
+
+For comparison, the same lookup took 106 ns with binary search on a sorted array, and 13 ns in a hash map.
+
+Sorted input isn't rare. IDs that count up, timestamps, names imported from an alphabetical list: real data is often already in order, which is exactly the worst case.
+
+That's why the trees in real libraries are **balanced**. Red-black trees and AVL trees check the shape after every insert and rotate a few nodes when one side gets too deep, keeping the depth around log₂ n no matter what order the data arrives in. Rust's `BTreeMap` and the indexes in databases use **B-trees**, which hold many keys per node; the [B-tree article](/blog/b-trees-and-lsm-trees) shows how. You'll rarely write a balanced tree yourself, but knowing why they exist is the point.
+
+A practical warning for this kind of code: a recursive function on that 100,000-level tree goes 100,000 calls deep, which crashes Ruby and Node, as part 7 measured. The insert and lookup here use loops for that reason.
+
+---
+
+## Is it really a search tree?
+
+A classic interview question: given a binary tree, check whether it follows the search tree rule.
+
+The obvious answer compares each node with its two children: left child smaller, right child bigger, and repeat for every node. It's wrong. Look at this tree:
+
+```text
+    50
+   /
+  30
+    \
+     60
+```
+
+Every node is fine compared with its own children: 30 is smaller than 50, and 60 is bigger than 30. But 60 is in the *left* subtree of 50, where everything must be smaller than 50. Search for 60 in this tree and you'd go right at 50 and never find it.
+
+The fix is to pass down the range each node must fall in. Going left lowers the ceiling to the parent's value; going right raises the floor.
+
+<CodeTabs>
+
+```go
+// IsBST checks that every value is inside the range its ancestors
+// allow: going left lowers the ceiling, going right raises the floor.
+// Comparing each node with its own children only is not enough.
+func IsBST(root *Node) bool {
+	var check func(n *Node, lo, hi int) bool
+	check = func(n *Node, lo, hi int) bool {
+		if n == nil {
+			return true
+		}
+		if n.Val <= lo || n.Val >= hi {
+			return false // outside the range its ancestors allow
+		}
+		return check(n.Left, lo, n.Val) && check(n.Right, n.Val, hi)
+	}
+	return check(root, math.MinInt, math.MaxInt)
+}
+```
+
+```ts
+/** Is every value inside the range its ancestors allow? */
+function isBST(root: TreeNode | null): boolean {
+  const check = (n: TreeNode | null, lo: number, hi: number): boolean => {
+    if (n === null) return true;
+    if (n.val <= lo || n.val >= hi) return false; // outside the range
+    return check(n.left, lo, n.val) && check(n.right, n.val, hi);
+  };
+  return check(root, -Infinity, Infinity);
+}
+```
+
+```rust
+/// Is every value inside the range its ancestors allow?
+fn is_bst(root: &Option<Box<Node>>) -> bool {
+    fn check(n: &Option<Box<Node>>, lo: i64, hi: i64) -> bool {
+        match n {
+            None => true,
+            Some(n) if n.val <= lo || n.val >= hi => false, // outside
+            Some(n) => {
+                check(&n.left, lo, n.val) && check(&n.right, n.val, hi)
+            }
+        }
+    }
+    check(root, i64::MIN, i64::MAX)
+}
+```
+
+```ruby
+# Is every value inside the range its ancestors allow?
+def bst?(node, lo = -Float::INFINITY, hi = Float::INFINITY)
+  return true if node.nil?
+  return false if node.val <= lo || node.val >= hi # outside the range
+
+  bst?(node.left, lo, node.val) && bst?(node.right, node.val, hi)
+end
+```
+
+</CodeTabs>
+
+| Node | Must be above | Must be below | Verdict |
+|---|---|---|---|
+| 50 | −∞ | +∞ | inside: ok |
+| 30 | −∞ | 50 | inside: ok |
+| 60 | 30 | 50 | outside: not a search tree |
+
+The children-only version says this tree is fine; the range version catches it at 60. Another correct approach: walk in-order and check that every value is bigger than the one before.
+
+---
+
+## How to recognise them
+
+| The problem says | Try |
+|---|---|
+| nested, hierarchy, parent and children | a tree; solve it recursively |
+| depth, size, sum, "same tree" | ask the children, combine their answers |
+| level by level, closest to the root | level order with a queue |
+| sorted output from a search tree | in-order walk |
+| fast lookup and insert, and keep things in order | a balanced search tree (your library's sorted map) |
+| validate a search tree | pass down the allowed range |
+
+---
+
+## Common questions
+
+**Why not always use a hash map?** A hash map finds a key faster, as the table shows, but it keeps no order. A search tree answers "what's the smallest key", "everything between 10 and 20" and "the next key after 37" without sorting. That's what database indexes need.
+
+**Does my language have a balanced tree?** Rust has `BTreeMap` and `BTreeSet`, Java has `TreeMap`, C++ has `std::map`. Go, JavaScript and Ruby don't include one; people use a library, or a sorted array when inserts are rare.
+
+**What's the difference between a tree and a graph?** A tree is a graph with one root, no loops, and exactly one path between any two nodes. Graphs drop those rules, which is part 10.
+
+**What about heaps? They're trees too.** Yes, a heap is a binary tree with a different rule: each parent is smaller than its children. It's stored in a plain array and it's the next part.
+
+---
+
+## Looking back
+
+A tree is nodes with children, one root at the top, and no loops. Most tree code is recursion: ask the children, combine the answers. Walk depth first to combine answers from subtrees, and level by level with a queue when distance from the root matters.
+
+A binary search tree keeps lookups and inserts fast by sending smaller values left and bigger ones right, but only while it stays bushy. Sorted input turns it into a line, 100,000 levels deep instead of 39, and that's why real libraries balance their trees.
+
+Next in the series: heaps and priority queues, the tree that always knows its smallest item, stored in a plain array.
