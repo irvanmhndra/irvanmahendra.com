@@ -1,0 +1,614 @@
+---
+title: "Designing S3: How to Lose Two Disks and Not One Byte"
+excerpt: "Three copies of every file survive two broken disks, and cost three times the space. S3-style storage survives the same with half as much, using a bit of school maths on bytes. Building an object store from scratch: names and bytes on different roads, thousands of pieces in one big file, deletes that try to come back, garbage nobody can find, and a demo that kills nodes and scribbles on a disk."
+publishedAt: 2026-12-26T10:20:00Z
+readingTime: 15
+tags: ["system-design", "storage", "reliability", "postgres"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Every photo in every app you use lives in something like Amazon S3. You give it a name and some bytes, and it promises to give them back. For ever, more or less: S3 is designed for "eleven nines" of durability. If you store ten million files, you can expect to lose one every ten thousand years.
+
+But the disks underneath are ordinary disks. In a big data center, some of them die every single day. How do you build something that practically never forgets out of parts that constantly break?
+
+I built a small one to find out: eight storage nodes, a gateway in front of them, and a program that goes round and repairs. Then I killed nodes and wrote garbage onto a disk.
+
+**The short version:** the **names** and the **bytes** take different roads. Names are tiny and must change in one exact moment, so they live in Postgres. Bytes are huge and never change, so they're cut into pieces and spread over many machines. Instead of keeping three copies, we take **4 pieces of data and calculate 2 more** from them, and *any* 4 of the 6 can bring everything back. That survives two dead disks with 1.5 times the space instead of 3. Each node appends its pieces to **one large file**. A **keeper** reads everything again and again, because disks lose bits without telling anybody. And every piece is written into the catalog *before* it's sent, so there's never garbage that nobody knows about.
+
+The Go, TypeScript, Rust and Ruby versions of the code were all run on the same data and give byte for byte the same pieces as the app.
+
+---
+
+## What it has to do
+
+- Store an object under a name like `photos/2026/cat.jpg`, read it (or a part of it), delete it.
+- List names by prefix, as if there were folders.
+- Upload large files in parts, so that a dropped connection doesn't mean starting over.
+
+And how well:
+
+- **What was confirmed is never lost**, even with two broken disks at the same time.
+- After writing, everybody reads the new object. Nobody ever sees half of one.
+
+Notice what's missing: you can't change a byte in the middle of an object. You can only replace the whole thing. That one missing feature makes everything else in this article possible.
+
+---
+
+## The numbers
+
+| | |
+|---|---|
+| Objects | 100 million, 1 MB each on average: 100 TB |
+| On disk with three copies | 300 TB |
+| On disk with 4 + 2 pieces | **150 TB** |
+| Names and where things are | 100 million × 500 bytes = 50 GB |
+
+The names are **2,000 times smaller** than the bytes. That's the most useful number here. It means that the names can live in a careful, slow, clever database, and the bytes in something simple and enormous.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart LR
+  C[client] --> G["gateway"]
+  G -- "names" --> P[("Postgres<br/>catalog")]
+  G -- "pieces" --> N["8 storage nodes"]
+  K["keeper"] -- "all there?" --> N
+  K --> P
+```
+
+It works like a big library. The catalog knows every title and which shelf it's on. The shelves know nothing about titles; they only hold things with a number. And somebody walks along the shelves all day, checking whether anything is missing.
+
+| Part | What it knows | How many |
+|---|---|---|
+| Gateway | nothing, it just works | as many as you like |
+| Catalog (Postgres) | names, and where each piece is | one, with a copy that can take over |
+| Storage nodes | numbered pieces of bytes | at least 6 |
+| Keeper | nothing, it goes round | one is enough |
+
+---
+
+## Two lost pieces, school maths
+
+How do you survive a dead disk? Keep a copy. To survive two, keep two copies, so three in total. Simple, and it triples the bill.
+
+Here's a cheaper way. Take four numbers, and write down a fifth, their sum:
+
+```text
+3 + 5 + 2 + 7 = 17
+```
+
+Now cover any one of them. You can work it out: `3 + ? + 2 + 7 = 17`, so it's 5. One extra number protects against losing any *one* of the four.
+
+For losing two, we need a second equation. The same sum again wouldn't help. So give each number a different weight:
+
+```text
+1*3 + 1*5 + 1*2 + 1*7 = 17
+1*3 + 2*5 + 3*2 + 4*7 = 47
+```
+
+Now cover two of them, say the 5 and the 2. Two equations, two unknowns. You did this in school, and it has exactly one answer.
+
+That's the whole idea of **Reed–Solomon codes**, and it's also how QR codes work when they're scratched. Our object is cut into four equal pieces, two more are calculated, and the six go to six different machines. Any four are enough.
+
+| | Space | Survives | To repair one piece, read |
+|---|---|---|---|
+| 3 copies | 3.0× | 2 lost | 1 piece |
+| **4 + 2** | **1.5×** | 2 lost | 4 pieces |
+| 10 + 4 | 1.4× | 4 lost | 10 pieces |
+
+The last column is the price. If a 10 TB disk dies, you have to read 40 TB from the others to rebuild it. Cheap space, expensive repairs. And for tiny objects it's silly: 2 KB in six pieces makes six disks work for almost nothing. Real systems keep small objects as copies.
+
+### Making it fit into bytes
+
+One problem: 47 fits into a byte, but with larger numbers the sum doesn't, and dividing gives fractions. So mathematicians made a small world with only the numbers 0 to 255 (a *finite field*, called GF(256)), with its own plus and times, where every result is again between 0 and 255 and you can still divide by everything except zero.
+
+In that world, *plus* is simply XOR. And *times* uses the old trick of adding logarithms, which are looked up in a table:
+
+<CodeTabs>
+
+```go
+var exp, log [512]int
+
+func init() {
+	v := 1
+	for i := range 255 {
+		exp[i], exp[i+255] = v, v
+		log[v] = i
+		v *= 2
+		if v > 255 {
+			v ^= 0x11d // back into one byte
+		}
+	}
+}
+
+// Adding is XOR. Multiplying adds the logarithms.
+func mul(a, b byte) byte {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	return byte(exp[log[a]+log[b]])
+}
+
+func inv(a byte) byte { return byte(exp[255-log[a]]) }
+```
+
+```ts
+const exp = new Array<number>(510);
+const log = new Array<number>(256);
+let v = 1;
+for (let i = 0; i < 255; i++) {
+  exp[i] = exp[i + 255] = v;
+  log[v] = i;
+  v *= 2;
+  if (v > 255) v ^= 0x11d; // back into one byte
+}
+
+// Adding is XOR. Multiplying adds the logarithms.
+const mul = (a: number, b: number) =>
+  a === 0 || b === 0 ? 0 : exp[log[a]! + log[b]!]!;
+
+const inv = (a: number) => exp[255 - log[a]!]!;
+```
+
+```rust
+struct Field {
+    exp: [u8; 510],
+    log: [usize; 256],
+}
+
+impl Field {
+    fn new() -> Self {
+        let (mut exp, mut log) = ([0; 510], [0; 256]);
+        let mut v = 1;
+        for i in 0..255 {
+            exp[i] = v as u8;
+            exp[i + 255] = v as u8;
+            log[v] = i;
+            v *= 2;
+            if v > 255 {
+                v ^= 0x11d; // back into one byte
+            }
+        }
+        Field { exp, log }
+    }
+
+    // Adding is XOR. Multiplying adds the logarithms.
+    fn mul(&self, a: u8, b: u8) -> u8 {
+        if a == 0 || b == 0 {
+            return 0;
+        }
+        self.exp[self.log[a as usize] + self.log[b as usize]]
+    }
+
+    fn inv(&self, a: u8) -> u8 {
+        self.exp[255 - self.log[a as usize]]
+    }
+}
+```
+
+```ruby
+EXP = Array.new(510)
+LOG = Array.new(256)
+v = 1
+255.times do |i|
+  EXP[i] = EXP[i + 255] = v
+  LOG[v] = i
+  v *= 2
+  v ^= 0x11d if v > 255 # back into one byte
+end
+
+# Adding is XOR. Multiplying adds the logarithms.
+def mul(a, b) = a.zero? || b.zero? ? 0 : EXP[LOG[a] + LOG[b]]
+def inv(a) = EXP[255 - LOG[a]]
+```
+
+</CodeTabs>
+
+You don't need to understand why `0x11d` works. What matters: all the rules from school still hold. So we can solve equations exactly as before, only with this plus and this times.
+
+### Four plus two
+
+Now the pieces. `piece` calculates any of the six: numbers 0 to 3 are the data itself, 4 and 5 are weighted sums. `restore` takes any four and solves for the data:
+
+<CodeTabs>
+
+```go
+const K, M = 4, 2 // 4 pieces of data, 2 calculated
+
+// How much of data piece c goes into piece r.
+func factor(r, c int) byte {
+	if r < K { // the data pieces themselves
+		if r == c {
+			return 1
+		}
+		return 0
+	}
+	return inv(byte(r ^ c))
+}
+
+// Piece r is a sum of the data pieces, each times its factor.
+func piece(r int, data [][]byte) []byte {
+	out := make([]byte, len(data[0]))
+	for c, d := range data {
+		f := factor(r, c)
+		for i, b := range d {
+			out[i] ^= mul(f, b)
+		}
+	}
+	return out
+}
+
+// have: any K pieces by number. Solves K equations, as in school.
+func restore(have map[int][]byte) [][]byte {
+	var rows [][]byte // factors on the left, pieces on the right
+	for r, p := range have {
+		row := make([]byte, K, K+len(p))
+		for c := range K {
+			row[c] = factor(r, c)
+		}
+		rows = append(rows, append(row, p...))
+	}
+	for c := range K {
+		p := c
+		for rows[p][c] == 0 { // a row that has this unknown
+			p++
+		}
+		rows[c], rows[p] = rows[p], rows[c]
+		scale := inv(rows[c][c])
+		for i := range rows[c] {
+			rows[c][i] = mul(rows[c][i], scale)
+		}
+		for r := range K { // take it out of all other rows
+			if f := rows[r][c]; r != c && f != 0 {
+				for i, b := range rows[c] {
+					rows[r][i] ^= mul(f, b)
+				}
+			}
+		}
+	}
+	for r := range rows {
+		rows[r] = rows[r][K:]
+	}
+	return rows
+}
+```
+
+```ts
+const K = 4; // pieces of data
+const M = 2; // calculated ones
+
+// How much of data piece c goes into piece r.
+const factor = (r: number, c: number) =>
+  r < K ? (r === c ? 1 : 0) : inv(r ^ c);
+
+// Piece r is a sum of the data pieces, each times its factor.
+function piece(r: number, data: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(data[0]!.length);
+  data.forEach((d, c) => {
+    const f = factor(r, c);
+    d.forEach((b, i) => (out[i]! ^= mul(f, b)));
+  });
+  return out;
+}
+
+// have: any K pieces by number. Solves K equations, as in school.
+function restore(have: Map<number, Uint8Array>): Uint8Array[] {
+  // factors on the left, pieces on the right
+  const rows = [...have].map(([r, p]) => {
+    const row = new Uint8Array(K + p.length);
+    for (let c = 0; c < K; c++) row[c] = factor(r, c);
+    row.set(p, K);
+    return row;
+  });
+  for (let c = 0; c < K; c++) {
+    let p = c;
+    while (rows[p]![c] === 0) p++; // a row that has this unknown
+    [rows[c], rows[p]] = [rows[p]!, rows[c]!];
+    const scale = inv(rows[c]![c]!);
+    const pivot = rows[c]!.map((b) => mul(b, scale));
+    rows[c] = pivot;
+    rows.forEach((row, r) => {
+      const f = row[c]!; // take it out of all other rows
+      if (r === c || f === 0) return;
+      pivot.forEach((b, i) => (row[i]! ^= mul(f, b)));
+    });
+  }
+  return rows.map((row) => row.slice(K));
+}
+```
+
+```rust
+use std::collections::HashMap;
+
+const K: usize = 4; // pieces of data
+const M: usize = 2; // calculated ones
+
+impl Field {
+    // How much of data piece c goes into piece r.
+    fn factor(&self, r: usize, c: usize) -> u8 {
+        if r < K {
+            (r == c) as u8
+        } else {
+            self.inv((r ^ c) as u8)
+        }
+    }
+
+    // Piece r is a sum of the data pieces, each times its factor.
+    fn piece(&self, r: usize, data: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0; data[0].len()];
+        for (c, d) in data.iter().enumerate() {
+            let f = self.factor(r, c);
+            for (o, b) in out.iter_mut().zip(d) {
+                *o ^= self.mul(f, *b);
+            }
+        }
+        out
+    }
+
+    // have: any K pieces by number. Solves K equations, as in school.
+    fn restore(&self, have: &HashMap<usize, Vec<u8>>) -> Vec<Vec<u8>> {
+        // factors on the left, pieces on the right
+        let mut rows: Vec<Vec<u8>> = Vec::new();
+        for (r, p) in have {
+            let mut row: Vec<u8> =
+                (0..K).map(|c| self.factor(*r, c)).collect();
+            row.extend(p);
+            rows.push(row);
+        }
+        for c in 0..K {
+            // a row that has this unknown
+            let p = (c..K).find(|&r| rows[r][c] != 0).unwrap();
+            rows.swap(c, p);
+            let scale = self.inv(rows[c][c]);
+            for b in rows[c].iter_mut() {
+                *b = self.mul(*b, scale);
+            }
+            let pivot = rows[c].clone();
+            for r in (0..K).filter(|&r| r != c) {
+                let f = rows[r][c]; // take it out of all other rows
+                for (o, b) in rows[r].iter_mut().zip(&pivot) {
+                    *o ^= self.mul(f, *b);
+                }
+            }
+        }
+        rows.into_iter().map(|row| row[K..].to_vec()).collect()
+    }
+}
+```
+
+```ruby
+K = 4 # pieces of data
+M = 2 # calculated ones
+
+# How much of data piece c goes into piece r.
+def factor(r, c)
+  return r == c ? 1 : 0 if r < K
+
+  inv(r ^ c)
+end
+
+# Piece r is a sum of the data pieces, each times its factor.
+def piece(r, data)
+  out = Array.new(data[0].size, 0)
+  data.each_with_index do |d, c|
+    f = factor(r, c)
+    d.each_with_index { |b, i| out[i] ^= mul(f, b) }
+  end
+  out
+end
+
+# have: any K pieces by number. Solves K equations, as in school.
+def restore(have)
+  # factors on the left, pieces on the right
+  rows = have.map { |r, p| Array.new(K) { |c| factor(r, c) } + p }
+  K.times do |c|
+    p = (c...K).find { |r| rows[r][c] != 0 } # has this unknown
+    rows[c], rows[p] = rows[p], rows[c]
+    scale = inv(rows[c][c])
+    rows[c].map! { |b| mul(b, scale) }
+    rows.each_with_index do |row, r|
+      f = row[c] # take it out of all other rows
+      next if r == c || f.zero?
+
+      rows[c].each_with_index { |b, i| row[i] ^= mul(f, b) }
+    end
+  end
+  rows.map { |row| row.drop(K) }
+end
+```
+
+</CodeTabs>
+
+Two things are worth noticing. The first four pieces are the data, unchanged. So in normal times, reading needs *no* maths: fetch four pieces, put them together. The equations are only solved when something is missing.
+
+And the weights aren't 1, 2, 3, 4. With those, some pairs of lost pieces would work and others might not. The formula `inv(r ^ c)` makes what's called a Cauchy matrix, and its nice property is that *every* choice of four rows can be solved. The tests try all 15.
+
+This version goes byte by byte so that you can read it. My app's version does 38 MB a second. Real libraries use special processor instructions and reach several GB a second on one core.
+
+---
+
+## Saving an object
+
+```mermaid
+sequenceDiagram
+  participant C as client
+  participant G as gateway
+  participant P as catalog
+  participant N as nodes
+  C->>G: PUT cat.jpg
+  G->>P: new blob: "writing"
+  loop every 4 MB
+    G->>P: these 6 pieces, on these nodes
+    G->>N: the 6 pieces
+    N-->>G: 5 are on disk
+  end
+  G->>P: cat.jpg is this blob
+  G-->>C: 200 OK
+```
+
+The last step is the moment the object exists. It's one transaction in Postgres: the name now points to the new bytes, and the old bytes are marked as trash. Before it, everybody reads the old cat. After it, the new one. If anything fails earlier, nothing has changed.
+
+**Why wait for 5 pieces, and not 4 or 6?** With 4, the object can be read, but the next broken disk loses it. With 6, a single slow node would hold up every upload. Five is safe against one more failure, and the keeper adds the sixth later.
+
+---
+
+## Garbage nobody knows about
+
+Look at the diagram again. Before the six pieces are sent, the gateway writes into the catalog *which* pieces it's about to send, and where. Why not after?
+
+Because the gateway can die in between. Imagine it sends four pieces and crashes. Four pieces are on four disks, and no name leads to them. They're never read and never deleted. After a year, you have terabytes of that.
+
+You could search for them: compare every piece on every disk with the catalog. That takes days, and it's dangerous, because pieces that are *just being uploaded* look exactly like garbage.
+
+If the plan is written down first, there's nothing to search for. The catalog says: "this blob has been *writing* since yesterday, and nothing has happened". So it goes to the trash, and we know exactly where its pieces are.
+
+It's like a hotel that writes your room number into the book before handing you the key. If you never show up, they know which room to check.
+
+And if that gateway wasn't dead, just terribly slow? Then it comes back a day later and wants to finish. But the last step only accepts blobs that are still "writing". This one is trash now, so the answer is no, and the client sends the file again. Slow is annoying. Wrong would be worse.
+
+---
+
+## One big file
+
+Now to the storage node. It gets a piece with a number, and has to keep it. The obvious way: one file per piece.
+
+With 20,000 pieces of 2 KB, I measured both:
+
+| | Time | On disk |
+|---|---|---|
+| A file for each, and a sync for each | 2.8 s | 82 MB |
+| All appended to one file, a sync for every 100 | **0.1 s** | **41 MB** |
+
+Every file has a cost: an entry in the directory, a record about its owner and dates, and a full 4 KB block even if it holds 2 KB. And to be safe, every file must be pushed to disk on its own.
+
+So a node appends pieces to one large file, one after the other. Where each one begins is remembered in memory. If the node restarts, it reads the file once from the beginning and builds that memory again. For 20,000 pieces, that took 0.05 seconds.
+
+If this sounds familiar, it's the idea behind [log-structured storage](/blog/b-trees-and-lsm-trees): never change, only append.
+
+**What if the power fails in the middle of appending?** Then the last piece is only half there. But nobody was told "saved" yet, so it's simply cut off at the next start. Each piece has a checksum, so half a piece is easy to recognise.
+
+---
+
+## Deletes that come back
+
+How do you delete from a file that only grows? You append a note: *"piece 17 is gone"*. It's called a **tombstone**. When a file is more than half garbage, its living pieces are copied to the end of the newest file, and the old file is deleted.
+
+And the tombstones in that old file? Once a piece is gone, who needs its tombstone? Throw it away too!
+
+```text
+file 1:  [piece 17] [piece 18]
+file 2:  [17 is gone] [piece 19]
+```
+
+File 2 gets cleaned up first, and its tombstone is thrown away. Now restart the node. It reads file 1, finds piece 17, and finds no note saying it's gone. **The deleted piece is back.**
+
+A tombstone may only go when *no file at all* contains the data any more. So the node keeps track of which files hold a copy of each piece, dead or alive. To be sure, one test does 150 random steps (save, delete, clean up, restart), twenty times over, and checks after each run that exactly the right pieces are there.
+
+---
+
+## Disks lie
+
+The strangest thing about disks isn't that they die. It's that sometimes they return *wrong data* and say everything is fine. A bit flips, and nobody notices until you open the photo and half of it is green.
+
+So every piece has a checksum, a short number calculated from its bytes. On every read it's calculated again. If it doesn't match, the piece counts as lost, and we take another one. The user never notices.
+
+But what about photos nobody has opened for three years? Three of their pieces could rot one after another, and on the day somebody finally looks, it's too late.
+
+That's the job of the **keeper**. It goes round for ever, asking each node to read all its pieces and compare. Whatever is missing or broken is calculated again from four others and stored on another machine.
+
+Here's a detail that matters in practice: **a node that doesn't answer isn't dead.** Maybe it's restarting. If the keeper started copying a whole disk each time a machine reboots, the network would be busy with nothing else. So a node only counts as dead when somebody says so, or after it's been away for, say, 15 minutes.
+
+This is also where those eleven nines come from. You lose data only if three disks holding pieces of the same object die *before the first one is replaced*. So the most important number isn't how good your disks are. It's **how fast you repair**.
+
+---
+
+## Breaking it on purpose
+
+Eight nodes, four clients that write, replace and delete files all the time. One node is killed in the middle. Then I write garbage into the files of a second one. After the repair, two more nodes are killed.
+
+```text
+451 writes and deletes, no errors
+ok  all 165 files are right with
+    a dead node
+ok  ... and with a broken disk
+repair: 145 pieces restored
+ok  ... with two more nodes killed
+```
+
+Every file, byte for byte, at every step. But the last line of the demo's first run looked wrong:
+
+```text
+disk: 88.1 MB before cleaning up,
+      88.2 MB after,
+      for 12.1 MB of files
+```
+
+I'd just emptied the trash. Why was it all still there?
+
+The cleaner took "the 100 oldest" items out of the trash in each round, and there were hundreds. So it needed more rounds, no big deal. But then I saw the real problem. A deleted object can only be forgotten when *all* of its nodes have deleted their pieces. If one node is off, the item has to wait. Now imagine 100 items waiting for a dead node. They're the oldest, so *every round* takes the same 100, can't finish them, and stops. Nothing behind them is ever deleted. The disks fill up, slowly, with no error anywhere.
+
+Now each round goes through the whole trash and steps over what has to wait. It's a mistake worth looking for in your own code: **whenever a job takes "the oldest N" and can fail on some of them, ask what happens when N of them fail for ever.**
+
+After the fix, it went from 37 MB to 17 MB for 10 MB of files. That's 1.68 times and not 1.5, because files that are less than half garbage are left alone.
+
+---
+
+## Folders that don't exist
+
+In S3, you can click through folders. But there are none. There's only a long, sorted list of names, some of which contain a `/`.
+
+To show what's "in" `2026/`, take the names that begin with it. If there's another `/` further on, as in `2026/may/1.jpg`, show just `2026/may/` once.
+
+With a million files in `may/`, you don't want to read a million names to show one folder. So after finding the first, jump: ask for the first name *behind* everything beginning with `2026/may/`. One step per folder, however full it is.
+
+It also explains something that surprises people: renaming a folder in S3 is slow. There's no folder to rename. Every object in it has to get a new name, one by one.
+
+---
+
+## Large files in parts
+
+A 20 GB video over a hotel's Wi-Fi will break off at some point. So large files are sent in numbered parts, in any order, several at once. A part that fails is sent again. At the end, the client says: "now make an object out of parts 1 to 200".
+
+Thanks to the split between names and bytes, that last step is tiny. Each part is already a finished blob, and an object is just a *list* of blobs. No byte is copied.
+
+---
+
+## When things break
+
+| What | What users notice |
+|---|---|
+| One node is down | nothing |
+| Two nodes are down | reads work; some uploads fail and work on the next try |
+| Three nodes are down | some objects can't be read until one is back |
+| A disk returns wrong bytes | nothing |
+| A gateway crashes | one upload fails and is sent again |
+| Postgres is down | everything stands still |
+| **The catalog is lost** | everything is lost |
+
+The last line deserves respect. All the bytes may be perfectly safe on the disks, but without the catalog, nobody knows which pieces belong together. It's a library where someone burned the catalogue and tore off all the covers. Small as it is, this database needs the best backups of all.
+
+---
+
+## Questions you might get
+
+**How is this different from a normal file system?** It can do less. No editing in the middle, no renaming folders, no locking. Every one of those would need machines to agree with each other all the time. Giving them up is what lets it grow without limit.
+
+**Where should the six pieces go?** Not just on six machines. Two machines in the same rack share a power cable. Choose different racks, or different buildings, so that one accident can't take three pieces.
+
+**What if two people upload to the same name at once?** Both uploads go to different blobs. Whoever finishes last wins, and the other blob becomes trash. You never get a mix.
+
+**What if the catalog gets too big for one database?** Split it by ranges of names, so that listing still works in order. That's what S3 does, moving the borders whenever a range gets too busy.
+
+**Why does a deleted file stay on disk for an hour?** Somebody may be in the middle of downloading it. They looked up the pieces once, and will be reading them for minutes.
+
+---
+
+## Looking back
+
+The maths looks like the hard part of S3, and it's forty lines. What takes the time is everything around the word *delete*: tombstones that go too early, uploads that nobody finished, trash that blocks itself, downloads that still need what was just thrown away.
+
+Two ideas helped the most. Bytes that **never change** can be copied, cached and repaired without asking anybody, and only the little list of names needs a real database. And **write down what you're about to do before you do it**. Then a crash never leaves a mystery behind, only an unfinished line in a book.
