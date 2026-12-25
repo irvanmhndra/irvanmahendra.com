@@ -1,0 +1,483 @@
+---
+title: "Tries: A Tree Made of Prefixes"
+excerpt: "A trie stores words letter by letter, so every word that starts with 'ca' sits under the same branch. It's the textbook answer for autocomplete, and my measurements say a sorted list beats it there. Where a trie really wins: checking every prefix of a word in one walk, 400 times faster."
+publishedAt: 2026-12-28T07:00:00Z
+readingTime: 7
+tags: ["algorithms", "data-structures", "tries", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Type "ca" into a search box and it suggests "car", "care", "cart", "cat". Somewhere, something found every word starting with "ca", fast, while you were still typing.
+
+The textbook answer is a **trie** (say "try", from re*trie*val): a tree where every word is spelled out along a path, one letter per level. All the words starting with "ca" live under the same branch, so finding them means walking two steps down and looking at what's below.
+
+I built one, and then measured it against the boring alternative. The boring alternative won the autocomplete test, by four times. But there's a different job where the trie was 400 times faster, and that's the one worth knowing.
+
+**The short version:** a **trie** stores words letter by letter, sharing prefixes: "car", "cart" and "care" share the path c-a-r. Each node marks whether a word **ends** there. Looking up a word or a prefix takes one step per letter, no matter how many words are stored. It shines when you need **every prefix of a word** at once, like finding which dictionary root a word starts with. For plain "words starting with X", a **sorted list with binary search** is simpler and, in my measurements, faster.
+
+This is a bonus part after the [main series](/blog/dynamic-programming). The code samples have a tab per language, all four versions give the same answers as an independent check on 1,800 random cases, and the tables are printed by a program that runs the real code.
+
+---
+
+## What a trie looks like
+
+The words car, cart, care, cat, do and dog, stored in a trie (`*` marks a node where a word ends):
+
+```text
+        (root)
+        /    \
+       c      d
+       |      |
+       a      o*
+      / \     |
+     r*  t*   g*
+    / \
+   e*  t*
+```
+
+Every path from the top spells a beginning of some word. "ca" is a path but not a word, so its node has no `*`. "do" is both a word and the start of "dog".
+
+Each node holds one slot per letter, a to z, pointing to the next node or to nothing. Two numbers ride along: whether a word ends here, and how many words pass through, which answers "how many words start with this?" without walking anything.
+
+<CodeTabs>
+
+```go
+// Node is one position in a word. children[c] leads to the next letter
+// 'a'+c; a missing letter is nil.
+type Node struct {
+	children [26]*Node
+	end      bool // a word ends here
+	below    int  // words that pass through or end here
+}
+
+type Trie struct{ root Node }
+
+func (t *Trie) Insert(w string) {
+	if t.Contains(w) {
+		return // already there: don't count it twice
+	}
+	n := &t.root
+	n.below++
+	for i := range len(w) {
+		c := w[i] - 'a'
+		if n.children[c] == nil {
+			n.children[c] = &Node{} // a new branch
+		}
+		n = n.children[c]
+		n.below++
+	}
+	n.end = true
+}
+
+// find follows p letter by letter, or returns nil if a letter is missing.
+func (t *Trie) find(p string) *Node {
+	n := &t.root
+	for i := 0; i < len(p) && n != nil; i++ {
+		n = n.children[p[i]-'a']
+	}
+	return n
+}
+
+func (t *Trie) Contains(w string) bool {
+	n := t.find(w)
+	return n != nil && n.end // "ca" is a path, but not a word
+}
+
+func (t *Trie) CountPrefix(p string) int {
+	if n := t.find(p); n != nil {
+		return n.below
+	}
+	return 0
+}
+```
+
+```ts
+class TrieNode {
+  children: (TrieNode | undefined)[] = new Array(26);
+  end = false; // a word ends here
+  below = 0; // words that pass through or end here
+}
+
+const idx = (ch: string) => ch.charCodeAt(0) - 97; // 'a' is 97
+
+class Trie {
+  root = new TrieNode();
+
+  insert(w: string): void {
+    if (this.contains(w)) return; // don't count it twice
+    let n = this.root;
+    n.below++;
+    for (const ch of w) {
+      n = n.children[idx(ch)] ??= new TrieNode(); // new branch if missing
+      n.below++;
+    }
+    n.end = true;
+  }
+
+  /** Follows p letter by letter; undefined if a letter is missing. */
+  find(p: string): TrieNode | undefined {
+    let n: TrieNode | undefined = this.root;
+    for (const ch of p) n = n?.children[idx(ch)];
+    return n;
+  }
+
+  contains(w: string): boolean {
+    return this.find(w)?.end ?? false; // "ca" is a path, not a word
+  }
+
+  countPrefix(p: string): number {
+    return this.find(p)?.below ?? 0;
+  }
+}
+```
+
+```rust
+#[derive(Default)]
+struct Node {
+    children: [Option<Box<Node>>; 26], // [c] leads to letter 'a'+c
+    end: bool,                         // a word ends here
+    below: usize,                      // words through or ending here
+}
+
+#[derive(Default)]
+struct Trie {
+    root: Node,
+}
+
+impl Trie {
+    fn insert(&mut self, w: &str) {
+        if self.contains(w) {
+            return; // already there: don't count it twice
+        }
+        let mut n = &mut self.root;
+        n.below += 1;
+        for b in w.bytes() {
+            n = n.children[(b - b'a') as usize].get_or_insert_default();
+            n.below += 1;
+        }
+        n.end = true;
+    }
+
+    /// Follows p letter by letter; None if a letter is missing.
+    fn find(&self, p: &str) -> Option<&Node> {
+        let mut n = &self.root;
+        for b in p.bytes() {
+            n = n.children[(b - b'a') as usize].as_deref()?;
+        }
+        Some(n)
+    }
+
+    fn contains(&self, w: &str) -> bool {
+        self.find(w).is_some_and(|n| n.end) // "ca": a path, not a word
+    }
+
+    fn count_prefix(&self, p: &str) -> usize {
+        self.find(p).map_or(0, |n| n.below)
+    }
+}
+```
+
+```ruby
+class TrieNode
+  attr_accessor :end, :below
+  attr_reader :children
+
+  def initialize
+    @children = {} # letter => TrieNode
+    @end = false # a word ends here
+    @below = 0 # words that pass through or end here
+  end
+end
+
+class Trie
+  attr_reader :root
+
+  def initialize = @root = TrieNode.new
+
+  def insert(w)
+    return if contains?(w) # don't count it twice
+
+    n = @root
+    n.below += 1
+    w.each_char do |ch|
+      n = (n.children[ch] ||= TrieNode.new) # new branch if missing
+      n.below += 1
+    end
+    n.end = true
+  end
+
+  # Follows p letter by letter; nil if a letter is missing.
+  def find(p)
+    p.each_char.reduce(@root) { |n, ch| n&.children&.[](ch) }
+  end
+
+  def contains?(w) = find(w)&.end || false # "ca": a path, not a word
+
+  def count_prefix(p) = find(p)&.below || 0
+end
+```
+
+</CodeTabs>
+
+Notice what lookup costs: one step per letter of the word. Not per word stored. A trie with a million words finds "cart" in four steps, the same as a trie with six.
+
+---
+
+## Autocomplete
+
+To list the words that start with p, walk down to p's node, then visit everything below it. Going through the letters a to z in order gives the results sorted, for free. Stop once you have enough.
+
+<CodeTabs>
+
+```go
+// Complete returns up to limit words that start with p, in order. It
+// walks down to p, then visits everything below it, a to z.
+func (t *Trie) Complete(p string, limit int) []string {
+	out := []string{}
+	n := t.find(p)
+	if n == nil {
+		return out
+	}
+	buf := []byte(p)
+	var walk func(n *Node)
+	walk = func(n *Node) {
+		if n.end {
+			out = append(out, string(buf))
+		}
+		for c, child := range n.children { // a to z: sorted for free
+			if child != nil && len(out) < limit {
+				buf = append(buf, byte('a'+c))
+				walk(child)
+				buf = buf[:len(buf)-1] // undo, like backtracking
+			}
+		}
+	}
+	if limit > 0 {
+		walk(n)
+	}
+	return out
+}
+```
+
+```ts
+/** Up to limit words that start with p, in order. */
+function complete(t: Trie, p: string, limit: number): string[] {
+  const out: string[] = [];
+  const start = t.find(p);
+  const walk = (n: TrieNode, word: string): void => {
+    if (n.end) out.push(word);
+    n.children.forEach((child, c) => {
+      if (child && out.length < limit) {
+        walk(child, word + String.fromCharCode(97 + c)); // a to z
+      }
+    });
+  };
+  if (start && limit > 0) walk(start, p);
+  return out;
+}
+```
+
+```rust
+/// Up to limit words that start with p, in order.
+fn complete(t: &Trie, p: &str, limit: usize) -> Vec<String> {
+    fn walk(
+        n: &Node,
+        word: &mut String,
+        limit: usize,
+        out: &mut Vec<String>,
+    ) {
+        if n.end {
+            out.push(word.clone());
+        }
+        for (c, child) in n.children.iter().enumerate() {
+            if let Some(child) = child
+                && out.len() < limit
+            {
+                word.push((b'a' + c as u8) as char); // a to z
+                walk(child, word, limit, out);
+                word.pop(); // undo, like backtracking
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(n) = t.find(p)
+        && limit > 0
+    {
+        walk(n, &mut p.to_string(), limit, &mut out);
+    }
+    out
+}
+```
+
+```ruby
+# Up to limit words that start with p, in order.
+def complete(trie, p, limit)
+  out = []
+  walk = lambda do |n, word|
+    out << word if n.end
+    n.children.keys.sort.each do |ch| # a Hash: sort the letters
+      walk.call(n.children[ch], word + ch) if out.size < limit
+    end
+  end
+  start = trie.find(p)
+  walk.call(start, p) if start && limit.positive?
+  out
+end
+```
+
+</CodeTabs>
+
+From the six words above:
+
+| Prefix | Words below | Complete |
+|---|---|---|
+| (empty) | 6 | car, care, cart, cat, do, dog |
+| `c` | 4 | car, care, cart, cat |
+| `ca` | 4 | car, care, cart, cat |
+| `car` | 3 | car, care, cart |
+| `d` | 2 | do, dog |
+| `x` | 0 | – |
+
+Notice the order: "care" comes before "cart" because e comes before t. The walk is depth first, the same pattern as [backtracking in part 7](/blog/recursion-and-backtracking): add a letter, go down, remove the letter.
+
+### The measurement that surprised me
+
+200,000 random words, and 100,000 autocomplete requests asking for the first 5 words of a random prefix. Against the trie, I put a plain **sorted list**: find the first word that's not smaller than the prefix with [binary search](/blog/binary-search), then read forward while the words still start with it.
+
+| | Trie | Sorted list | Check every word |
+|---|---|---|---|
+| Build from 200,000 words | 55 ms | 29 ms | – |
+| 100,000 autocompletes | 119 ms | 26 ms | 28 ms per request |
+
+The sorted list was faster at both. Why? In a sorted list, the words starting with "ca" sit **next to each other** in one block of memory. Binary search jumps to the first one in about 18 steps, then reading forward is the fastest thing a processor does. The trie hops between nodes scattered all over memory, each with 26 slots, mostly empty.
+
+My first trie used a hash map for each node's children, like many textbook versions. It had to sort the letters at every node to keep results in order, and it was another four times slower (478 ms).
+
+And checking every word is hopeless: 28 ms for one request means 47 minutes for all of them.
+
+So when is a trie worth it for autocomplete? When the word list changes all the time (a sorted list has to shift items to insert), when you store extra data per prefix (like the most popular completions, which real search boxes do), or when memory is shared between many words with long common prefixes, like URLs or file paths. The [autocomplete system design article](/blog/designing-search-autocomplete) stores the top suggestions in each node for exactly that reason.
+
+---
+
+## Where a trie wins: every prefix at once
+
+**The problem:** a dictionary of roots: "cat", "bat", "rat", "ca". Replace every word in a sentence with the shortest root it starts with. "cattle" becomes "ca", "battery" becomes "bat", and words with no root stay as they are.
+
+Without a trie, for each word you try every root: is it a prefix? With 1,000 roots, that's 1,000 checks per word.
+
+With the roots in a trie, walk the *word* down the trie, one letter at a time. The first node you reach that ends a root is the answer, and it's the shortest one because you met it first. If the next letter has no branch, no root can match, so stop. One walk checks every prefix of the word at the same time.
+
+<CodeTabs>
+
+```go
+// ShortestRoot walks w down the trie of roots and stops at the first
+// root it meets, or when no root continues with the next letter.
+func (t *Trie) ShortestRoot(w string) string {
+	n := &t.root
+	for i := range len(w) {
+		n = n.children[w[i]-'a']
+		if n == nil {
+			return w // no root starts like this: keep the word
+		}
+		if n.end {
+			return w[:i+1] // the first root is the shortest
+		}
+	}
+	return w
+}
+```
+
+```ts
+/** The shortest root that starts w, or w itself. */
+function shortestRoot(roots: Trie, w: string): string {
+  let n: TrieNode | undefined = roots.root;
+  for (let i = 0; i < w.length; i++) {
+    n = n.children[idx(w[i])];
+    if (!n) return w; // no root starts like this: keep the word
+    if (n.end) return w.slice(0, i + 1); // the first root is shortest
+  }
+  return w;
+}
+```
+
+```rust
+/// The shortest root that starts w, or w itself.
+fn shortest_root<'a>(roots: &Trie, w: &'a str) -> &'a str {
+    let mut n = &roots.root;
+    for (i, b) in w.bytes().enumerate() {
+        match n.children[(b - b'a') as usize].as_deref() {
+            None => return w, // no root starts like this: keep the word
+            Some(next) if next.end => return &w[..=i], // shortest
+            Some(next) => n = next,
+        }
+    }
+    w
+}
+```
+
+```ruby
+# The shortest root that starts w, or w itself.
+def shortest_root(roots, w)
+  n = roots.root
+  w.each_char.with_index do |ch, i|
+    n = n.children[ch]
+    return w if n.nil? # no root starts like this: keep the word
+    return w[0..i] if n.end # the first root is the shortest
+  end
+  w
+end
+```
+
+</CodeTabs>
+
+"the cattle was rattled by the battery", from the real run:
+
+| Word | Walk | Becomes |
+|---|---|---|
+| the | no root starts with t: stop | the |
+| cattle | ca is a root: stop | ca |
+| was | no root starts with w: stop | was |
+| rattled | rat is a root: stop | rat |
+| by | no root starts with by: stop | by |
+| the | no root starts with t: stop | the |
+| battery | bat is a root: stop | bat |
+
+Most words stop after one or two letters. That's why the measurement is so lopsided: 200,000 words against 1,000 roots took **1.4 ms** with the trie and **551 ms** trying every root, about 400 times slower.
+
+A sorted list can't do this as easily. It can answer "which words start with X", but here the question is the other way round: "which stored words does X start with?" That's the trie's home ground. It's how routers match IP addresses to the longest network prefix, how spell checkers walk a dictionary while you type, and how word games find all words hidden in a grid.
+
+---
+
+## How to recognise them
+
+| The problem says | Try |
+|---|---|
+| words starting with, autocomplete, suggestions | sorted list + binary search, or a trie if words change often |
+| how many words start with | a trie with a count in each node |
+| which stored word is a prefix of this one, shortest, longest root | a trie: walk the word down it |
+| search many words in a grid or text at once | a trie of the words, walked from each start |
+| exact lookup only | a hash set ([part 2](/blog/hash-maps-and-sets)) is simpler |
+
+---
+
+## Common questions
+
+**Doesn't a trie use a lot of memory?** It can. Every node here has 26 slots, so a million nodes hold 26 million pointers, mostly empty. Real implementations compress chains with only one child into a single node (a **radix tree**), or use a small map per node. The Ruby version above uses a Hash per node, which is compact but needs sorting for ordered results.
+
+**What about letters beyond a to z?** Use a map per node instead of 26 slots, or work on bytes (256 slots, or compressed). Unicode words are just longer byte strings.
+
+**Can I delete a word?** Clear its end mark and decrease the counts along its path. Nodes whose count reaches zero can be removed.
+
+**Trie or hash set for "is this word in the list"?** Hash set. A trie only pays off when you need prefixes.
+
+---
+
+## Looking back
+
+A trie stores words as paths, so words that share a beginning share a branch. Looking up a word or prefix costs one step per letter, whatever the dictionary size.
+
+The measurements give it a clear job description. For "which words start with X", a sorted list with binary search was four times faster and much simpler. For "which stored words does this word start with", walking the word down a trie was 400 times faster than checking each one.
+
+Next bonus part: union-find, the tiny structure that answers "are these two connected?" as connections keep arriving.
