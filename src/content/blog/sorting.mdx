@@ -1,0 +1,580 @@
+---
+title: "Sorting: Four Ways to Put Things in Order, Measured"
+excerpt: "Quicksort took 3.2 seconds on 100,000 numbers that were already sorted. Insertion sort, the 'slow' one, took 0.18 ms. Four sorting algorithms, how each one works, and what really happened when I timed them against each other and the built-in sort."
+publishedAt: 2026-12-27T19:00:00Z
+readingTime: 10
+tags: ["algorithms", "sorting", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Every list of algorithms says quicksort is fast and insertion sort is slow. So I gave both 100,000 numbers that were *already in order*.
+
+Quicksort, the simple textbook version, took **3.2 seconds**. Insertion sort took **0.18 milliseconds**.
+
+Then I gave them a million random numbers between 0 and 999, and quicksort lost to merge sort. And a fourth algorithm, one that doesn't compare numbers at all, beat all of them by a factor of 35.
+
+Sorting is the most studied problem in programming, and the reason there are so many algorithms is that each one wins somewhere. This part builds four of them and shows where.
+
+**The short version:** **insertion sort** slides each item left into place, like sorting cards in your hand: O(n²), but very fast on small or nearly sorted lists. **Merge sort** sorts each half and merges them: always O(n log n), and it keeps equal items in their original order. **Quicksort** puts one pivot in its final place, smaller items to its left, and repeats on both sides: usually the fastest, but a bad pivot makes it O(n²). **Counting sort** counts how often each value appears: O(n + k), unbeatable when the values come from a small range. In real code, use your language's built-in sort; it combines these ideas.
+
+The code samples have a tab per language, all four versions give the same answers on 1,200 random cases, and the step tables are printed by a program that runs the real code.
+
+---
+
+## Insertion sort: cards in your hand
+
+Pick up cards one at a time. Each new card slides left past every bigger card until it fits. The cards to the left of it are always sorted.
+
+<CodeTabs>
+
+```go
+// InsertionSort sorts a in place, like sorting cards in your hand: take
+// the next card and slide it left past every bigger one.
+func InsertionSort(a []int) {
+	for i := 1; i < len(a); i++ {
+		v := a[i] // the card to place; a[:i] is already sorted
+		j := i
+		for j > 0 && a[j-1] > v {
+			a[j] = a[j-1] // shift the bigger card one to the right
+			j--
+		}
+		a[j] = v // drop it into the gap
+	}
+}
+```
+
+```ts
+/** Sorts a in place, like sorting cards in your hand. */
+function insertionSort(a: number[]): void {
+  for (let i = 1; i < a.length; i++) {
+    const v = a[i]; // the card to place; a[0..i) is already sorted
+    let j = i;
+    while (j > 0 && a[j - 1] > v) {
+      a[j] = a[j - 1]; // shift the bigger card one to the right
+      j--;
+    }
+    a[j] = v; // drop it into the gap
+  }
+}
+```
+
+```rust
+/// Sorts a in place, like sorting cards in your hand.
+fn insertion_sort(a: &mut [i64]) {
+    for i in 1..a.len() {
+        let v = a[i]; // the card to place; a[..i] is already sorted
+        let mut j = i;
+        while j > 0 && a[j - 1] > v {
+            a[j] = a[j - 1]; // shift the bigger card one to the right
+            j -= 1;
+        }
+        a[j] = v; // drop it into the gap
+    }
+}
+```
+
+```ruby
+# Sorts a in place, like sorting cards in your hand.
+def insertion_sort!(a)
+  (1...a.size).each do |i|
+    v = a[i] # the card to place; a[0...i] is already sorted
+    j = i
+    while j.positive? && a[j - 1] > v
+      a[j] = a[j - 1] # shift the bigger card one to the right
+      j -= 1
+    end
+    a[j] = v # drop it into the gap
+  end
+  a
+end
+```
+
+</CodeTabs>
+
+Sorting `[5, 2, 4, 6, 1, 3]`:
+
+| Card | Shifted right | Hand after |
+|---|---|---|
+| 2 | 5 | 2 5 4 6 1 3 |
+| 4 | 5 | 2 4 5 6 1 3 |
+| 6 | – | 2 4 5 6 1 3 |
+| 1 | 6 5 4 2 | 1 2 4 5 6 3 |
+| 3 | 6 5 4 | 1 2 3 4 5 6 |
+
+The 6 didn't move at all, and the 1 had to pass everything. That's the whole story of insertion sort: each card costs as many steps as there are bigger cards before it.
+
+On random data, that's about n²/4 shifts, which is why 100,000 random numbers took 798 ms. On sorted data, no card moves, and the whole sort is one pass. That's the 0.18 ms. Nearly sorted data is almost as quick, and small lists are fast too. That's why built-in sorts switch to insertion sort for short pieces.
+
+---
+
+## Merge sort: split, then zip together
+
+Split the list in half, sort each half the same way, and merge the two sorted halves. A list of one item is already sorted, so the splitting stops there.
+
+The merge is the one from [part 4](/blog/linked-lists): look at the front of both halves, take the smaller, repeat.
+
+```text
+split:   38 27 43 | 3 9 82 10
+split:   38 | 27 43     3 9 | 82 10
+split:        27 | 43   3 | 9   82 | 10
+then merge back up, two sorted pieces at a time
+```
+
+<CodeTabs>
+
+```go
+// MergeSort returns a sorted copy of a: sort each half, then merge.
+func MergeSort(a []int) []int {
+	if len(a) <= 1 {
+		return append([]int{}, a...) // nothing to sort
+	}
+	mid := len(a) / 2
+	return merge(MergeSort(a[:mid]), MergeSort(a[mid:]))
+}
+
+// merge joins two sorted slices: always take the smaller front item.
+func merge(l, r []int) []int {
+	out := make([]int, 0, len(l)+len(r))
+	i, j := 0, 0
+	for i < len(l) && j < len(r) {
+		if l[i] <= r[j] { // <= keeps equal items in order: stable
+			out = append(out, l[i])
+			i++
+		} else {
+			out = append(out, r[j])
+			j++
+		}
+	}
+	out = append(out, l[i:]...) // one side is empty, the other
+	return append(out, r[j:]...) // is already sorted
+}
+```
+
+```ts
+/** A sorted copy of a: sort each half, then merge. */
+function mergeSort(a: number[]): number[] {
+  if (a.length <= 1) return [...a]; // nothing to sort
+  const mid = a.length >> 1;
+  return merge(mergeSort(a.slice(0, mid)), mergeSort(a.slice(mid)));
+}
+
+/** Joins two sorted arrays: always take the smaller front item. */
+function merge(l: number[], r: number[]): number[] {
+  const out: number[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < l.length && j < r.length) {
+    // <= keeps equal items in their order: stable
+    if (l[i] <= r[j]) out.push(l[i++]);
+    else out.push(r[j++]);
+  }
+  // one side is empty, the other is already sorted
+  return out.concat(l.slice(i), r.slice(j));
+}
+```
+
+```rust
+/// A sorted copy of a: sort each half, then merge.
+fn merge_sort(a: &[i64]) -> Vec<i64> {
+    if a.len() <= 1 {
+        return a.to_vec(); // nothing to sort
+    }
+    let (l, r) = a.split_at(a.len() / 2);
+    merge(&merge_sort(l), &merge_sort(r))
+}
+
+/// Joins two sorted slices: always take the smaller front item.
+fn merge(l: &[i64], r: &[i64]) -> Vec<i64> {
+    let mut out = Vec::with_capacity(l.len() + r.len());
+    let (mut i, mut j) = (0, 0);
+    while i < l.len() && j < r.len() {
+        if l[i] <= r[j] {
+            // <= keeps equal items in their order: stable
+            out.push(l[i]);
+            i += 1;
+        } else {
+            out.push(r[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&l[i..]); // one side is empty, the
+    out.extend_from_slice(&r[j..]); // other is already sorted
+    out
+}
+```
+
+```ruby
+# A sorted copy of a: sort each half, then merge.
+def merge_sort(a)
+  return a.dup if a.size <= 1 # nothing to sort
+
+  mid = a.size / 2
+  merge(merge_sort(a[0...mid]), merge_sort(a[mid..]))
+end
+
+# Joins two sorted arrays: always take the smaller front item.
+def merge(l, r)
+  out = []
+  i = j = 0
+  while i < l.size && j < r.size
+    if l[i] <= r[j] # <= keeps equal items in their order: stable
+      out << l[i]
+      i += 1
+    else
+      out << r[j]
+      j += 1
+    end
+  end
+  out + l[i..] + r[j..] # one side is empty, the other is sorted
+end
+```
+
+</CodeTabs>
+
+Every merge, in the order the code does them:
+
+| Merge | Left half | Right half | Merged |
+|---|---|---|---|
+| 1 | 27 | 43 | 27 43 |
+| 2 | 38 | 27 43 | 27 38 43 |
+| 3 | 3 | 9 | 3 9 |
+| 4 | 82 | 10 | 10 82 |
+| 5 | 3 9 | 10 82 | 3 9 10 82 |
+| 6 | 27 38 43 | 3 9 10 82 | 3 9 10 27 38 43 82 |
+
+Why O(n log n)? Halving 7 items takes 3 levels, and halving a million takes 20. On each level, the merges together touch every item once. So it's n work, log₂ n times, and that holds for every input: random, sorted, reversed.
+
+Two more things make merge sort special. It's **stable**: with `<=` in the merge, two equal items keep their original order. That matters when you sort orders by date and then by customer, and want each customer's orders to stay in date order. And it needs extra memory for the merged pieces, a copy of the list, where the others sort in place.
+
+---
+
+## Quicksort: one pivot at a time
+
+Pick one item, the **pivot**. Move everything smaller to its left and everything else to its right. Now the pivot is exactly where it belongs in the final list. Do the same with the left side and the right side.
+
+The moving is called **partitioning**. Walk through the list with a marker `store`: everything before `store` is smaller than the pivot. When you meet a smaller item, swap it to `store` and move the marker on.
+
+<CodeTabs>
+
+```go
+// QuickSort sorts a in place: put one pivot in its final place with
+// the smaller items left of it, then sort both sides the same way.
+func QuickSort(a []int) {
+	if len(a) <= 1 {
+		return
+	}
+	medianToEnd(a)
+	p := partition(a)
+	QuickSort(a[:p])
+	QuickSort(a[p+1:])
+}
+
+// medianToEnd moves the median of the first, middle and last item to
+// the end, so sorted input doesn't pick the worst pivot every time.
+func medianToEnd(a []int) {
+	lo, mid, hi := 0, len(a)/2, len(a)-1
+	if a[mid] < a[lo] {
+		a[mid], a[lo] = a[lo], a[mid]
+	}
+	if a[hi] < a[lo] {
+		a[hi], a[lo] = a[lo], a[hi]
+	}
+	if a[mid] < a[hi] {
+		a[mid], a[hi] = a[hi], a[mid]
+	}
+}
+
+// partition uses the last item as the pivot and returns its place.
+func partition(a []int) int {
+	pivot := a[len(a)-1]
+	store := 0 // a[:store] holds the items smaller than the pivot
+	for i := 0; i < len(a)-1; i++ {
+		if a[i] < pivot {
+			a[i], a[store] = a[store], a[i]
+			store++
+		}
+	}
+	a[store], a[len(a)-1] = a[len(a)-1], a[store] // pivot in place
+	return store
+}
+```
+
+```ts
+/** Sorts a[lo..hi] in place around one pivot at a time. */
+function quickSort(a: number[], lo = 0, hi = a.length - 1): void {
+  if (lo >= hi) return;
+  medianToEnd(a, lo, hi);
+  const p = partition(a, lo, hi);
+  quickSort(a, lo, p - 1);
+  quickSort(a, p + 1, hi);
+}
+
+const swap = (a: number[], i: number, j: number) =>
+  ([a[i], a[j]] = [a[j], a[i]]);
+
+/** Moves the median of first, middle and last to the end. */
+function medianToEnd(a: number[], lo: number, hi: number): void {
+  const mid = lo + ((hi - lo + 1) >> 1);
+  if (a[mid] < a[lo]) swap(a, mid, lo);
+  if (a[hi] < a[lo]) swap(a, hi, lo);
+  if (a[mid] < a[hi]) swap(a, mid, hi);
+}
+
+/** Uses a[hi] as the pivot and returns its final place. */
+function partition(a: number[], lo: number, hi: number): number {
+  const pivot = a[hi];
+  let store = lo; // a[lo..store) holds the items smaller than pivot
+  for (let i = lo; i < hi; i++) {
+    if (a[i] < pivot) swap(a, i, store++);
+  }
+  swap(a, store, hi); // the pivot goes to its place
+  return store;
+}
+```
+
+```rust
+/// Sorts a in place around one pivot at a time.
+fn quick_sort(a: &mut [i64]) {
+    if a.len() <= 1 {
+        return;
+    }
+    median_to_end(a);
+    let p = partition(a);
+    let (left, right) = a.split_at_mut(p);
+    quick_sort(left);
+    quick_sort(&mut right[1..]); // right[0] is the pivot
+}
+
+/// Moves the median of first, middle and last to the end.
+fn median_to_end(a: &mut [i64]) {
+    let (lo, mid, hi) = (0, a.len() / 2, a.len() - 1);
+    if a[mid] < a[lo] {
+        a.swap(mid, lo);
+    }
+    if a[hi] < a[lo] {
+        a.swap(hi, lo);
+    }
+    if a[mid] < a[hi] {
+        a.swap(mid, hi);
+    }
+}
+
+/// Uses the last item as the pivot and returns its final place.
+fn partition(a: &mut [i64]) -> usize {
+    let last = a.len() - 1;
+    let pivot = a[last];
+    let mut store = 0; // a[..store] holds the items smaller than pivot
+    for i in 0..last {
+        if a[i] < pivot {
+            a.swap(i, store);
+            store += 1;
+        }
+    }
+    a.swap(store, last); // the pivot goes to its place
+    store
+}
+```
+
+```ruby
+# Sorts a[lo..hi] in place around one pivot at a time.
+def quick_sort!(a, lo = 0, hi = a.size - 1)
+  return a if lo >= hi
+
+  median_to_end!(a, lo, hi)
+  p = partition!(a, lo, hi)
+  quick_sort!(a, lo, p - 1)
+  quick_sort!(a, p + 1, hi)
+end
+
+# Moves the median of first, middle and last to the end.
+def median_to_end!(a, lo, hi)
+  mid = lo + ((hi - lo + 1) / 2)
+  a[mid], a[lo] = a[lo], a[mid] if a[mid] < a[lo]
+  a[hi], a[lo] = a[lo], a[hi] if a[hi] < a[lo]
+  a[mid], a[hi] = a[hi], a[mid] if a[mid] < a[hi]
+end
+
+# Uses a[hi] as the pivot and returns its final place.
+def partition!(a, lo, hi)
+  pivot = a[hi]
+  store = lo # a[lo...store] holds the items smaller than pivot
+  (lo...hi).each do |i|
+    next unless a[i] < pivot
+
+    a[i], a[store] = a[store], a[i]
+    store += 1
+  end
+  a[store], a[hi] = a[hi], a[store] # the pivot goes to its place
+  store
+end
+```
+
+</CodeTabs>
+
+One partition of `[7, 2, 1, 8, 6, 3, 5, 4]`. The pivot is the middle value of the first, middle and last item: 7, 6 and 4 give 6. It's moved to the end first: `[4, 2, 1, 8, 7, 3, 5, 6]`.
+
+| i | a[i] | Smaller than pivot? | Array after | store |
+|---|---|---|---|---|
+| 0 | 4 | yes: already at the front | 4 2 1 8 7 3 5 6 | 1 |
+| 1 | 2 | yes: already at the front | 4 2 1 8 7 3 5 6 | 2 |
+| 2 | 1 | yes: already at the front | 4 2 1 8 7 3 5 6 | 3 |
+| 3 | 8 | no | 4 2 1 8 7 3 5 6 | 3 |
+| 4 | 7 | no | 4 2 1 8 7 3 5 6 | 3 |
+| 5 | 3 | yes: swap with place 3 | 4 2 1 3 7 8 5 6 | 4 |
+| 6 | 5 | yes: swap with place 4 | 4 2 1 3 5 8 7 6 | 5 |
+| end | | pivot to place 5 | 4 2 1 3 5 6 7 8 | |
+
+The 6 is now at place 5 for good. The left side `4 2 1 3 5` and the right side `7 8` get sorted next, separately.
+
+### Why the pivot choice matters
+
+A good pivot splits the list roughly in half, and then quicksort is O(n log n) like merge sort. A bad pivot splits off nothing: one side empty, the other holding everything else. Do that every time and it's O(n²).
+
+The simplest textbook version uses the last item as the pivot. On sorted data, the last item is the biggest, so every split is as bad as possible. That's the 3.2 seconds. Taking the middle value of three items fixes it: on the same sorted input, 1.1 ms.
+
+| 100,000 items, already sorted | Time |
+|---|---|
+| quicksort, last item as pivot | 3,216 ms |
+| merge sort | 5.3 ms |
+| quicksort, middle of three | 1.1 ms |
+| insertion sort | 0.18 ms |
+
+### The surprise: duplicates
+
+On a million random numbers between 0 and 999, this quicksort took 204 ms, twice as long as merge sort. With numbers over the whole integer range, it took 59 ms, the fastest of all.
+
+The difference is duplicates. A million numbers from only a thousand values means about a thousand copies of each. This partition sends every copy of the pivot to the right side, so a stretch of equal numbers splits as badly as sorted data. The fix is a **three-way partition**, smaller / equal / bigger, which puts all the copies in place at once. Built-in sorts do that, and that's part of why they won this round.
+
+---
+
+## Counting sort: don't compare at all
+
+Exam scores from 0 to 100, ages, star ratings: when values come from a small range, you don't need to compare them. Count how many of each value there are, then write them out in order.
+
+<CodeTabs>
+
+```go
+// CountingSort sorts values between 0 and max without comparing them:
+// count how often each value appears, then write them out in order.
+func CountingSort(a []int, max int) []int {
+	counts := make([]int, max+1)
+	for _, v := range a {
+		counts[v]++
+	}
+	out := make([]int, 0, len(a))
+	for v, c := range counts {
+		for range c {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+```
+
+```ts
+/** Sorts values between 0 and max by counting them. */
+function countingSort(a: number[], max: number): number[] {
+  const counts = new Array<number>(max + 1).fill(0);
+  for (const v of a) counts[v]++;
+  const out: number[] = [];
+  counts.forEach((c, v) => {
+    for (let k = 0; k < c; k++) out.push(v);
+  });
+  return out;
+}
+```
+
+```rust
+/// Sorts values between 0 and max by counting them.
+fn counting_sort(a: &[usize], max: usize) -> Vec<usize> {
+    let mut counts = vec![0; max + 1];
+    for &v in a {
+        counts[v] += 1;
+    }
+    let mut out = Vec::with_capacity(a.len());
+    for (v, &c) in counts.iter().enumerate() {
+        out.extend(std::iter::repeat_n(v, c));
+    }
+    out
+}
+```
+
+```ruby
+# Sorts values between 0 and max by counting them.
+def counting_sort(a, max)
+  counts = Array.new(max + 1, 0)
+  a.each { |v| counts[v] += 1 }
+  counts.each_with_index.flat_map { |c, v| [v] * c }
+end
+```
+
+</CodeTabs>
+
+Sorting `[3, 1, 4, 1, 5, 2, 3]`, values 0 to 5:
+
+| Value | Count | Written out |
+|---|---|---|
+| 0 | 0 | – |
+| 1 | 2 | 1 1 |
+| 2 | 1 | 2 |
+| 3 | 2 | 3 3 |
+| 4 | 1 | 4 |
+| 5 | 1 | 5 |
+
+One pass to count, one pass to write: O(n + k), where k is the size of the range. A million numbers between 0 and 999 took 0.9 ms, 35 times faster than the built-in sort.
+
+The catch is k. Sorting a few numbers between 0 and a billion would mean a billion counters. And it only sorts the values themselves; sorting whole records by a small key needs a slightly longer version that remembers positions.
+
+---
+
+## All of them, measured
+
+Random numbers between 0 and 999:
+
+| Items | Insertion | Merge | Quick | Built-in | Counting |
+|---|---|---|---|---|---|
+| 1,000 | 0.095 ms | 0.066 ms | 0.025 ms | 0.022 ms | 0.004 ms |
+| 10,000 | 7.9 ms | 0.82 ms | 0.36 ms | 0.35 ms | 0.013 ms |
+| 100,000 | 798 ms | 9.5 ms | 5.6 ms | 3.3 ms | 0.083 ms |
+| 1,000,000 | (too slow) | 94 ms | 204 ms | 32 ms | 0.9 ms |
+
+Insertion sort grows a hundred times for every ten times more items, the O(n²) signature. Merge and quick grow a bit more than ten times. Counting sort barely grows.
+
+The built-in sort, Go's `slices.Sort`, was the best comparison sort in almost every row. It's a quicksort with a smarter pivot, a three-way split for duplicates, insertion sort for small pieces and a fallback when things go badly. Other languages have similar mixes: Rust's `sort_unstable`, and the stable sorts in JavaScript, Python and Rust's `sort`, which are merge sorts that take advantage of runs that are already in order.
+
+---
+
+## How to recognise them
+
+| The situation | Use |
+|---|---|
+| normal data, normal code | the built-in sort |
+| equal items must keep their order | a stable sort (merge sort, or the stable built-in) |
+| tiny or nearly sorted lists | insertion sort |
+| small range of whole numbers | counting sort |
+| interview: "sort without the library" | merge sort is the easiest to get right |
+| only the top 10 of a million | don't sort everything: a heap (part 9) |
+
+---
+
+## Common questions
+
+**Why can't comparison sorts beat n log n?** Each comparison answers one yes/no question, and there are n! possible orders to tell apart. That takes about log₂(n!) questions, which works out to roughly n log₂ n. Counting sort escapes this by not comparing.
+
+**Is JavaScript's sort safe for numbers?** Not by default. `[10, 9, 1].sort()` compares the items as text and gives `[1, 10, 9]`. Pass a compare function: `.sort((a, b) => a - b)`.
+
+**When is sorting the wrong tool?** When you only need one thing from it. The smallest item is one pass. The top k items is a heap. "Have I seen this before?" is a set, which [part 2](/blog/hash-maps-and-sets) compared with sorting. And searching once doesn't pay for a sort, as [part 5](/blog/binary-search) measured.
+
+**What does "in place" mean?** The sort rearranges the list it was given, using only a little extra memory. Insertion sort and quicksort are in place. Merge sort, in this simple form, builds new lists.
+
+---
+
+## Looking back
+
+Insertion sort is simple and wins on small or nearly sorted lists. Merge sort is O(n log n) every time and stable. Quicksort is usually the fastest, as long as the pivot is chosen well and duplicates are handled. Counting sort skips comparisons entirely when the values allow it.
+
+And the measurements kept contradicting the textbook summary. The slowest algorithm won on sorted data, the fastest lost on duplicates, and the built-in sort beat everything I wrote by mixing all of them.
+
+Next in the series: recursion and backtracking, where a function calls itself to explore every choice, and undoes it when the choice leads nowhere.
