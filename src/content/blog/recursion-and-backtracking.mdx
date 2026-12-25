@@ -1,0 +1,571 @@
+---
+title: "Recursion and Backtracking: Try Everything, Undo, Try the Next"
+excerpt: "Placing 8 queens on a chess board took 16.7 million board checks the obvious way, and 2,056 moves with backtracking. How a function that calls itself explores every choice, why it has to undo each one, and the one-line bug that fills your results with empty lists."
+publishedAt: 2026-12-27T21:00:00Z
+readingTime: 8
+tags: ["algorithms", "recursion", "backtracking", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Put 8 queens on a chess board so that none of them can attack another. No two in the same row, column or diagonal.
+
+The obvious way: put one queen in each row, try every combination, and check each finished board. That's 8⁸, or **16,777,216 boards**, and it took 93 ms.
+
+The backtracking way: place queens one row at a time, and the moment a square is attacked, don't go there. If a row has no safe square left, go back and move the previous queen. That found all 92 solutions after trying **2,056 placements**, in 0.075 ms.
+
+Both are "try everything". The second one notices early when "everything" includes a lot of hopeless boards, and skips them. That's backtracking, and it's built on recursion: a function that calls itself.
+
+**The short version:** a **recursive** function solves a problem by calling itself on a smaller version of it, until it reaches a **base case** small enough to answer directly. **Backtracking** uses recursion to explore choices: make a choice, explore everything that follows from it, **undo** the choice, try the next one. It lists every subset, every order, every arrangement. It's exponential by nature, so the art is **pruning**: stopping a branch as soon as it can't lead anywhere.
+
+The code samples have a tab per language, all four versions give the same answers on 1,200 cases, and the traces are printed by a program that runs the real code.
+
+---
+
+## Recursion: a smaller version of the same problem
+
+Fibonacci numbers go 0, 1, 1, 2, 3, 5, 8, 13: each is the sum of the two before it. That definition is already recursive, so the code can be too.
+
+<CodeTabs>
+
+```go
+// Fib is the n-th Fibonacci number, the naive recursive way: it calls
+// itself twice, so the number of calls almost doubles with every n.
+func Fib(n int) int {
+	if n < 2 {
+		return n // base case: stop calling
+	}
+	return Fib(n-1) + Fib(n-2) // two smaller versions of the problem
+}
+```
+
+```ts
+/** The n-th Fibonacci number, the naive recursive way. */
+function fib(n: number): number {
+  if (n < 2) return n; // base case: stop calling
+  return fib(n - 1) + fib(n - 2); // two smaller versions of the problem
+}
+```
+
+```rust
+/// The n-th Fibonacci number, the naive recursive way.
+fn fib(n: u64) -> u64 {
+    if n < 2 {
+        return n; // base case: stop calling
+    }
+    fib(n - 1) + fib(n - 2) // two smaller versions of the problem
+}
+```
+
+```ruby
+# The n-th Fibonacci number, the naive recursive way.
+def fib(n)
+  return n if n < 2 # base case: stop calling
+
+  fib(n - 1) + fib(n - 2) # two smaller versions of the problem
+end
+```
+
+</CodeTabs>
+
+Every recursive function has the same two parts. The **base case** answers directly, here for 0 and 1. The **recursive case** calls the function on smaller inputs and combines the answers. Forget the base case and the function calls itself forever.
+
+Here are all the calls for `fib(4)`, printed by the real code, each call indented under the one that made it:
+
+```text
+fib(4)
+    fib(3)
+        fib(2)
+            fib(1)
+            fib(0)
+        fib(1)
+    fib(2)
+        fib(1)
+        fib(0)
+```
+
+Nine calls for `fib(4)`, and `fib(2)` was computed twice. Higher up it gets much worse, because every call makes two more:
+
+| n | Calls | Time |
+|---|---|---|
+| 10 | 177 | 0.0004 ms |
+| 20 | 21,891 | 0.05 ms |
+| 30 | 2,692,537 | 6.7 ms |
+| 40 | 331,160,281 | 1,053 ms |
+
+Each step of 10 makes it about 120 times slower. The fix is to remember answers you've already computed, and that's the start of dynamic programming, the last part of this series. Here, the point is the shape: recursion is great at exploring a tree of possibilities, and it explores *all* of it unless you stop it.
+
+### Where the calls live
+
+Each call that hasn't finished yet waits on the **call stack**, the same last-in-first-out stack from [part 3](/blog/stacks-and-queues). `fib(4)` waits for `fib(3)`, which waits for `fib(2)`, and so on. The stack has a size limit, and a recursion that goes too deep crashes. I measured how deep a tiny function could go:
+
+| Language | Deepest call before the crash |
+|---|---|
+| Ruby | 10,919 |
+| Node | 10,346 |
+| Rust (debug build) | more than 50,000, less than 200,000 |
+| Go | 10,000,000 and still fine (its stacks grow) |
+
+Bigger functions use more stack per call and crash sooner. For a recursion that might go 100,000 levels deep, say along a long linked list, use a loop instead.
+
+---
+
+## Subsets: take it or leave it
+
+**The problem:** list every subset of `[1, 2, 3]`. There are eight, from `[]` to `[1, 2, 3]`.
+
+For each number there are two choices: take it or leave it. Backtracking explores both. Keep a `path` with the choices made so far. Take the number, explore everything after it, then **undo** by removing it again, and explore leaving it out.
+
+<CodeTabs>
+
+```go
+// Subsets returns every subset of nums: for each number, take it or
+// leave it, and explore both choices.
+func Subsets(nums []int) [][]int {
+	out := [][]int{}
+	path := []int{} // the choices made so far
+	var walk func(i int)
+	walk = func(i int) {
+		if i == len(nums) {
+			// Record a copy: path keeps changing after this.
+			out = append(out, append([]int{}, path...))
+			return
+		}
+		path = append(path, nums[i]) // choose: take nums[i]
+		walk(i + 1)
+		path = path[:len(path)-1] // undo the choice
+		walk(i + 1)               // and explore leaving it out
+	}
+	walk(0)
+	return out
+}
+```
+
+```ts
+/** Every subset of nums: take each number or leave it. */
+function subsets(nums: number[]): number[][] {
+  const out: number[][] = [];
+  const path: number[] = []; // the choices made so far
+  const walk = (i: number): void => {
+    if (i === nums.length) {
+      out.push([...path]); // a copy: path keeps changing after this
+      return;
+    }
+    path.push(nums[i]); // choose: take nums[i]
+    walk(i + 1);
+    path.pop(); // undo the choice
+    walk(i + 1); // and explore leaving it out
+  };
+  walk(0);
+  return out;
+}
+```
+
+```rust
+/// Every subset of nums: take each number or leave it.
+fn subsets(nums: &[i64]) -> Vec<Vec<i64>> {
+    fn walk(
+        nums: &[i64],
+        i: usize,
+        path: &mut Vec<i64>,
+        out: &mut Vec<Vec<i64>>,
+    ) {
+        if i == nums.len() {
+            out.push(path.clone()); // a copy: path keeps changing
+            return;
+        }
+        path.push(nums[i]); // choose: take nums[i]
+        walk(nums, i + 1, path, out);
+        path.pop(); // undo the choice
+        walk(nums, i + 1, path, out); // and explore leaving it out
+    }
+    let mut out = Vec::new();
+    walk(nums, 0, &mut Vec::new(), &mut out);
+    out
+}
+```
+
+```ruby
+# Every subset of nums: take each number or leave it.
+def subsets(nums)
+  out = []
+  path = [] # the choices made so far
+  walk = lambda do |i|
+    if i == nums.size
+      out << path.dup # a copy: path keeps changing after this
+      next
+    end
+    path.push(nums[i]) # choose: take nums[i]
+    walk.call(i + 1)
+    path.pop # undo the choice
+    walk.call(i + 1) # and explore leaving it out
+  end
+  walk.call(0)
+  out
+end
+```
+
+</CodeTabs>
+
+Every call, printed by the real code. Each line shows the path so far:
+
+```text
+[]  take 1?
+    [1]  take 2?
+        [1 2]  take 3?
+            [1 2 3]  <- record
+            [1 2]  <- record
+        [1]  take 3?
+            [1 3]  <- record
+            [1]  <- record
+    []  take 2?
+        [2]  take 3?
+            [2 3]  <- record
+            [2]  <- record
+        []  take 3?
+            [3]  <- record
+            []  <- record
+```
+
+Every level doubles the paths, so n numbers give 2ⁿ subsets. 20 numbers make 1,048,576 of them, which took 135 ms. Thirty would be a billion. Backtracking can't make that smaller, because every one of them is part of the answer.
+
+### The empty-lists bug
+
+Look at the line that records a result: it saves a *copy* of the path. Save `path` itself and every saved result points at the same list, which keeps changing. When the search ends, the path is empty again, so you get eight empty lists. It's probably the most common backtracking bug, and my tests caught it at once when I planted it.
+
+---
+
+## Permutations: every order
+
+**The problem:** list every order of `[1, 2, 3]`.
+
+Now each place in the result can hold any number that isn't used yet. Loop over the numbers, skip the used ones, choose one, explore, then undo: remove it from the path and mark it unused, so a later round can put it somewhere else.
+
+<CodeTabs>
+
+```go
+// Permutations returns every order of nums (all different): pick any
+// unused number for the next place, explore, then put it back.
+func Permutations(nums []int) [][]int {
+	out := [][]int{}
+	path := []int{}
+	used := make([]bool, len(nums))
+	var walk func()
+	walk = func() {
+		if len(path) == len(nums) {
+			out = append(out, append([]int{}, path...))
+			return
+		}
+		for i, v := range nums {
+			if used[i] {
+				continue
+			}
+			used[i] = true // choose v for this place
+			path = append(path, v)
+			walk()
+			path = path[:len(path)-1] // undo, so the next loop
+			used[i] = false           // round can use v later
+		}
+	}
+	walk()
+	return out
+}
+```
+
+```ts
+/** Every order of nums (all different). */
+function permutations(nums: number[]): number[][] {
+  const out: number[][] = [];
+  const path: number[] = [];
+  const used = new Array<boolean>(nums.length).fill(false);
+  const walk = (): void => {
+    if (path.length === nums.length) {
+      out.push([...path]);
+      return;
+    }
+    nums.forEach((v, i) => {
+      if (used[i]) return;
+      used[i] = true; // choose v for this place
+      path.push(v);
+      walk();
+      path.pop(); // undo, so a later round can use v
+      used[i] = false;
+    });
+  };
+  walk();
+  return out;
+}
+```
+
+```rust
+/// Every order of nums (all different).
+fn permutations(nums: &[i64]) -> Vec<Vec<i64>> {
+    fn walk(
+        nums: &[i64],
+        used: &mut [bool],
+        path: &mut Vec<i64>,
+        out: &mut Vec<Vec<i64>>,
+    ) {
+        if path.len() == nums.len() {
+            out.push(path.clone());
+            return;
+        }
+        for i in 0..nums.len() {
+            if used[i] {
+                continue;
+            }
+            used[i] = true; // choose nums[i] for this place
+            path.push(nums[i]);
+            walk(nums, used, path, out);
+            path.pop(); // undo, so a later round can use it
+            used[i] = false;
+        }
+    }
+    let mut out = Vec::new();
+    let mut used = vec![false; nums.len()];
+    walk(nums, &mut used, &mut Vec::new(), &mut out);
+    out
+}
+```
+
+```ruby
+# Every order of nums (all different).
+def permutations(nums)
+  out = []
+  path = []
+  used = Array.new(nums.size, false)
+  walk = lambda do
+    if path.size == nums.size
+      out << path.dup
+      next
+    end
+    nums.each_with_index do |v, i|
+      next if used[i]
+
+      used[i] = true # choose v for this place
+      path.push(v)
+      walk.call
+      path.pop # undo, so a later round can use v
+      used[i] = false
+    end
+  end
+  walk.call
+  out
+end
+```
+
+</CodeTabs>
+
+The real code produces them in this order: `[1 2 3]`, `[1 3 2]`, `[2 1 3]`, `[2 3 1]`, `[3 1 2]`, `[3 2 1]`. First everything that starts with 1, then with 2, then with 3.
+
+n numbers have n! orders: 6 for 3, 40,320 for 8, and 3,628,800 for 10, which took 561 ms. Forget to mark a number unused again and every branch after the first finds it still taken; the tests failed straight away.
+
+---
+
+## N-queens: give up early
+
+Back to the queens. One queen per row, so the search places a queen in row 0, then row 1, and so on. Before placing one, it checks whether the square is attacked. That check is three lookups: is the column taken, and is either diagonal taken? Squares on the same `/` diagonal have the same `row + col`, and on the same `\` diagonal the same `row − col`.
+
+<CodeTabs>
+
+```go
+// Queens counts the ways to place n queens on an n×n board with no two
+// attacking each other: one queen per row, and give up on a square as
+// soon as it's attacked instead of finishing the board first.
+func Queens(n int) int {
+	cols := make([]bool, n)
+	diag := make([]bool, 2*n) // row+col is the same along a / line
+	anti := make([]bool, 2*n) // row-col+n is the same along a \ line
+	var place func(row int) int
+	place = func(row int) int {
+		if row == n {
+			return 1 // every row has a queen: one solution
+		}
+		count := 0
+		for c := range n {
+			if cols[c] || diag[row+c] || anti[row-c+n] {
+				continue // attacked: prune this whole branch
+			}
+			cols[c], diag[row+c], anti[row-c+n] = true, true, true
+			count += place(row + 1)
+			cols[c], diag[row+c], anti[row-c+n] = false, false, false
+		}
+		return count
+	}
+	return place(0)
+}
+```
+
+```ts
+/** The number of ways to place n queens that don't attack. */
+function queens(n: number): number {
+  const cols = new Array<boolean>(n).fill(false);
+  const diag = new Array<boolean>(2 * n).fill(false); // row+col: /
+  const anti = new Array<boolean>(2 * n).fill(false); // row-col+n: \
+  const place = (row: number): number => {
+    if (row === n) return 1; // every row has a queen
+    let count = 0;
+    for (let c = 0; c < n; c++) {
+      if (cols[c] || diag[row + c] || anti[row - c + n]) continue;
+      cols[c] = diag[row + c] = anti[row - c + n] = true;
+      count += place(row + 1);
+      cols[c] = diag[row + c] = anti[row - c + n] = false; // undo
+    }
+    return count;
+  };
+  return place(0);
+}
+```
+
+```rust
+/// The number of ways to place n queens that don't attack.
+fn queens(n: usize) -> u64 {
+    struct Board {
+        n: usize,
+        cols: Vec<bool>,
+        diag: Vec<bool>, // row+col is the same along a / line
+        anti: Vec<bool>, // row+n-col is the same along a \ line
+    }
+    fn place(b: &mut Board, row: usize) -> u64 {
+        if row == b.n {
+            return 1; // every row has a queen
+        }
+        let mut count = 0;
+        for c in 0..b.n {
+            let (d, a) = (row + c, row + b.n - c);
+            if b.cols[c] || b.diag[d] || b.anti[a] {
+                continue; // attacked: prune this whole branch
+            }
+            (b.cols[c], b.diag[d], b.anti[a]) = (true, true, true);
+            count += place(b, row + 1);
+            (b.cols[c], b.diag[d], b.anti[a]) = (false, false, false);
+        }
+        count
+    }
+    let mut b = Board {
+        n,
+        cols: vec![false; n],
+        diag: vec![false; 2 * n],
+        anti: vec![false; 2 * n],
+    };
+    place(&mut b, 0)
+}
+```
+
+```ruby
+# The number of ways to place n queens that don't attack.
+def queens(n)
+  cols = Array.new(n, false)
+  diag = Array.new(2 * n, false) # row+col is the same along a / line
+  anti = Array.new(2 * n, false) # row-col+n: the same along a \ line
+  place = lambda do |row|
+    return 1 if row == n # every row has a queen
+
+    (0...n).sum do |c|
+      next 0 if cols[c] || diag[row + c] || anti[row - c + n]
+
+      cols[c] = diag[row + c] = anti[row - c + n] = true
+      found = place.call(row + 1)
+      cols[c] = diag[row + c] = anti[row - c + n] = false # undo
+      found
+    end
+  end
+  place.call(0)
+end
+```
+
+</CodeTabs>
+
+The search on a 4×4 board, up to the first solution:
+
+| Step | Row | What happens |
+|---|---|---|
+| 1 | 0 | place in column 0 |
+| 2 | 1 | place in column 2 |
+| 3 | 2 | no safe column left: go back up |
+| 4 | 1 | place in column 3 |
+| 5 | 2 | place in column 1 |
+| 6 | 3 | no safe column left: go back up |
+| 7 | 2 | every safe column tried: go back up |
+| 8 | 1 | every safe column tried: go back up |
+| 9 | 0 | place in column 1 |
+| 10 | 1 | place in column 3 |
+| 11 | 2 | place in column 0 |
+| 12 | 3 | place in column 2 |
+| 13 | – | every row has a queen: solution |
+
+```text
+. Q . .
+. . . Q
+Q . . .
+. . Q .
+```
+
+Step 3 is where backtracking pays off. With queens at column 0 and 2, every square in row 2 is attacked. The obvious version would still fill rows 2 and 3 in every possible way, 16 boards, and reject each one at the end. Backtracking rejects them all with one check and moves the row 1 queen instead.
+
+| n | Solutions | Placements tried | Time | Every board instead |
+|---|---|---|---|---|
+| 6 | 4 | 152 | 0.008 ms | 46,656 boards, 0.32 ms |
+| 8 | 92 | 2,056 | 0.075 ms | 16,777,216 boards, 93 ms |
+| 10 | 724 | 35,538 | 1.8 ms | 10 billion boards |
+| 12 | 14,200 | 856,188 | 43 ms | 8.9 trillion boards |
+
+I didn't run the last two the obvious way. At the speed of n = 8, ten billion boards would take about a minute, and 8.9 trillion more than half a day.
+
+Sudoku solvers, crossword fillers and timetable planners work the same way: fill one slot, check the rules right away, back up when a slot has no valid option.
+
+---
+
+## The template
+
+Almost every backtracking solution has the same shape:
+
+```text
+explore(state):
+  if state is complete:
+    record a copy
+    return
+  for each allowed choice:
+    make the choice
+    explore(the new state)
+    undo the choice
+```
+
+Pruning lives in "allowed": the earlier a choice is ruled out, the more of the tree is skipped.
+
+The three questions to answer for a new problem: what's a complete state, what are the choices at each step, and which choices can you rule out early?
+
+---
+
+## How to recognise it
+
+| The problem says | Try |
+|---|---|
+| all subsets, all combinations | take it or leave it |
+| all orders, all arrangements | choose an unused item for each place |
+| place items under rules (queens, sudoku, schedules) | backtracking with early checks |
+| a problem defined by smaller versions of itself | recursion with a clear base case |
+| the same smaller problem solved again and again | remember the answers: dynamic programming (part 11) |
+
+---
+
+## Common questions
+
+**Is recursion slower than a loop?** A little, because every call costs some bookkeeping. For a tree of choices, recursion is far clearer than managing your own stack, and the choices cost more than the calls. For a simple walk down a list, a loop is better, and it can't run out of stack.
+
+**Why is "undo" necessary?** Because one `path` is shared by the whole search. After exploring "take 2", the path must look exactly as it did before, or the "leave 2" branch starts from the wrong state. Some people pass a fresh copy into each call instead; that avoids the undo but copies at every step.
+
+**How do I handle duplicates, like subsets of `[1, 2, 2]`?** Sort first, and when two neighbours are equal, skip the second one at the same level of the search. Otherwise `[1, 2]` appears twice.
+
+**Is backtracking the same as depth-first search?** Very close. Backtracking is a depth-first search through the tree of choices. Part 10, on graphs, does the same walk on maps and networks.
+
+---
+
+## Looking back
+
+Recursion solves a problem with a smaller version of itself and stops at a base case. Every unfinished call waits on the call stack, which has a limit.
+
+Backtracking uses recursion to try every choice: choose, explore, undo, try the next. When the answer is every subset or every order, it can't be faster than the size of the answer. When the answer must follow rules, checking them early cuts the search from millions of boards to a few thousand moves.
+
+Next in the series: trees, where recursion feels at home, and a sorted tree keeps data searchable while it changes.
