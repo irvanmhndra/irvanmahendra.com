@@ -1,0 +1,521 @@
+---
+title: "Designing a Unique ID Generator: 64 Bits, No Questions Asked"
+excerpt: "How do a thousand servers make ids without asking each other and never repeat one? A Snowflake id is a clock, a server number and a counter. What happens when the clock goes back, why two servers end up with the same number, a lease that even a frozen server can't break, what each kind of id does to a database index, and two duplicate bugs that 31 green tests didn't see."
+publishedAt: 2026-12-26T09:40:00Z
+readingTime: 14
+tags: ["system-design", "distributed-systems", "postgres"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Every order, message and photo needs an id. With one database, you never think about it: the table has a column that counts up, and that's that.
+
+Then the app grows. Orders go to four databases, and each of them counts 1, 2, 3. Now there are four orders with number 17. Or a phone wants to create a message while offline, and there's no database to ask at all.
+
+So here's the question, and it's a popular one in interviews: **how do many servers make ids without asking each other, and never make the same one twice?**
+
+I built one to find out, then killed servers and froze them to see if it would repeat itself. It didn't. But a test of a very different kind found two bugs that it had anyway, and they're my favourite part of this article.
+
+**The short version:** a **Snowflake** id is a 64-bit number made of three parts: the time in milliseconds, the number of the server, and a counter. A server makes one in memory in 0.35 µs, against 35 µs for asking a database on the same machine, and sorting by id sorts by time. Two things can make it repeat: **a clock that goes back** (wait a little, or refuse) and **two servers with the same number**. For the second one, servers borrow their number with a lease, and the trick is what the lease limits: not how long you may *work*, but which *times you may write into ids*. Then even a server that was frozen for an hour can't do any harm. If you don't need 64 bits, **UUID v7** gives you nearly the same thing with no server numbers at all.
+
+In the tabs, the Ruby is the core of the app's own code, and Go, TypeScript and Rust are translations. All of them got the same 13,000 clock readings, including clocks that jump back, and gave exactly the same answers.
+
+---
+
+## Do you even need this?
+
+Honestly: usually not. If all your rows live in one Postgres database, use its counter:
+
+```sql
+CREATE TABLE orders (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY
+);
+```
+
+It's fast, small and can't go wrong. You need something else when one of these is true:
+
+- **There are several databases**, and an id must be unique in all of them.
+- **You need the id before saving**, for example to name a file or to put it in a message that goes out at the same time.
+- **Asking takes too long.** A trip to the database costs perhaps half a millisecond in a data center. For a chat service that stores 100,000 messages a second, that's a lot of trips.
+
+---
+
+## The options
+
+| | Size | In order? | What it needs |
+|---|---|---|---|
+| Counter in one database | 8 bytes | yes | a trip for every id |
+| Blocks from a database | 8 bytes | only within a server | a trip for every 1,000 ids |
+| **Snowflake** | 8 bytes | by time, roughly | a number for every server, good clocks |
+| **UUID v7** | 16 bytes | by time, roughly | nothing |
+| UUID v4 | 16 bytes | no | nothing |
+
+**Blocks** deserve a word, because they're so simple. A server says "give me a thousand", the database moves its counter from 5,000 to 6,000, and the server hands out 5,000 to 5,999 from memory:
+
+```sql
+UPDATE blocks SET next = next + 1000
+WHERE name = 'orders' RETURNING next;
+```
+
+One trip per thousand ids, and no clocks involved. The price is that ids from different servers aren't in any order, and a server that crashes takes the rest of its block with it, so there are gaps.
+
+Gaps sound bad, but an ordinary database counter has them too: a transaction that's rolled back doesn't return its number. If you need numbers *without* gaps, for invoices say, that's a different problem. It needs a row that is locked until the invoice is saved.
+
+---
+
+## 64 bits, three parts
+
+A Snowflake id (Twitter invented it in 2010) is like the stamp on a parcel: when, where, and which one of that moment.
+
+```mermaid
+flowchart LR
+  Z["1 bit<br/>always 0"] --- T["41 bits<br/>milliseconds since 2026"] --- W["10 bits<br/>server 0 to 1023"] --- S["12 bits<br/>counter 0 to 4095"]
+```
+
+- **41 bits of time** last for 69 years, counted from a day you choose.
+- **10 bits of server** make 1,024 servers.
+- **12 bits of counter** make 4,096 ids per millisecond, for each server. That's 4 million a second, and you'll hardly ever use them up.
+- **The first bit stays 0**, because most databases and languages only have signed numbers, and a 1 there would make the id negative.
+
+Why is time first? Because the first bits decide when you compare two numbers. A later id is a larger id. So "the newest 50 messages" is simply the 50 largest ids. And "everything since yesterday" is a range of the primary key: compute the smallest id of that moment, and ask for all ids above it. You don't need a second index on `created_at`.
+
+"Roughly" by time, though. Two servers in the same millisecond, or two whose clocks are 5 ms apart, can come in either order. If you need the *exact* order of events, no id gives it to you. You need one place where all events pass through, which is what [Raft](/blog/designing-raft) or [a log like Kafka](/blog/designing-kafka) is for.
+
+---
+
+## The generator
+
+Without the special cases, it's three lines: read the clock, count up if it's still the same millisecond, put the parts together. The rest of the code is about clocks.
+
+<CodeTabs>
+
+```go
+const (
+	Epoch     = 1_767_225_600_000 // 2026-01-01, in milliseconds
+	Sequences = 1 << 12
+	Tolerance = 10 // ms the clock may go back unnoticed
+)
+
+var (
+	ErrClock = errors.New("the clock went back")
+	ErrLease = errors.New("outside the lease")
+)
+
+type Snowflake struct {
+	mu          sync.Mutex
+	Worker      int64
+	After, Till int64 // the only times it may use
+	Clock       func() int64
+	last, seq   int64
+}
+
+func (s *Snowflake) Next() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now, err := s.now()
+	if err != nil {
+		return 0, err
+	}
+	seq := int64(0)
+	if now == s.last {
+		seq = s.seq + 1
+	}
+	// All 4096 of this millisecond are gone: wait for the next.
+	for seq == Sequences {
+		if now, err = s.now(); err != nil {
+			return 0, err
+		}
+		if now > s.last {
+			seq = 0
+		}
+	}
+	if now <= s.After || now > s.Till {
+		return 0, ErrLease
+	}
+	// Only now: a refusal above must not leave half a change.
+	s.last, s.seq = now, seq
+	return (now-Epoch)<<22 | s.Worker<<12 | seq, nil
+}
+
+func (s *Snowflake) now() (int64, error) {
+	t := s.Clock()
+	if s.last-t > Tolerance {
+		return 0, ErrClock
+	}
+	return max(t, s.last), nil // a bit back: stay where we are
+}
+```
+
+```ts
+const EPOCH = 1_767_225_600_000; // 2026-01-01, in milliseconds
+const SEQUENCES = 1 << 12;
+const TOLERANCE = 10; // ms the clock may go back unnoticed
+
+class Snowflake {
+  private last = 0;
+  private seq = 0;
+  private worker: number;
+  private window: [number, number];
+  private clock: () => number;
+
+  // window: [after, till], the only times it may use
+  constructor(
+    worker: number,
+    window: [number, number],
+    clock: () => number = Date.now,
+  ) {
+    this.worker = worker;
+    this.window = window;
+    this.clock = clock;
+  }
+
+  // A bigint, because a number is only exact up to 2^53.
+  next(): bigint {
+    let now = this.now();
+    let seq = now === this.last ? this.seq + 1 : 0;
+    // All 4096 of this millisecond are gone: wait for the next.
+    while (seq === SEQUENCES) {
+      now = this.now();
+      if (now > this.last) seq = 0;
+    }
+    const [after, till] = this.window;
+    if (now <= after || now > till) {
+      throw new Error("outside the lease");
+    }
+    // Only now: a refusal above must not leave half a change.
+    this.last = now;
+    this.seq = seq;
+    return (
+      (BigInt(now - EPOCH) << 22n) |
+      (BigInt(this.worker) << 12n) |
+      BigInt(seq)
+    );
+  }
+
+  private now(): number {
+    const t = this.clock();
+    if (this.last - t > TOLERANCE) throw new Error("the clock went back");
+    return Math.max(t, this.last); // a bit back: stay where we are
+  }
+}
+```
+
+```rust
+const EPOCH: i64 = 1_767_225_600_000; // 2026-01-01, in milliseconds
+const SEQUENCES: i64 = 1 << 12;
+const TOLERANCE: i64 = 10; // ms the clock may go back unnoticed
+
+#[derive(Debug, PartialEq)]
+enum Refused {
+    ClockWentBack,
+    OutsideLease,
+}
+
+// Put it in a Mutex to share it between threads.
+struct Snowflake<C: Fn() -> i64> {
+    worker: i64,
+    after: i64, // after and till: the only times it may use
+    till: i64,
+    clock: C,
+    last: i64,
+    seq: i64,
+}
+
+impl<C: Fn() -> i64> Snowflake<C> {
+    fn next(&mut self) -> Result<i64, Refused> {
+        let mut now = self.now()?;
+        let mut seq = if now == self.last { self.seq + 1 } else { 0 };
+        // All 4096 of this millisecond are gone: wait for the next.
+        while seq == SEQUENCES {
+            now = self.now()?;
+            if now > self.last {
+                seq = 0;
+            }
+        }
+        if now <= self.after || now > self.till {
+            return Err(Refused::OutsideLease);
+        }
+        // Only now: a refusal above must not leave half a change.
+        (self.last, self.seq) = (now, seq);
+        Ok((now - EPOCH) << 22 | self.worker << 12 | seq)
+    }
+
+    fn now(&self) -> Result<i64, Refused> {
+        let t = (self.clock)();
+        if self.last - t > TOLERANCE {
+            return Err(Refused::ClockWentBack);
+        }
+        Ok(t.max(self.last)) // a bit back: stay where we are
+    }
+}
+```
+
+```ruby
+EPOCH = 1_767_225_600_000 # 2026-01-01, in milliseconds
+SEQUENCES = 2**12
+TOLERANCE = 10 # ms the clock may go back unnoticed
+
+class Snowflake
+  # window: [after, till], the only times it may use
+  def initialize(worker, window:, clock:)
+    @worker, @window, @clock = worker, window, clock
+    @last, @sequence = 0, 0
+    @lock = Mutex.new
+  end
+
+  def next_id = @lock.synchronize { take }
+
+  private
+
+  def take
+    time = now
+    sequence = time == @last ? @sequence + 1 : 0
+    time, sequence = following, 0 if sequence == SEQUENCES
+    after, till = @window
+    raise "outside the lease" unless time > after && time <= till
+
+    # Only now: a refusal above must not leave half a change.
+    @last, @sequence = time, sequence
+    (time - EPOCH) << 22 | @worker << 12 | sequence
+  end
+
+  def now
+    time = @clock.call
+    raise "the clock went back" if @last - time > TOLERANCE
+
+    [time, @last].max # a bit back: stay where we are
+  end
+
+  # All 4096 of this millisecond are gone: wait for the next.
+  def following
+    loop do
+      time = now
+      return time if time > @last
+    end
+  end
+end
+```
+
+</CodeTabs>
+
+Let me follow it with an example. The server's number is 5:
+
+| The clock says | Last time | What happens | Time in the id | Counter |
+|---|---|---|---|---|
+| 100 | – | new millisecond | 100 | 0 |
+| 100 | 100 | same: count up | 100 | 1 |
+| 101 | 100 | new: start at 0 | 101 | 0 |
+| **97** | 101 | back by 4: stay | 101 | 1 |
+| 102 | 101 | new | 102 | 0 |
+| **30** | 102 | back by 72: refuse | – | – |
+
+---
+
+## When the clock goes back
+
+Computer clocks go back. Not often, but they do: a time server corrects them, or a virtual machine moves to another host. If your clock goes from 105 to 100 and you just carry on, you'll pass through 101 to 105 a second time and make the same ids again.
+
+There are two cases:
+
+- **A tiny step, up to 10 ms.** Pretend nothing happened: stay at 105 and keep counting up until the clock has caught up. Nobody notices.
+- **More than that.** Refuse, and answer "503, ask another server". You could wait, but for how long? A clock that jumped back an hour is broken, and being clever about a broken clock is how duplicates are born.
+
+And after a restart? The new process has no idea what time the old one had reached. Hold that thought, because the next section solves it by accident.
+
+---
+
+## Two servers with the same number
+
+The simple way to give each server a number is a config file: `WORKER=7`. It works until somebody copies the file. Or until a new container starts while the old one is still shutting down.
+
+What happens then? I tried it with two generators that both believed they were number 7, each making 200 ids, one about every millisecond. **Nearly half of the 400 were duplicates.** And nothing complains, until some insert fails days later.
+
+So numbers should be *borrowed*. A small table in Postgres says who has which:
+
+```sql
+CREATE TABLE workers (
+  id     integer PRIMARY KEY,  -- 0 to 1023
+  holder text,
+  epoch  bigint NOT NULL,  -- how often it was given out
+  till   bigint NOT NULL   -- see below
+);
+```
+
+A server takes a free number when it starts, and every three seconds it says "I'm still here", which extends its lease to ten seconds from now. If it dies, the number is free again ten seconds later.
+
+### The problem with ordinary leases
+
+A lease usually means: *you may work until 10:00:10.* So before each id, the server checks its watch. Fine?
+
+Not quite. Suppose the server checks, sees that it has two seconds left, and in that very moment it freezes. The machine is overloaded, or the virtual machine is being moved. It wakes up a minute later and finishes what it was doing: making an id with number 7. But number 7 belongs to somebody else now. The frozen server doesn't know. How could it?
+
+```mermaid
+sequenceDiagram
+  participant A as server A
+  participant P as Postgres
+  participant B as server B
+  A->>P: may I have a number?
+  P-->>A: number 7, until 10:00:10
+  Note over A: frozen
+  Note over P: 10:00:10 passes
+  B->>P: may I have a number?
+  P-->>B: number 7, times after 10:00:10
+  Note over A: wakes up at 10:01
+  Note over A: still believes it is number 7
+```
+
+This is a famous problem, and the usual answer is that the *storage* must check: it remembers the newest lease and turns away writes from older ones. But an id generator has no storage. It just returns a number.
+
+### The trick
+
+But look at what that number contains: a time. So let the lease be about *that* time:
+
+> You may write times **after 10:00:00 and up to 10:00:10** into your ids.
+
+And Postgres gives the number to the next server only when its own clock has passed 10:00:10, with "times after 10:00:10". The two windows don't overlap. So the ids of the two servers can't be equal, because the time in them differs.
+
+Now try to break it:
+
+- **A wakes up a minute later.** Its clock says 10:01, that's outside its window, so it refuses.
+- **A wakes up, and its clock is wrong too** and says 10:00:07. It makes an id with 10:00:07. That's fine! It's inside A's window, and nobody else will ever use that window.
+- **A restarts and gets number 7 again.** Its new window begins where the old one ended, so it can't repeat anything from before the restart. That's the question from the last section, solved.
+
+Nobody has to notice anything in time. That's what makes it so nice: the rule holds even when a server is slow, frozen or wrong about the time. In the code, it's the check with `after` and `till`.
+
+Taking a number is one statement. It picks the one that's been free the longest, and `SKIP LOCKED` lets many servers start at once without waiting for each other's row:
+
+```sql
+WITH free AS (
+  SELECT id, till FROM workers
+  WHERE till < now_ms()
+  ORDER BY till LIMIT 1
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE workers
+SET holder = $1, epoch = epoch + 1,
+    till = now_ms() + 10000
+FROM free WHERE workers.id = free.id
+RETURNING workers.id, epoch,
+          free.till AS after, workers.till;
+```
+
+(`now_ms()` stands for the database's clock in milliseconds.)
+
+And notice what's *not* happening: making an id never waits for Postgres. If Postgres is down for five seconds, nobody feels it. If it's down for longer than the lease, the servers stop. They'd rather say no than guess.
+
+---
+
+## Breaking it on purpose
+
+The demo starts three servers, lets twelve clients ask for ids as fast as they can, and then gets nasty. It kills one server. It freezes another one, waits until its number has been given to somebody else, and wakes it up again.
+
+```text
+killed one server
+froze another
+started two; how often each
+number was given out:
+  0: 2x, 1: 2x, 2: 1x
+the frozen one goes on
+12833100 ids, 498 requests failed
+ok  no id was given out twice
+```
+
+12.8 million ids, no duplicates, with two of the three numbers used by two different servers.
+
+---
+
+## The two bugs that nobody saw
+
+At that point, I had 31 passing tests and a demo with millions of unique ids. I'd also broken the code on purpose in nine places, and the tests had noticed every time. Done, surely.
+
+Then I translated the generator into Go for this article, and the Go version came out a little different. In the original, the code went like this:
+
+```text
+count up
+check the clock and the lease
+remember the time
+```
+
+What if the check in the middle says no? Then the counter has changed, and the time hasn't. The generator is left **half changed**. That led to two different duplicates:
+
+- **Outside the lease.** The clock moves into a new millisecond, so the counter goes back to 0. Then the lease check refuses. If the clock now slips back by a millisecond, the generator is in the *old* millisecond, but its counter starts again near 0. Those ids already exist.
+- **Counter full.** After 4,096 ids in one millisecond, the counter stands at 4,096 while we wait for the next one. If the clock breaks during that wait, we refuse, and the counter stays there. The next call makes it 4,097. That doesn't fit into 12 bits, so it spills over into the bits of the server number.
+
+I wrote a test for each, watched them fail, and fixed both the same way: work everything out first, and change the state **in the last line**, when nothing can say no any more.
+
+Why did 12 million ids not show it? Because it needs two rare things within the same millisecond. And why did breaking the code on purpose not show it? Because that only tells you whether the tests notice *changes* to the code. It can't tell you about a case nobody thought of. What helped was writing the same thing a second time, from scratch.
+
+---
+
+## What ids do to your index
+
+People often hear "random UUIDs are slow in databases". Here's what that means. A primary key is kept in a [B-tree](/blog/b-trees-and-lsm-trees), sorted. A new Snowflake id is larger than all the others, so it always goes to the right end, and the pages there are filled up one after another. A random UUID goes *anywhere*. Pages in the middle are full, so they're split in halves, and half-empty pages are everywhere.
+
+Six million rows in Postgres 18:
+
+| Kind of id | Size of the index | Written to the log |
+|---|---|---|
+| Counter (bigint) | 135 MB | 831 MB |
+| Snowflake | 135 MB | 831 MB |
+| UUID v7 | 189 MB | 934 MB |
+| UUID v4 (random) | **255 MB** | **1,330 MB** |
+
+The random one needs nearly twice the space of a Snowflake and writes 60% more to [the log](/blog/write-ahead-log). I also measured the time, but other programs were busy on my laptop and the numbers jumped around too much to be worth showing. Expect the difference in time to grow once the index is larger than the database's memory: then each random insert has to fetch some old page from disk first.
+
+**UUID v7** is the interesting row. It also begins with the time in milliseconds, followed by random bits, so it goes to the right end as well. It's larger only because it has 16 bytes instead of 8. No server numbers, no leases, no registry. If you can afford the 8 extra bytes, this is what I'd take today.
+
+---
+
+## A trap in the browser
+
+Here's one that has bitten many teams. JavaScript's normal numbers are only exact up to 2^53. Try this in your browser's console:
+
+```js
+305441741123584001
+// 305441741123584000
+```
+
+The last digit is wrong, and your app opens somebody else's order. With an epoch of January 2026, ids pass 2^53 after only 25 days. So it works in the demo, and breaks next month.
+
+**Send ids as strings in JSON.** Always.
+
+---
+
+## When things break
+
+| What | What happens |
+|---|---|
+| Postgres is down | ids for up to 10 s more, then 503 |
+| A server dies | ask another; its number is free after 10 s |
+| A server freezes and wakes up | its window is over, so it refuses and borrows a new number |
+| The clock goes back 5 ms | nobody notices |
+| The clock is wrong by a minute | that server refuses until it's right again |
+| All 1,024 numbers are taken | a new server answers 503 and asks again every 3 s |
+| Postgres fails over to a copy that's a few seconds behind | **duplicates are possible** |
+
+The last one is the weak spot. If the copy doesn't know yet that number 7 was given out, it gives it out again. The answer is a copy that's always up to date (synchronous replication), or waiting for one lease after a failover before giving out numbers.
+
+---
+
+## Questions you might get
+
+**Why not just UUID v4?** It works everywhere without a thought, and for a small table it doesn't matter. For a big one, the index is nearly twice as large. Take v7 instead. Do use random ids where nobody should be able to guess the next one.
+
+**Can people learn something from a Snowflake id?** Yes: exactly when it was made. For an order that's harmless, for some things it isn't. But a plain counter tells more: order 1,000 on Monday and order 1,500 on Tuesday, and your competitor knows your sales.
+
+**Why not Redis `INCR`?** It's fast, but it's one server again. And if it crashes and loses its last second, it gives out the same numbers again.
+
+**What if 1,024 servers aren't enough?** Move the borders. Sony's version uses 10 ms steps, 16 bits for the server and fewer for the counter. Or go to 128 bits and be done with server numbers.
+
+**Do I need a separate id service?** Usually not. The generator is a small library, and each of your servers can have its own. A separate service helps when you have many languages, or more servers than numbers.
+
+---
+
+## Looking back
+
+The id itself is the easy part: three numbers glued together. All the work is in keeping two promises, that a clock never goes back and that no two servers share a number, on machines that break both.
+
+The part worth remembering is the lease. The usual lease limits *when you may act*, and that can't be made safe on its own, because a frozen server acts late without knowing it. Here, the time is part of the result. Limit the result instead of the action, and it doesn't matter when anybody wakes up.
+
+And the two bugs. Tests, a chaos demo and deliberately broken code all said "fine". Writing the same forty lines again in another language said "wait a minute".
