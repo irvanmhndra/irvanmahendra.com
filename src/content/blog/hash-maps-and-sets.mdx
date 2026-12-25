@@ -1,0 +1,442 @@
+---
+title: "Hash Maps and Sets: Remembering What You've Seen"
+excerpt: "Two sum among 100,000 unsorted numbers: comparing every pair took 2.1 seconds, a hash map took 10 milliseconds. How a map trades memory for time, how to pick its key, and the prefix-sum trick that counts runs in one pass."
+publishedAt: 2026-12-27T11:00:00Z
+readingTime: 9
+tags: ["algorithms", "data-structures", "hash-maps", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+The two-pointer trick from [part 1](/blog/two-pointers-and-sliding-windows) found two numbers that add up to a target, fast. But it needed the numbers to be sorted.
+
+What if they aren't? On 100,000 unsorted numbers, comparing every pair took **2.1 seconds**. Walking through them once, with a little notebook on the side, took **10 milliseconds**.
+
+The notebook is a hash map. It answers one question in a single step, no matter how much is in it: *have I seen this before, and where?*
+
+**The short version:** a hash map stores values under keys and finds any key in about one step. A set is the same thing with keys only. Whenever a solution compares every item with every other item, ask whether you could remember the items you've already read instead, and look them up. The price is memory: a million numbers took 8 MB in an array and 30 MB in a map. Most of the skill lies in choosing *what* to use as the key.
+
+As in every part, the code samples have a tab per language, all four versions give the same answers on 1,200 random cases, and the step tables are printed by a program that runs the real code.
+
+---
+
+## What a hash map does
+
+Think of a cloakroom. You hand over your coat, and you get a ticket with a number. Later, the number takes the attendant straight to the right hook. Nobody searches through all the coats.
+
+A hash map does the same with a calculation. A **hash function** turns the key, say the word `"tea"`, into a number, and that number says which slot to use.
+
+```mermaid
+flowchart LR
+  K["key: tea"] --> H["hash function"]
+  H --> N["slot 5 of 8"]
+  N --> V["value stored there"]
+```
+
+Two keys sometimes land in the same slot. The map then keeps both there and compares them, and when it gets too full, it moves everything into a bigger table. The [Redis article](/blog/how-redis-works) shows that growing in detail. For us, what matters is the result: looking up, adding and removing take about the same short time, whether the map holds ten keys or ten million. That's written **O(1)**.
+
+The price is memory. The map needs room for its slots, empty ones too:
+
+| One million numbers | Memory |
+|---|---|
+| in an array | 8 MB |
+| in a map (number → position) | 30 MB |
+
+In most problems, that's a good deal. It's still a deal, not a gift.
+
+---
+
+## Two sum, unsorted
+
+**The problem:** find two numbers in an array that add up to a target. The array isn't sorted.
+
+For each number, you know exactly which partner it needs: `target - n`. So instead of searching for the partner, *remember* every number you've read, and ask the map whether the partner has already been there.
+
+<CodeTabs>
+
+```go
+// TwoSum finds two positions whose values add up to target. The slice
+// doesn't have to be sorted. seen maps each value read so far to where
+// it was.
+func TwoSum(nums []int, target int) (int, int) {
+	seen := map[int]int{}
+	for i, n := range nums {
+		if j, ok := seen[target-n]; ok {
+			return j, i // the partner came earlier
+		}
+		seen[n] = i // remember it after checking, not before
+	}
+	return -1, -1
+}
+```
+
+```ts
+/** Two positions whose values add up to target. Unsorted is fine. */
+function twoSum(nums: number[], target: number): [number, number] {
+  const seen = new Map<number, number>(); // value -> where it was
+  for (let i = 0; i < nums.length; i++) {
+    const j = seen.get(target - nums[i]);
+    if (j !== undefined) return [j, i]; // the partner came earlier
+    seen.set(nums[i], i); // remember it after checking, not before
+  }
+  return [-1, -1];
+}
+```
+
+```rust
+use std::collections::HashMap;
+
+/// Two positions whose values add up to target. Unsorted is fine.
+fn two_sum(nums: &[i64], target: i64) -> Option<(usize, usize)> {
+    let mut seen: HashMap<i64, usize> = HashMap::new();
+    for (i, &n) in nums.iter().enumerate() {
+        if let Some(&j) = seen.get(&(target - n)) {
+            return Some((j, i)); // the partner came earlier
+        }
+        seen.insert(n, i); // remember it after checking, not before
+    }
+    None
+}
+```
+
+```ruby
+# Two positions whose values add up to target. Unsorted is fine.
+def two_sum(nums, target)
+  seen = {} # value -> where it was
+  nums.each_with_index do |n, i|
+    j = seen[target - n]
+    return [j, i] if j # the partner came earlier
+
+    seen[n] = i # remember it after checking, not before
+  end
+  nil
+end
+```
+
+</CodeTabs>
+
+For `[4, 11, 2, 9, 7]` and the target 9:
+
+| i | n | Needs | In the map? | Map after |
+|---|---|---|---|---|
+| 0 | 4 | 5 | no | `{4→0}` |
+| 1 | 11 | -2 | no | `{4→0, 11→1}` |
+| 2 | 2 | 7 | no | `{2→2, 4→0, 11→1}` |
+| 3 | 9 | 0 | no | `{2→2, 4→0, 9→3, 11→1}` |
+| 4 | 7 | 2 | yes, at 2: found | |
+
+The 7 finds its partner, the 2, which came two steps earlier. One pass, each number looked up once.
+
+The order of the two lines inside the loop matters. If you put a number into the map *before* checking, then `[4]` with the target 8 finds the 4 as its own partner. My tests caught exactly that when I swapped the lines on purpose.
+
+| Numbers | Every pair | Hash map |
+|---|---|---|
+| 1,000 | 0.34 ms | 0.11 ms |
+| 10,000 | 19 ms | 0.96 ms |
+| 100,000 | 2,100 ms | 10 ms |
+
+Notice that the map isn't free: at 100,000 numbers, it took 10 ms, while the two pointers of part 1 took 0.09 ms on a sorted array. Computing hashes and jumping around in memory costs more than walking an array in order. It's still 200 times faster than comparing every pair.
+
+---
+
+## A set: is anything there twice?
+
+A **set** is a map without values. It only knows whether a key is in it.
+
+"Does this array contain a duplicate?" becomes: read each number, and stop if it's already in the set. Here's how three approaches compared on arrays without any duplicate, the slowest case:
+
+| Numbers | Every pair | Sort, then compare neighbours | Set |
+|---|---|---|---|
+| 1,000 | 0.30 ms | 0.05 ms | 0.10 ms |
+| 10,000 | 17 ms | 0.67 ms | 0.45 ms |
+| 100,000 | 1,650 ms | 5.8 ms | 6.7 ms |
+
+Sorting first is just as good here. Sorting is **O(n log n)**, a bit more than O(n), but it works on a plain array, which computers handle very fast. So the set isn't automatically the winner. It wins when you can stop early, when the data arrives one item at a time, or when you're not allowed to reorder the array.
+
+---
+
+## Choosing the key: group the anagrams
+
+Two words are anagrams when they use the same letters: `tea`, `eat` and `ate`. **The problem:** put a list of words into groups of anagrams.
+
+The trick is the key. Sort the letters of each word: `tea` becomes `aet`, and so do `eat` and `ate`. Words of the same group get the same key, so the map collects them for you.
+
+<CodeTabs>
+
+```go
+// GroupAnagrams puts words made of the same letters together. Sorting
+// the letters gives every word of a group the same key.
+func GroupAnagrams(words []string) [][]string {
+	index := map[string]int{} // key -> which group
+	groups := [][]string{}
+	for _, w := range words {
+		letters := []byte(w)
+		slices.Sort(letters)
+		key := string(letters) // "tea" and "ate" both become "aet"
+		i, ok := index[key]
+		if !ok {
+			i = len(groups)
+			index[key] = i
+			groups = append(groups, []string{})
+		}
+		groups[i] = append(groups[i], w)
+	}
+	return groups
+}
+```
+
+```ts
+/** Words made of the same letters, grouped together. */
+function groupAnagrams(words: string[]): string[][] {
+  const groups = new Map<string, string[]>(); // keeps insertion order
+  for (const w of words) {
+    const key = [...w].sort().join(""); // "tea", "ate" -> "aet"
+    const group = groups.get(key);
+    if (group) group.push(w);
+    else groups.set(key, [w]);
+  }
+  return [...groups.values()];
+}
+```
+
+```rust
+/// Words made of the same letters, grouped together.
+fn group_anagrams(words: &[&str]) -> Vec<Vec<String>> {
+    let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for w in words {
+        let mut key = w.as_bytes().to_vec();
+        key.sort(); // "tea" and "ate" both become "aet"
+        let i = *index.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[i].push(w.to_string());
+    }
+    groups
+}
+```
+
+```ruby
+# Words made of the same letters, grouped together.
+def group_anagrams(words)
+  words.group_by { |w| w.chars.sort.join }.values # "tea" -> "aet"
+end
+```
+
+</CodeTabs>
+
+| Word | Key | New group? | Groups |
+|---|---|---|---|
+| eat | aet | yes | [eat] |
+| tea | aet | no | [eat tea] |
+| tan | ant | yes | [eat tea] [tan] |
+| ate | aet | no | [eat tea ate] [tan] |
+| nat | ant | no | [eat tea ate] [tan nat] |
+| bat | abt | yes | [eat tea ate] [tan nat] [bat] |
+
+This is the general move: when things have to be grouped by "being the same in some way", find a value that's identical for all of them, and use it as the key. Points on a grid can use their rounded position. Emails can use their address in lower case. Dates can use the day.
+
+---
+
+## Counting: the first character that appears once
+
+A map from a thing to a number is a **counter**. **The problem:** find the first character in a text that appears only once.
+
+Two passes: first count every character, then walk the text again and stop at the first one whose count is 1.
+
+<CodeTabs>
+
+```go
+// FirstUnique is the position of the first character that appears only
+// once, or -1. First count everything, then look.
+func FirstUnique(s string) int {
+	count := map[byte]int{}
+	for i := range len(s) {
+		count[s[i]]++
+	}
+	for i := range len(s) {
+		if count[s[i]] == 1 {
+			return i
+		}
+	}
+	return -1
+}
+```
+
+```ts
+/** Position of the first character that appears once, or -1. */
+function firstUnique(s: string): number {
+  const count = new Map<string, number>();
+  for (const c of s) count.set(c, (count.get(c) ?? 0) + 1);
+  for (let i = 0; i < s.length; i++) {
+    if (count.get(s[i]) === 1) return i;
+  }
+  return -1;
+}
+```
+
+```rust
+/// Position of the first character that appears once.
+fn first_unique(s: &str) -> Option<usize> {
+    let mut count: HashMap<u8, usize> = HashMap::new();
+    for c in s.bytes() {
+        *count.entry(c).or_insert(0) += 1;
+    }
+    s.bytes().position(|c| count[&c] == 1)
+}
+```
+
+```ruby
+# Position of the first character that appears once, or nil.
+def first_unique(s)
+  count = s.chars.tally # {"s" => 3, "w" => 1, "i" => 1}
+  s.chars.index { |c| count[c] == 1 }
+end
+```
+
+</CodeTabs>
+
+For `"swiss"`, the counts are `s=3, w=1, i=1`. The second pass checks `s` (3), then `w` (1): position 1.
+
+Counting again for every position would also work, and it's O(n²). Counting once is O(n).
+
+When the keys are only lowercase letters, an array of 26 counters is a perfectly good "map": the letter is the position. It's faster than a real map and uses less memory.
+
+---
+
+## The clever one: runs that add up to k
+
+This one shows how far a map can take you. **The problem:** how many runs of numbers in a row add up to exactly `k`? In `[1, -1, 3, 1, 1, 2]` with `k = 3`, there are four: `[1, -1, 3]`, `[3]`, `[-1, 3, 1]` and `[1, 2]`.
+
+Because of the negative numbers, a sliding window from part 1 doesn't work: adding a number can make the sum smaller.
+
+The idea uses **prefix sums**: the sum of everything from the start up to here. The sum of a run is the difference between two prefix sums:
+
+```mermaid
+flowchart LR
+  A["prefix up to here:<br/>7"] --> D["7 − 4 = 3:<br/>the run between<br/>adds up to k"]
+  B["an earlier prefix:<br/>4"] --> D
+```
+
+So at each position, a run *ending here* adds up to `k` exactly when some earlier prefix was `prefix − k`. How many such runs? As many as there were earlier prefixes with that value. A map counts them.
+
+<CodeTabs>
+
+```go
+// CountSums counts the runs of nums that add up to k. If the sum of
+// everything so far is prefix, a run ending here adds up to k exactly
+// when an earlier prefix was prefix-k. So count the earlier prefixes.
+func CountSums(nums []int, k int) int {
+	seen := map[int]int{0: 1} // prefix sum -> how often; 0: take nothing
+	total, prefix := 0, 0
+	for _, n := range nums {
+		prefix += n
+		total += seen[prefix-k] // a missing key counts as 0
+		seen[prefix]++
+	}
+	return total
+}
+```
+
+```ts
+/** How many runs of nums add up to k. */
+function countSums(nums: number[], k: number): number {
+  const seen = new Map<number, number>([[0, 1]]); // prefix -> how often
+  let total = 0;
+  let prefix = 0;
+  for (const n of nums) {
+    prefix += n;
+    total += seen.get(prefix - k) ?? 0;
+    seen.set(prefix, (seen.get(prefix) ?? 0) + 1);
+  }
+  return total;
+}
+```
+
+```rust
+/// How many runs of nums add up to k.
+fn count_sums(nums: &[i64], k: i64) -> usize {
+    let mut seen: HashMap<i64, usize> = HashMap::from([(0, 1)]);
+    let (mut total, mut prefix) = (0, 0);
+    for &n in nums {
+        prefix += n;
+        total += seen.get(&(prefix - k)).copied().unwrap_or(0);
+        *seen.entry(prefix).or_insert(0) += 1;
+    }
+    total
+}
+```
+
+```ruby
+# How many runs of nums add up to k.
+def count_sums(nums, k)
+  seen = Hash.new(0) # a missing key counts as 0
+  seen[0] = 1 # taking nothing adds up to 0
+  total = 0
+  prefix = 0
+  nums.each do |n|
+    prefix += n
+    total += seen[prefix - k]
+    seen[prefix] += 1
+  end
+  total
+end
+```
+
+</CodeTabs>
+
+| n | prefix | prefix − k | Seen that often | total | Map after |
+|---|---|---|---|---|---|
+| | 0 | | | 0 | `{0→1}` |
+| 1 | 1 | -2 | 0 | 0 | `{0→1, 1→1}` |
+| -1 | 0 | -3 | 0 | 0 | `{0→2, 1→1}` |
+| 3 | 3 | 0 | 2 | 2 | `{0→2, 1→1, 3→1}` |
+| 1 | 4 | 1 | 1 | 3 | `{0→2, 1→1, 3→1, 4→1}` |
+| 1 | 5 | 2 | 0 | 3 | `{0→2, 1→1, 3→1, 4→1, 5→1}` |
+| 2 | 7 | 4 | 1 | 4 | `{0→2, 1→1, 3→1, 4→1, 5→1, 7→1}` |
+
+Two details are worth a second look.
+
+The map starts with `{0→1}`. That's the empty prefix, before the first number, and it stands for runs that start at the very beginning. Without it, `[1, -1, 3]` wouldn't be counted. My tests fail at once when it's missing.
+
+At the 3, the prefix 0 has been seen **twice**: before anything, and after `1, -1`. So two runs end at the 3: `[1, -1, 3]` and `[3]`. That's why the map counts instead of just remembering *whether* a prefix was there.
+
+| Numbers | Every run | Prefix sums and a map |
+|---|---|---|
+| 1,000 | 0.23 ms | 0.04 ms |
+| 10,000 | 16 ms | 0.14 ms |
+| 100,000 | 1,570 ms | 1.6 ms |
+
+---
+
+## How to recognise them
+
+| The problem says | Try |
+|---|---|
+| find a pair, unsorted | map from value to position |
+| have I seen this before, duplicates | set |
+| group things that are "the same" | map from a shared key to a list |
+| how often, most common, appears once | map from thing to count |
+| runs that add up to k, with negative numbers | prefix sums in a map |
+
+---
+
+## Common questions
+
+**Is a hash map really always O(1)?** On average. If many keys land in the same slot, one lookup gets slower, and growing the table now and then takes a moment. Spread over all the operations, it's still a constant. In an interview, "O(1) on average" is the precise answer.
+
+**Why does my map come out in a different order?** In Go and Rust, the order of a map is deliberately unpredictable. In JavaScript's `Map` and Ruby's `Hash`, it's the order of insertion. If the order matters, keep a list next to the map, as the Go version of the anagram groups does.
+
+**Can anything be a key?** Anything that can be hashed and compared. Numbers and strings always work. A list usually doesn't in Go, so the anagram code turns the sorted letters into a string first.
+
+**Should I always reach for a map?** No. If the array is sorted, two pointers need no extra memory. If the keys are small numbers or letters, an array of counters is simpler and faster. A map is the general tool when neither applies.
+
+---
+
+## Looking back
+
+Every problem here replaced searching with remembering. Two sum remembers each number and where it was. The set remembers what it has seen. The anagram groups remember a key per group. The counter remembers how often. The prefix sums remember every total so far, and turn "which runs add up to k" into "which earlier totals were exactly k smaller".
+
+Next in the series: stacks and queues, two simple ways to line things up that solve matching brackets, "the next warmer day" and more.
