@@ -33,7 +33,26 @@ export async function seriesPlace(post: Post) {
   if (!post.data.series) return null
   const posts = await seriesPosts(post.data.series)
   const i = posts.findIndex((p) => p.slug === post.slug)
-  return { part: i + 1, total: posts.length, prev: posts[i - 1], next: posts[i + 1] }
+  // Part 0 is the introduction of a series with levels.
+  const intro = introCount(posts)
+  return { part: Math.max(0, i + 1 - intro), total: posts.length - intro, prev: posts[i - 1], next: posts[i + 1] }
+}
+
+function introCount(posts: Post[]) {
+  return Math.max(0, posts.findIndex((p) => p.data.level))
+}
+
+// A series page in sections, one per level, with the number each starts at.
+// A series without levels is one section.
+export function seriesSections(posts: Post[]) {
+  const intro = introCount(posts)
+  const sections: { level?: string; start: number; posts: Post[] }[] = []
+  posts.forEach((post, i) => {
+    const last = sections.at(-1)
+    if (last && last.level === post.data.level) last.posts.push(post)
+    else sections.push({ level: post.data.level, start: Math.max(0, i + 1 - intro), posts: [post] })
+  })
+  return sections
 }
 
 const statusRank: Record<string, number> = { live: 0, wip: 1, archived: 2 }

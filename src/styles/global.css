@@ -486,6 +486,7 @@ a {
   color: var(--link);
 }
 
+section + .year,
 .year + .year {
   margin-top: 2rem;
 }
@@ -631,6 +632,12 @@ a {
   padding-left: 1em;
   border-left: 3px solid var(--border);
   color: var(--fg-2);
+}
+
+/* Checklists: the box is the marker. */
+.prose .contains-task-list {
+  list-style: none;
+  padding-left: 0;
 }
 
 .prose details {

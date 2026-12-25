@@ -11,6 +11,11 @@ const blog = defineCollection({
     tags: z.array(z.string()).default([]),
     featuredImage: z.string().optional(),
     series: z.enum(seriesKeys).optional(),
+    // Groups a long series on its page. A post without one, in a series that
+    // has them, is its introduction and isn't counted as a part.
+    level: z.enum(['A1', 'A2', 'B1', 'B2', 'C1–C2']).optional(),
+    // The language of the text, for screen readers and hyphenation.
+    lang: z.enum(['en', 'id']).default('en'),
     // Kept in the repo but left out of every page, the feed and the sitemap.
     draft: z.boolean().default(false),
   }),

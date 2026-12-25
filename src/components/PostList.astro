@@ -5,12 +5,13 @@ import { shortDate } from '../lib/content'
 interface Props {
   posts: CollectionEntry<'blog'>[]
   numbered?: boolean
+  start?: number
 }
-const { posts, numbered = false } = Astro.props
+const { posts, numbered = false, start } = Astro.props
 const List = numbered ? 'ol' : 'ul'
 ---
 
-<List class:list={['posts', { numbered }]}>
+<List class:list={['posts', { numbered }]} start={numbered ? start : undefined}>
   {posts.map((post) => (
     <li>
       <a href={`/blog/${post.slug}`}>

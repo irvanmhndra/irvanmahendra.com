@@ -56,7 +56,7 @@ const related = (await publishedPosts())
   <article class="wrap article">
     <header class="article-head">
       <a href="/blog" class="back">← Back to blog</a>
-      <h1>{post.data.title}</h1>
+      <h1 lang={post.data.lang}>{post.data.title}</h1>
       <div class="article-meta">
         <time datetime={post.data.publishedAt.toISOString()}>{longDate(post.data.publishedAt)}</time>
         <span>{post.data.readingTime} min read</span>
@@ -66,7 +66,7 @@ const related = (await publishedPosts())
 
     {place && series && (
       <p class="series-note">
-        Part {place.part} of {place.total} in{' '}
+        {place.part > 0 ? `Part ${place.part} of ${place.total} in` : 'The introduction to'}{' '}
         <a href={`/blog/series/${post.data.series}`}>{series.title}</a>
       </p>
     )}
@@ -102,7 +102,7 @@ const related = (await publishedPosts())
         </div>
       )}
 
-      <div class="prose">
+      <div class="prose" lang={post.data.lang}>
         <Content />
       </div>
     </div>
