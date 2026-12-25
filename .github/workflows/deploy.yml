@@ -24,6 +24,9 @@ jobs:
 
       - name: Build
         run: npm run build
+        env:
+          # Drawing every post's diagrams needs almost 2 GB of heap, about Node's default.
+          NODE_OPTIONS: --max-old-space-size=4096
 
       - name: Deploy to VPS
         uses: appleboy/scp-action@v0.1.7
