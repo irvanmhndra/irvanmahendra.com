@@ -1,0 +1,224 @@
+---
+title: "Deploying to a Linux Server by Hand, and Why Nobody Stops There"
+excerpt: "Before containers and Kubernetes, there's a server, a binary and nginx. Doing it by hand once shows exactly which problems every later tool solves: restarts, users, logs, config, and what happens when the app dies at night."
+publishedAt: 2026-12-26T02:11:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "linux"]
+series: infra
+level: Running apps
+---
+
+Every deployment tool, from Docker Compose to Kubernetes, automates the same short list of steps. If you've never done those steps by hand, the tools look like magic. If you have, they look like what they are: someone's shell script, grown up.
+
+So let's deploy an app to a fresh Linux server the old way, once, and watch where it hurts.
+
+**The short version:** a by-hand deploy is: **get a server**, **log in with SSH**, create a **user** for the app, copy the **binary** (or code), give it its **config** through environment variables, start it, put **nginx** in front for TLS and routing, and make sure it **restarts** when it crashes or the machine reboots (that's **systemd**). It works, and many small companies run like this for years. The pain comes later: every server must be set up the same way, every deploy is manual and risky, and the app depends on whatever happens to be installed on the machine. Containers solve the last problem, orchestrators the rest.
+
+---
+
+## The plan
+
+```mermaid
+flowchart TB
+  U["Internet"] -->|":443"| N["nginx<br/>TLS, proxy"]
+  subgraph Server["One Linux server (VPS)"]
+    N -->|"127.0.0.1:8080"| A["Your app<br/>runs as user 'app'"]
+    A --> DB[("Database<br/>maybe on the same machine")]
+    S["systemd<br/>starts and restarts"] -.-> A
+    S -.-> N
+  end
+```
+
+The lab uses a small Go web app that's used for the rest of the series. It answers with its host name and version, has `/healthz` and `/readyz` endpoints, and shuts down gracefully on SIGTERM. It plays the role of *your app*. A fresh Alpine Linux container plays the role of *a new server*.
+
+---
+
+## Step 0: a server and SSH
+
+You rent a VPS, and get an IP address and a way to log in. Always with **SSH keys**, not passwords:
+
+```bash
+ssh-keygen -t ed25519            # once, on your laptop: makes a key pair
+ssh-copy-id root@203.0.113.10    # puts the public half on the server
+ssh root@203.0.113.10            # log in
+```
+
+```mermaid
+sequenceDiagram
+  participant L as Laptop (private key)
+  participant S as Server (public key in ~/.ssh/authorized_keys)
+  L->>S: I'd like to log in as root
+  S->>L: prove it: sign this random challenge
+  L->>S: signature (made with the private key)
+  Note over S: check it with the public key
+  S-->>L: welcome
+```
+
+The private key never leaves your laptop. First things on a new server: create a normal user for yourself, turn off password logins, and allow only the ports you need in the firewall (usually 22, 80, 443). Bots start trying passwords on port 22 within minutes of a server going online.
+
+---
+
+## Step 1: a user, a binary, nginx
+
+The lab's first lines, on the "server":
+
+```bash
+apk add nginx curl                              # apt install nginx on Debian/Ubuntu
+adduser -D -H -s /sbin/nologin app              # a user that can't log in
+install -o root -m 755 app-linux /opt/app       # the binary, owned by root
+```
+
+Why a separate user, from [part 2](/blog/infra-linux-basics)? If someone finds a bug in your app and makes it run commands, they get the rights of user `app`, which can't do much, instead of root, which can do everything. The binary belongs to root, so the app can't even overwrite itself.
+
+Go and Rust apps compile to **one file**. For Node, Python, Ruby or PHP, you also install the right runtime version and the libraries, and that's where trouble starts: we'll come back to it.
+
+The nginx site config is the reverse proxy from [part 9](/blog/infra-nat-firewalls-proxies-load-balancers):
+
+```nginx
+server {
+  listen 80;
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+  }
+}
+```
+
+On a real server you'd add `listen 443 ssl` and a certificate from Let's Encrypt.
+
+---
+
+## Step 2: start it
+
+```bash
+su -s /bin/sh app -c 'PORT=8080 VERSION=v1 nohup /opt/app > /tmp/app.log 2>&1 &'
+nginx
+```
+
+The real output:
+
+```text
+$ ps -o pid,user,args
+PID   USER     COMMAND
+   23 app      /opt/app
+   32 root     nginx: master process nginx
+$ netstat -tlnp
+Proto Local Address    State   PID/Program name
+tcp   0.0.0.0:80       LISTEN  32/nginx: master pr
+tcp   :::8080          LISTEN  -
+$ curl localhost        (through nginx)
+hello from 74a3a69b3674, version v1
+```
+
+The app runs as `app`, nginx as root (it needs root to listen on port 80; its workers drop to a normal user). Configuration arrives as **environment variables** (`PORT`, `VERSION`), exactly as [part 2](/blog/infra-linux-basics) promised.
+
+On a real server you'd bind the app to `127.0.0.1:8080`, not every address, so only nginx can reach it and the firewall doesn't even matter for that port.
+
+---
+
+## Step 3: stop it politely
+
+```text
+# 3. stop it politely: SIGTERM
+$ cat /tmp/app.log
+listening on 0.0.0.0:8080, version v1, host 74a3a69b3674
+got terminated: finishing open requests
+bye
+$ curl -i localhost     (app gone, nginx still there)
+HTTP/1.1 502 Bad Gateway
+```
+
+The app received SIGTERM, finished what it was doing, and said bye. That's what every deploy does to the old version.
+
+And look at nginx's answer: **502 Bad Gateway**. nginx is fine; the thing behind it isn't. Now you've produced one of the error codes from [part 8](/blog/infra-http-and-tls) yourself.
+
+---
+
+## Step 4: when it crashes at night
+
+```text
+# 4. start it again, then it crashes hard (SIGKILL): nothing brings it back
+hello from 74a3a69b3674, version v1
+$ 5 seconds later: curl -i localhost
+HTTP/1.1 502 Bad Gateway
+```
+
+The app died, and **nothing noticed**. It stays dead until a human logs in. That's the first real problem, and the reason for systemd.
+
+### systemd, the fix
+
+On a real server, you describe the app as a **service** ([part 2](/blog/infra-linux-basics) showed the file):
+
+```ini
+# /etc/systemd/system/app.service
+[Service]
+User=app
+EnvironmentFile=/etc/app.env
+ExecStart=/opt/app
+Restart=always
+RestartSec=2
+```
+
+```bash
+systemctl daemon-reload
+systemctl enable --now app     # start now, and at every boot
+journalctl -u app -f           # its logs, without managing log files
+```
+
+Now a crash is followed by a restart two seconds later, a reboot brings it back, and logs are collected for you. The lab skips systemd only because it doesn't run inside a plain container.
+
+Notice `EnvironmentFile=/etc/app.env`: secrets like the database password live in a file on the server, readable only by root, and not in your code or your Git repository.
+
+---
+
+## A deploy, by hand
+
+Here's what a new version means on this setup:
+
+```mermaid
+flowchart TB
+  A["Build the new binary<br/>on your laptop or CI"] --> B["Copy it to the server<br/>scp / rsync"]
+  B --> C["Run database migrations"]
+  C --> D["systemctl restart app"]
+  D --> E{"Does it work?"}
+  E -->|"yes"| F["Done"]
+  E -->|"no"| G["Copy the old binary back,<br/>restart, panic a little"]
+```
+
+During `systemctl restart`, the old process stops and the new one starts. For a second or two, nginx gets connection refused, and users see 502. With one server, a deploy means a short outage.
+
+---
+
+## Where it starts to hurt
+
+This setup is honest, cheap and easy to understand. Lots of profitable businesses run on one or two servers like this. But look at what's missing:
+
+| Pain | Why | What solves it later |
+|---|---|---|
+| *"It works on my machine"* | the server has a different OS, runtime version or library | **containers** ([part 12](/blog/infra-containers-from-scratch)) |
+| setting up a second server identically | it was all typed by hand | **images** and **infrastructure as code** ([part 20](/blog/infra-terraform)) |
+| a deploy causes a short outage | one copy, restarted in place | **several copies** behind a load balancer, **rolling deploys** ([part 29](/blog/infra-scaling-and-deploys)) |
+| deploys are manual and risky | a human copying files | **CI/CD** ([part 15](/blog/infra-ci-cd)) |
+| the machine dies | everything was on it | several machines, **orchestrators** ([part 21](/blog/infra-why-kubernetes)) |
+| who changed what on the server? | anyone with SSH | everything described in files, in Git |
+
+Each of the next tools fixes one or two lines of that table. Keep it in mind: when a tool seems complicated, ask *which line is it fixing?*
+
+---
+
+## Try it yourself
+
+The lab, `11-linux-server/run.sh`, builds the app and runs the whole thing in a throwaway container. With a real VPS (the cheapest ones cost a few dollars a month), try the full version: SSH keys, a user, systemd, nginx and a Let's Encrypt certificate with `certbot --nginx`. Doing it once, slowly, is worth more than any tutorial.
+
+---
+
+## Remember
+
+- A by-hand deploy: **SSH key**, **app user**, **binary**, **env config**, **nginx** in front, **systemd** to restart.
+- SIGTERM lets the app finish; a dead app behind nginx gives **502**.
+- Without a supervisor (systemd), a crashed app **stays dead**.
+- One server = one copy = a short outage per deploy.
+- Every later tool automates part of this list.
+
+Next: the first fix, for *"works on my machine"*. [What a container really is](/blog/infra-containers-from-scratch).

@@ -1,0 +1,224 @@
+---
+title: "CI/CD: From git push to Production, With a Way Back"
+excerpt: "A pipeline is a script that runs on every push: test, build an image, push it, deploy it, check it, and undo it if the check fails. A working pipeline with a real failed deploy and automatic rollback, and the same thing as a GitHub Actions workflow."
+publishedAt: 2026-12-26T02:15:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "ci-cd"]
+series: infra
+level: Running apps
+---
+
+Deploying by hand ([part 11](/blog/infra-a-real-linux-server)) has one big weakness: it depends on a person doing ten steps right, every time, often late in the day. Sooner or later someone forgets the migration, deploys the wrong branch, or ships code that never passed its tests.
+
+**CI/CD** takes the person out of the steps. Not out of the decision.
+
+**The short version:** **continuous integration (CI)** means every push is automatically **tested and built**, so broken code is caught in minutes. **Continuous delivery/deployment (CD)** means every passing build can be (or is) **released** automatically. A **pipeline** is the list of steps: test → build an image tagged with the **commit** → push it to a registry → deploy → **smoke test** → **roll back** if the smoke test fails. The pipeline runs on a CI service (GitHub Actions, GitLab CI) from a file in your repository. The most important property isn't speed. It's that **every release is the same steps, and every release can be undone**.
+
+---
+
+## The pipeline
+
+```mermaid
+flowchart TB
+  P["git push"] --> T["Test<br/>lint, unit,<br/>integration"]
+  T --> B["Build image<br/>tag: commit"]
+  B --> R["Push to<br/>registry"]
+  R --> D["Deploy"]
+  D --> S{"Smoke test<br/>passes?"}
+  S -->|"yes"| OK["Done"]
+  S -->|"no"| RB["Roll back to<br/>previous image"]
+  T -->|"fail"| X["Stop. Nothing<br/>is released."]
+```
+
+Every stage is a **gate**. A failing test stops everything before an image even exists. A failing smoke test undoes the deploy.
+
+---
+
+## A pipeline you can run
+
+The lab's pipeline is a 40-line shell script, run three times: two good releases, and one with a broken setting (the app is told to listen on the wrong port, a realistic config mistake). The interesting parts:
+
+```bash
+SHA=$(git rev-parse --short HEAD)
+IMAGE=localhost:5001/infra-app:$SHA-$VERSION
+
+step "1. test";      go vet ./... && go test ./...
+step "2. build";     docker build -t "$IMAGE" ../app
+step "3. push";      docker push "$IMAGE"
+step "4. deploy"
+PREVIOUS=$(docker inspect -f '{{.Config.Image}}' lab15-app-1)
+IMAGE=$IMAGE docker compose -f deploy.yaml up -d
+step "5. smoke test"
+for i in 1 2 3 4 5; do curl -sf localhost:8407/readyz && exit 0; sleep 1; done
+step "6. failed: roll back"
+IMAGE=$PREVIOUS docker compose -f deploy.yaml up -d
+exit 1
+```
+
+The third run, real output:
+
+```text
+== 1. test
+   ok  	infra-app	(cached)
+
+== 2. build image localhost:5001/infra-app:e495f9e-v3
+
+== 3. push to the registry
+   localhost:5001/infra-app:e495f9e-v3
+
+== 4. deploy
+   running now: localhost:5001/infra-app:e495f9e-v2
+
+== 5. smoke test
+   attempt 1: not ready
+   attempt 2: not ready
+   attempt 3: not ready
+   attempt 4: not ready
+   attempt 5: not ready
+
+== 6. failed: roll back to localhost:5001/infra-app:e495f9e-v2
+   after rollback: hello from cfb2f7d3a6e3, version v2
+
+(pipeline exit code: 1)
+```
+
+```mermaid
+sequenceDiagram
+  participant P as Pipeline
+  participant Prod as Production
+  P->>Prod: note current image: v2
+  P->>Prod: deploy v3
+  loop 5 times
+    P->>Prod: GET /readyz
+    Prod-->>P: no answer
+  end
+  P->>Prod: deploy v2 again
+  Prod-->>P: hello, version v2
+  Note over P: exit 1: the team gets a red build
+```
+
+The broken release was live for about five seconds, then the previous version came back on its own, and the pipeline failed loudly so someone looks at it. Three things made that possible:
+
+1. **Every build has its own tag** (`e495f9e-v3`), so "the previous version" is a precise thing you can go back to. With `latest`, there'd be nothing to return to ([part 13](/blog/infra-images-and-registries)).
+2. **The pipeline remembered** what was running before.
+3. **The app has a readiness endpoint** that tells the truth.
+
+---
+
+## The same thing in GitHub Actions
+
+On a real project, the steps live in a file in the repository, and a CI service runs them on its own machines on every push:
+
+```yaml
+# .github/workflows/deploy.yml
+name: deploy
+on:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.25" }
+      - run: go vet ./... && go test ./...
+
+  build:
+    needs: test                       # only if tests passed
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production           # can require a human approval
+    steps:
+      - run: ./deploy.sh ghcr.io/${{ github.repository }}:${{ github.sha }}
+```
+
+Words you'll meet:
+
+- **workflow**: the whole file; **job**: a group of steps on one machine; **step**: one command.
+- **runner**: the machine that runs a job, fresh every time.
+- `needs:` makes jobs wait for each other: that's the gate.
+- **secrets**: passwords and keys stored in the CI service, given to the job as variables, never written in the file.
+- **environment**: a named target (staging, production) that can have its own secrets and require approval.
+
+---
+
+## CI: what to run, and how fast
+
+The goal of CI is a fast, trustworthy *yes* or *no* for every change.
+
+| Check | Catches |
+|---|---|
+| format and lint | style, simple bugs |
+| unit tests | logic errors |
+| integration tests against a real database (as a service container) | queries, migrations |
+| build the image | Dockerfile problems |
+| scan dependencies and the image | known vulnerabilities |
+
+Keep it under about ten minutes, or people stop waiting for it. Use the build cache ([part 13](/blog/infra-images-and-registries)), run independent jobs side by side, and cache dependency downloads.
+
+---
+
+## CD: ways to release
+
+**Push-based**: the pipeline connects to production and deploys, as above. Simple; the CI system needs credentials to production.
+
+**Pull-based (GitOps)**: the pipeline only writes the new image tag into a Git repository; a program **inside** the cluster sees the change and applies it. Production credentials never leave production. That's [part 27](/blog/infra-helm-and-gitops).
+
+```mermaid
+flowchart TB
+  subgraph Push
+    CI1["CI"] -->|"deploys with<br/>prod credentials"| P1["Production"]
+  end
+  subgraph Pull["Pull (GitOps)"]
+    CI2["CI"] -->|"commits new tag"| G["Config repo"]
+    A["Agent in production"] -->|"watches"| G
+    A --> P2["Production"]
+  end
+```
+
+And the deploy itself can be smarter than *replace everything*: **rolling** (a few copies at a time), **blue-green** (start the new version beside the old one, switch traffic at once), **canary** (send 5% of users to the new version first). With several copies behind a load balancer, users never see a gap. That's [part 29](/blog/infra-scaling-and-deploys).
+
+---
+
+## Two things pipelines can't fix
+
+**Database migrations.** You can roll back code in seconds. You usually can't roll back a migration that dropped a column. The safe habit: migrations that work with **both** the old and the new code. Add a column now, start using it in the next release, remove the old one in a later release. That way, rolling back the code is always safe.
+
+**Health checks that lie.** The smoke test above trusts `/readyz`. If `/readyz` returns `ok` even when the database is unreachable, the pipeline happily keeps a broken release. A readiness check should check what the app needs to serve a request, and nothing more (part [29](/blog/infra-scaling-and-deploys) has more on this).
+
+---
+
+## Try it yourself
+
+The lab, `15-ci-cd/run.sh`, starts a local registry, runs the pipeline three times, and cleans up. Change `pipeline.sh` and see what happens when the test step fails: nothing gets built or released.
+
+For a real repository, add the workflow above, push, and open the *Actions* tab on GitHub.
+
+---
+
+## Remember
+
+- **CI** = every push tested and built. **CD** = every passing build releasable or released.
+- Pipeline: **test → build (tag = commit) → push → deploy → smoke test → roll back**.
+- Unique tags make "the previous version" something you can return to.
+- Secrets live in the CI service, not in the file.
+- Migrations must work with old and new code, so rolling back stays safe.
+
+That's the running-apps stage. Next, we move to someone else's computers: [the cloud, explained by what you give up and what you get](/blog/infra-cloud-models).

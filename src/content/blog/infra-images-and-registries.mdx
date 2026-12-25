@@ -1,0 +1,231 @@
+---
+title: "Container Images and Registries: Layers, Caching, Tags and Digests"
+excerpt: "Why the same app can be a 445 MB image or a 23 MB one, why the order of lines in a Dockerfile makes builds take 3 seconds or 35, and why a tag like v1 can silently point to different code tomorrow. With a multi-stage build and a local registry."
+publishedAt: 2026-12-26T02:13:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "docker"]
+series: infra
+level: Running apps
+---
+
+Your CI takes ten minutes, and eight of them are `docker build`. Your image is 1.2 GB, and every node downloads it on every deploy. Someone pushes a fix to the `latest` tag, and half your servers run the old code while the other half run the new.
+
+All three come from not knowing how images are made. It's not much to learn.
+
+**The short version:** an **image** is a stack of read-only **layers**, one per instruction in the **Dockerfile** that changes files, plus some settings (which command to run, which user, which port). Layers are **cached**: if an instruction and everything before it haven't changed, Docker reuses the layer. So put things that change rarely (installing dependencies) **before** things that change often (your code). A **multi-stage build** compiles in a big image and copies only the result into a small one: 445 MB became 23 MB here. Images are stored in a **registry** (Docker Hub, GHCR, AWS ECR) under a **name:tag**. A **tag** is a movable label. A **digest** (`sha256:…`) is the image's fingerprint and never changes. Deploy by unique tags or digests, never by `latest`.
+
+---
+
+## An image is layers
+
+```mermaid
+flowchart BT
+  L1["Layer 1: Alpine base<br/>10.2 MB"] --> L2["Layer 2: adduser app<br/>24.6 kB"]
+  L2 --> L3["Layer 3: COPY /app<br/>5.97 MB"]
+  L3 --> M["Settings: USER app,<br/>EXPOSE 8080, CMD /app"]
+```
+
+Each layer holds only the **changes** from the one below: files added, changed or deleted. When a container starts, the layers are stacked into one view of a filesystem (with **overlayfs**), plus a thin writable layer on top for that container alone. Throw the container away, and that top layer is gone. The image never changes.
+
+Layers are **shared**. Ten images built on the same Alpine base store and download that base **once**.
+
+The real layers of the series' app, from `docker history` (newest at the top):
+
+```text
+0B      CMD ["/app"]
+0B      EXPOSE [8080/tcp]
+5.97MB  COPY /app /app # buildkit
+0B      USER app
+24.6kB  RUN /bin/sh -c adduser -D -u 10001 app
+0B      CMD ["/bin/sh"]
+10.2MB  ADD alpine-minirootfs-3.22.8-aarch64.tar.gz …
+```
+
+The `0B` lines are settings, not files.
+
+---
+
+## The Dockerfile
+
+Here's the app's Dockerfile. It has two **stages**:
+
+```dockerfile
+# Stage 1: build with the full Go toolchain.
+FROM golang:1.25-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY main.go ./
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /app .
+
+# Stage 2: only the binary, on an almost empty image, as a normal user.
+FROM alpine:3.22
+RUN adduser -D -u 10001 app
+USER app
+COPY --from=build /app /app
+EXPOSE 8080
+CMD ["/app"]
+```
+
+| Instruction | Does |
+|---|---|
+| `FROM` | start from another image |
+| `WORKDIR` | `cd`, creating the folder |
+| `COPY` | copy files from your project into the image |
+| `RUN` | run a command while building; its file changes become a layer |
+| `USER` | which user the container runs as |
+| `EXPOSE` | documents the port (it doesn't open anything) |
+| `CMD` | the command a container runs by default |
+
+---
+
+## Multi-stage: build big, ship small
+
+To compile Go you need the Go toolchain, about 400 MB. To **run** the result you need one file. A naive Dockerfile builds and runs in the same image. The lab built both ways:
+
+```text
+$ docker images infra-app
+single	445MB
+v1	22.8MB
+```
+
+```mermaid
+flowchart TB
+  subgraph S1["Stage 1: build (thrown away)"]
+    G["golang image<br/>~400 MB toolchain"] --> B["go build → /app"]
+  end
+  subgraph S2["Stage 2: the image you ship"]
+    A["alpine ~10 MB"] --> F["+ /app 6 MB"]
+  end
+  B -->|"COPY --from=build"| F
+```
+
+The small image downloads 20 times faster on every new server, starts sooner, and contains no compiler, no shell tools an attacker could use, and fewer packages with security holes for scanners to complain about. Same idea for other languages: build with dev dependencies in stage 1, copy only the built output and production dependencies into stage 2. Some teams go further with `distroless` images or `FROM scratch`, which has no shell at all.
+
+---
+
+## The cache: order matters
+
+Docker checks each instruction in order. If the instruction **and the files it uses** are the same as last time, it reuses the cached layer. The first change **invalidates everything after it**.
+
+That's why the Dockerfile copies `go.mod` first, downloads dependencies, and **only then** copies the code:
+
+```mermaid
+flowchart TB
+  A["COPY go.mod go.sum<br/>(changes rarely)"] --> B["RUN go mod download<br/>(slow, cached)"]
+  B --> C["COPY main.go<br/>(changes every commit)"]
+  C --> D["RUN go build<br/>(rebuilt)"]
+  style A stroke-width:1px
+  style C stroke-width:3px
+```
+
+The lab's real timings:
+
+```text
+  no change:          3 s
+  main.go changed:    35 s (go mod download still cached)
+```
+
+With `COPY . .` before `go mod download`, every code change would also re-download every dependency. For a Node project with a big `node_modules`, that's the difference between a 30-second and a 6-minute CI build. Two other cache rules:
+
+- add a **`.dockerignore`** file (like `.gitignore`) so `node_modules`, `.git` and build output aren't sent to the build at all;
+- combine `apt-get update && apt-get install …` in **one** `RUN`, so they're always cached together.
+
+---
+
+## Registries
+
+A **registry** is a server that stores images. You **push** to it after building, and servers **pull** from it before running.
+
+```mermaid
+flowchart LR
+  CI["CI: docker build"] -->|"push"| R["Registry<br/>Docker Hub, GHCR,<br/>AWS ECR, …"]
+  R -->|"pull"| S1["Server 1"]
+  R -->|"pull"| S2["Server 2"]
+  R -->|"pull"| K["Kubernetes nodes"]
+```
+
+An image's full name says where it lives:
+
+```text
+ghcr.io/acme/shop-api:1.4.2
+\_____/ \___________/ \___/
+registry repository   tag
+```
+
+Without a registry part, Docker assumes Docker Hub: `nginx:1.29` means `docker.io/library/nginx:1.29`.
+
+The lab runs a registry locally (it's just a container, `registry:2`) and pushes the app to it:
+
+```text
+$ curl localhost:5001/v2/infra-app/tags/list
+  {"name":"infra-app","tags":["v1"]}
+```
+
+When a Kubernetes Pod shows **ImagePullBackOff**, it's this step failing: the name or tag is wrong, the registry needs a login the node doesn't have, or the node can't reach the registry at all (often: a private subnet without a NAT gateway, [part 17](/blog/infra-vpc)).
+
+---
+
+## Tags move, digests don't
+
+Every image has a **digest**: a SHA-256 fingerprint of its content. Change one byte, and the digest changes. A **tag** is only a label that points to a digest, and it can be moved.
+
+The lab pushes the app as `v1`, then pushes a *different* image under the same tag:
+
+```text
+$ docker inspect: digest = sha256:ae221a855f46bd2b2c08c21315e6f4fe9af21bcc5f70356a45413d729a5e2b86
+# move the tag v1 to a different image (the single-stage one) and push again
+  same tag v1, new digest = sha256:8696add6b65c3aa0775b6d0452b45e42fcbd0ccff068f8d29256021ba63b3a0b
+```
+
+```mermaid
+flowchart LR
+  T["tag: v1"] -.->|"yesterday"| D1["sha256:ae22…<br/>small image"]
+  T -->|"today"| D2["sha256:8696…<br/>different image"]
+```
+
+Same name, different code. That's why:
+
+- **Never deploy `latest`.** Which `latest`? The one each server happened to pull. Two servers can run different code under the same name, and you can't roll back to "the previous latest".
+- **Tag every build uniquely**: the Git commit (`shop-api:3f9c2ab`), or a version plus commit.
+- For the strictest setups, deploy by **digest**: `shop-api@sha256:ae22…`. That always means exactly the same bytes.
+
+---
+
+## Smaller and safer, a checklist
+
+- multi-stage build; small base (`alpine`, `distroless`, `slim` variants);
+- dependency files before code, for the cache;
+- `.dockerignore`;
+- run as a **non-root** `USER`;
+- `CMD ["/app"]` in the JSON form, so your app is PID 1 and receives SIGTERM ([part 2](/blog/infra-linux-basics));
+- no secrets in the image: anything you `COPY` or `ENV` into an image can be read by anyone who can pull it, even if a later layer deletes it;
+- scan images for known vulnerabilities in CI (Trivy, Grype, or your registry's built-in scanner).
+
+---
+
+## Try it yourself
+
+```bash
+docker build -t myapp:dev .
+docker images myapp
+docker history myapp:dev
+docker run -d -p 5001:5000 --name registry registry:2
+docker tag myapp:dev localhost:5001/myapp:dev
+docker push localhost:5001/myapp:dev
+docker inspect -f '{{index .RepoDigests 0}}' localhost:5001/myapp:dev
+```
+
+Then change one line of code, rebuild, and watch which steps say `CACHED`.
+
+---
+
+## Remember
+
+- An image = stacked **layers** + settings. Layers are cached and shared.
+- Put what changes rarely **first**. One change rebuilds everything after it.
+- **Multi-stage**: build in a big image, ship a small one (445 MB → 23 MB).
+- A **registry** stores images; *ImagePullBackOff* means pulling failed.
+- **Tags move, digests don't.** Unique tag per build; never deploy `latest`.
+
+Next: running the app, its database and a proxy together on one machine. [Docker Compose](/blog/infra-docker-compose).

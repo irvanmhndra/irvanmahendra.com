@@ -1,0 +1,236 @@
+---
+title: "What a Container Really Is: Building One Without Docker"
+excerpt: "A container isn't a small virtual machine. It's a normal Linux process with walls: namespaces decide what it can see, cgroups decide how much it can use. We build one by hand with unshare and chroot, then watch a memory limit kill an app with exit code 137."
+publishedAt: 2026-12-26T02:12:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "docker", "linux"]
+series: infra
+level: Running apps
+---
+
+Ask ten developers what a container is, and you'll hear *"a lightweight virtual machine"*. It's a useful first picture and a wrong one, and the wrongness causes real confusion: why a container starts in milliseconds, why it can't run a Windows program on a Linux server, why `OOMKilled` happens, why running as root inside a container is still dangerous.
+
+The truth is simpler. Let's build a container by hand, without Docker, in a few commands.
+
+**The short version:** a container is an ordinary **Linux process** that the kernel puts behind walls. **Namespaces** limit what it can **see**: its own process list (it's PID 1), its own hostname, its own network, its own filesystem. **cgroups** limit what it can **use**: memory, CPU, number of processes. A different **root filesystem** (an **image**, unpacked) gives it its own files and libraries, so it carries everything it needs. There's no second kernel: every container on a machine **shares the host's kernel**. That's why containers are light and fast, and why their walls are thinner than a VM's. Docker, containerd and Kubernetes are tools that set these kernel features up for you.
+
+---
+
+## VM versus container
+
+```mermaid
+flowchart TB
+  subgraph VMs["Virtual machines"]
+    direction TB
+    VA["App A"] --> GA["Guest kernel A"]
+    VB["App B"] --> GB["Guest kernel B"]
+    GA --> HV["Hypervisor"]
+    GB --> HV
+    HV --> H1["Hardware"]
+  end
+  subgraph Containers
+    direction TB
+    CA["App A + its files"] --> K["ONE shared Linux kernel"]
+    CB["App B + its files"] --> K
+    K --> H2["Hardware"]
+  end
+```
+
+- A **VM** pretends to be a whole computer and boots its own kernel. Strong walls, seconds to start, hundreds of MB of memory overhead.
+- A **container** is a process on the host kernel, with walls around it. Thinner walls, starts in milliseconds, almost no overhead.
+
+That's why a "Linux container" on a Mac really runs inside a small Linux VM (Docker Desktop and OrbStack both do this): containers need a Linux kernel to share.
+
+---
+
+## The walls: namespaces
+
+A **namespace** gives a process its own private copy of one kind of thing. There are several kinds, and a container uses all of them:
+
+| Namespace | The process gets its own | So that |
+|---|---|---|
+| **pid** | process tree | it sees only its own processes, and is PID 1 |
+| **uts** | hostname | it can have its own name |
+| **net** | network interfaces, IPs, ports, routes | it has its own localhost and port 80 |
+| **mnt** | list of mounted filesystems | it sees its own files |
+| **ipc** | shared memory | it can't peek at others' |
+| **user** | user ids | root inside can be nobody outside |
+
+The lab tries them one at a time inside a privileged Alpine container, with `unshare`, a standard Linux command that starts a program in new namespaces. First, how much can we see normally?
+
+```text
+$ ps | wc -l   -> 5 processes
+```
+
+### 1. Its own process tree
+
+```text
+$ unshare --pid --fork --mount-proc sh -c "ps -o pid,args"
+PID   COMMAND
+    1 ps -o pid,args
+```
+
+Inside the new pid namespace, our command is **PID 1** and sees nothing else. Outside, it's an ordinary process with a normal PID, visible to the host. This is the PID 1 from [part 2](/blog/infra-linux-basics), with its signal quirks.
+
+### 2. Its own hostname
+
+```text
+inside:  box
+outside: 08f0e809e600
+```
+
+### 3. Its own network
+
+```text
+$ unshare --net ip -br link
+lo               DOWN           00:00:00:00:00:00 <LOOPBACK>
+```
+
+A brand new network namespace has nothing but a loopback, switched off. No internet, no other containers. Docker then creates a virtual cable (a **veth pair**): one end inside as `eth0`, the other end plugged into a virtual switch (a **bridge**) on the host, and NATs it to the outside ([part 9](/blog/infra-nat-firewalls-proxies-load-balancers)).
+
+```mermaid
+flowchart LR
+  subgraph C1["Container 1 (net namespace)"]
+    E1["eth0 172.17.0.2"]
+  end
+  subgraph C2["Container 2 (net namespace)"]
+    E2["eth0 172.17.0.3"]
+  end
+  E1 --- V1["veth"] --- BR["bridge docker0<br/>172.17.0.1"]
+  E2 --- V2["veth"] --- BR
+  BR -->|"NAT"| HOST["Host's network card"]
+```
+
+This is also why, in [part 3](/blog/infra-what-is-a-server), a container's `127.0.0.1` was not your laptop's: separate network namespaces.
+
+### 4. Its own files
+
+The last wall is the filesystem. The lab makes a tiny directory with one static program (busybox, which acts as `sh`, `ls`, `ps` and friends) and a file, then starts a shell with **everything** at once, using `chroot` to make that directory its `/`:
+
+```text
+$ unshare --pid --fork --uts --net --mount chroot /box sh -c "mount -t proc proc /proc; hostname box; ls /; ps"
+hostname: box
+ls /:
+bin
+hello.txt
+proc
+ps:
+PID   COMMAND
+    1 ps -o pid,args
+```
+
+Its own hostname, its own network, PID 1, and a root filesystem with three entries. That's a container. A very poor one, but a container.
+
+---
+
+## What an image is
+
+Our `/box` folder had one program. A real container needs the app **and everything it depends on**: the right libc, the right Python, the certificates for TLS, timezone data. Packed up, that's an **image**: a set of files that becomes the container's root filesystem.
+
+```mermaid
+flowchart LR
+  I["Image<br/>(files: /app, /etc, /lib …)"] -->|"unpack as root filesystem"| R["New mount namespace"]
+  R --> P["Start /app as PID 1<br/>with namespaces + cgroups"]
+  P --> C["A running container"]
+```
+
+That's the real answer to *"works on my machine"* from the [last part](/blog/infra-a-real-linux-server): you don't install Python on the server. You ship a filesystem that already has the right Python in it. The server only needs a kernel and a container runtime. Images get their own part, [next](/blog/infra-images-and-registries).
+
+---
+
+## The limits: cgroups
+
+Namespaces decide what a process can **see**. **Control groups** (cgroups) decide how much it can **use**:
+
+- **memory**: a hard maximum;
+- **CPU**: a share, or a maximum (*half a core*);
+- **pids**: how many processes it may start (stops fork bombs);
+- disk and network speed, in some setups.
+
+The lab starts the series' app with a 64 MB memory limit. Its `/leak` endpoint keeps 20 MB more each time it's called:
+
+```text
+$ docker run -m 64m --memory-swap 64m infra-app ; curl /leak several times
+  holding 20 MiB
+  holding 40 MiB
+  holding 60 MiB
+  (no answer)
+  (no answer)
+$ docker inspect memtest
+  OOMKilled=true ExitCode=137 Status=exited
+```
+
+At 60 MB plus the app's own memory, the next 20 MB would cross 64. The kernel's **OOM killer** ([part 1](/blog/infra-how-a-computer-runs-a-program)) killed it on the spot: **exit code 137**, 128 + 9, SIGKILL ([part 2](/blog/infra-linux-basics)).
+
+```mermaid
+flowchart LR
+  A["App asks for<br/>20 MB more"] --> Q{"Inside its cgroup<br/>limit of 64 MB?"}
+  Q -->|"yes"| OK["Granted"]
+  Q -->|"no"| K["OOM killer:<br/>SIGKILL, exit 137"]
+```
+
+That's exactly what Kubernetes reports as `OOMKilled`. Kubernetes didn't do it. The kernel did, because of a cgroup limit that Kubernetes set from your `resources.limits.memory`. Now you'll never wonder again.
+
+CPU limits behave differently: going over doesn't kill, it **slows down**. The kernel just doesn't give the process more CPU time than allowed. A Java or Node app with a low CPU limit isn't crashing, it's being held back. That's called **throttling**.
+
+---
+
+## Who does what
+
+```mermaid
+flowchart TB
+  D["docker run / kubectl apply"] --> CD["containerd<br/>manages images and containers"]
+  CD --> RC["runc<br/>creates namespaces and cgroups,<br/>starts the process"]
+  RC --> K["Linux kernel"]
+```
+
+- **runc** does what we did by hand: namespaces, cgroups, root filesystem, start.
+- **containerd** downloads images, keeps track of containers, and calls runc.
+- **Docker** is a friendly tool on top of containerd, plus image building.
+- **Kubernetes** talks to containerd directly. It hasn't needed Docker for years, but it runs the same images, because images follow a shared standard (**OCI**).
+
+So *"Kubernetes dropped Docker"* never meant your Docker images stopped working. It only removed a middleman.
+
+---
+
+## Thin walls
+
+Because all containers share one kernel, a bug in the kernel can let a process escape its walls. That's why:
+
+- don't run containers as **root** unless you must; root inside a container is root on the shared kernel, only fenced in;
+- don't use `--privileged` (we did, only to be allowed to make namespaces in the lab): it removes most walls;
+- for code you don't trust at all, people use VMs, or light VMs per container (Firecracker, which runs AWS Lambda and Fargate; gVisor).
+
+---
+
+## Try it yourself
+
+On Linux, or inside a privileged container:
+
+```bash
+docker run --rm -it --privileged alpine sh
+apk add util-linux
+unshare --pid --fork --mount-proc sh   # then: ps
+unshare --net ip link
+```
+
+And the memory limit:
+
+```bash
+docker run --rm -m 64m --memory-swap 64m alpine sh -c 'tail /dev/zero'
+echo $?    # 137
+```
+
+`tail /dev/zero` keeps reading zeros into memory forever, so it hits the limit fast.
+
+---
+
+## Remember
+
+- A container is a **process**, not a machine. All containers **share the host kernel**.
+- **Namespaces** = what it can see: pid, net, mnt, uts, ipc, user.
+- **cgroups** = what it can use: memory (over = **killed, 137**), CPU (over = **slowed**).
+- An **image** is the root filesystem: the app plus everything it needs.
+- runc does the work, containerd manages, Docker and Kubernetes drive.
+
+Next: how images are built, layered, named and shipped. [Images and registries](/blog/infra-images-and-registries).
