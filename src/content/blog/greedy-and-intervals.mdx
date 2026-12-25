@@ -343,7 +343,7 @@ Four thousand times faster, for one extra array.
 
 ### Counting subarrays that add up to k
 
-A favourite follow-up: how many contiguous pieces of the list add up to exactly k?
+A favourite follow-up: how many contiguous pieces of the list add up to exactly k? It's the last problem from [part 2](/blog/hash-maps-and-sets), where the map was the point. Here you can see it for what it is: prefix sums again, only without storing the array.
 
 A piece from i to j sums to k when `p[j] − p[i] = k`, that is, when an **earlier running sum equals the current one minus k**. So walk once, keep a [hash map](/blog/hash-maps-and-sets) of how many times each running sum has appeared, and add up the matches.
 
@@ -477,7 +477,7 @@ This works with negative numbers, where a [sliding window from part 1](/blog/two
 
 **Can prefix sums handle updates?** Not cheaply: changing one number changes every running total after it. For many updates and many range queries, there are structures like Fenwick trees and segment trees that do both in O(log n).
 
-**Is Dijkstra greedy?** Yes. It always settles the closest node next, and the proof is a swap argument too. Kruskal's spanning tree from [the union-find part](/blog/union-find) is greedy as well. Both are greedy algorithms that were proven correct.
+**Is Dijkstra greedy?** Yes. It always settles the closest node next. That's safe because every other way to that node goes through one that's at least as far away, and costs are never negative, so nothing found later can be cheaper. Kruskal's spanning tree from [the union-find part](/blog/union-find) is greedy as well, and there the proof is a swap argument like the ones above.
 
 ---
 

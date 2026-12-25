@@ -518,7 +518,7 @@ Keeping every call and counting the window each time took 1.6 seconds for 100,00
 | the next bigger or smaller value for every item | a stack that stays sorted |
 | handle things in the order they came | queue |
 | what happened in the last few seconds | queue of times, drop from the front |
-| search a grid or a graph level by level | queue (part 9) |
+| search a grid or a graph level by level | queue ([part 10](/blog/graphs)) |
 
 ---
 
@@ -530,7 +530,7 @@ Keeping every call and counting the window each time took 1.6 seconds for 100,00
 
 **What's a deque?** A double-ended queue: you can add and remove at both ends in one step. It can act as a stack and as a queue, and it's what Rust's `VecDeque` is.
 
-**What's a priority queue?** A "queue" where the most important item leaves first, not the oldest. It's built differently, as a heap, and it gets its own part later.
+**What's a priority queue?** A "queue" where the most important item leaves first, not the oldest. It's built differently, as a heap, and [part 9](/blog/heaps-and-priority-queues) is all about it.
 
 ---
 
