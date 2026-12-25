@@ -841,6 +841,12 @@ html {
   height: auto;
 }
 
+@media (max-width: 640px) {
+  .prose .diagram svg {
+    min-width: calc(var(--width) * 0.7);
+  }
+}
+
 .diagram-dark,
 [data-theme='dark'] .diagram-light {
   display: none;
