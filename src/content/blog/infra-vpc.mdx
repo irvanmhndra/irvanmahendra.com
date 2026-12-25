@@ -22,7 +22,7 @@ Almost every AWS setup you'll see at work is a version of this:
 
 ```mermaid
 flowchart TB
-  I["Internet"] <--> IGW@{ icon: "aws:igw", form: "square", label: "Internet gateway" }
+  I["Internet"] <--> IGW["Internet gateway"]
   subgraph VPC["VPC 10.0.0.0/16, region ap-southeast-3"]
     subgraph AZA["Zone a"]
       PUBA["Public subnet 10.0.1.0/24<br/>load balancer, NAT gateway"]
@@ -93,8 +93,8 @@ The database subnets often have only the `local` line: no way out to the interne
 ```mermaid
 flowchart TB
   P["Packet from a server,<br/>to 52.x.x.x (an external API)"] --> Q{"Which subnet is the server in?<br/>Read its route table for 0.0.0.0/0"}
-  Q -->|"public: igw"| I@{ icon: "aws:igw", form: "square", label: "Internet gateway<br/>(server needs a public IP)" }
-  Q -->|"private: nat"| N@{ icon: "aws:nat", form: "square", label: "NAT gateway<br/>rewrites the source to its own<br/>public IP, then the internet gateway" }
+  Q -->|"public: igw"| I["Internet gateway<br/>(server needs a public IP)"]
+  Q -->|"private: nat"| N["NAT gateway<br/>rewrites the source to its own<br/>public IP, then the internet gateway"]
   Q -->|"no route"| X["Dropped:<br/>timeout"]
 ```
 
@@ -122,9 +122,9 @@ The best feature: a rule's source can be **another security group** instead of a
 
 ```mermaid
 flowchart TB
-  I["Internet<br/>0.0.0.0/0"] -->|"443 allowed by sg-lb"| LB@{ icon: "aws:elb", form: "square", label: "Load balancer<br/>sg-lb" }
-  LB -->|"8080 allowed by sg-app<br/>source: sg-lb"| APP@{ icon: "aws:ec2", form: "square", label: "App servers<br/>sg-app" }
-  APP -->|"5432 allowed by sg-db<br/>source: sg-app"| DB@{ icon: "aws:rds", form: "square", label: "Database<br/>sg-db" }
+  I["Internet<br/>0.0.0.0/0"] -->|"443 allowed by sg-lb"| LB["Load balancer<br/>sg-lb"]
+  LB -->|"8080 allowed by sg-app<br/>source: sg-lb"| APP["App servers<br/>sg-app"]
+  APP -->|"5432 allowed by sg-db<br/>source: sg-app"| DB[("Database<br/>sg-db")]
   X["Anything else"] -.->|"dropped"| DB
 ```
 

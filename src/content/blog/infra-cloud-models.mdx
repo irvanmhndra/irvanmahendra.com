@@ -104,14 +104,14 @@ The rule that follows: **run at least two copies of everything important, in two
 
 ```mermaid
 flowchart TB
-  LB@{ icon: "aws:elb", form: "square", label: "Load balancer<br/>(spans both zones)" } --> A1
+  LB["Load balancer<br/>(spans both zones)"] --> A1
   LB --> A2
   subgraph ZA["Zone a"]
-    A1@{ icon: "aws:ec2", form: "square", label: "App" } --> DB1@{ icon: "aws:rds", form: "square", label: "Database primary" }
+    A1["App"] --> DB1[("Database primary")]
   end
   subgraph ZB["Zone b"]
-    A2@{ icon: "aws:ec2", form: "square", label: "App" } --> DB1
-    DB2@{ icon: "aws:rds", form: "square", label: "Database standby" }
+    A2["App"] --> DB1
+    DB2[("Database standby")]
   end
   DB1 -. "copies every change" .-> DB2
 ```
