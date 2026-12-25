@@ -2,7 +2,7 @@
 title: "How a Computer Runs a Program, and Why the Network Is So Slow"
 excerpt: "CPU, cache, memory, disk and network, measured on a real laptop. If reading memory took one second, a database write would take months. That one fact explains caching, connection pools and half of system design."
 publishedAt: 2026-12-26T02:01:00Z
-readingTime: 6
+readingTime: 9
 tags: ["infrastructure", "devops", "learning", "linux"]
 series: infra
 level: The machine
@@ -12,7 +12,93 @@ Why does everybody put a cache in front of the database? Why is one query in a l
 
 The answers aren't about software. They're about **distance**. Some places where data lives are close to the processor, and some are very, very far. Let's measure them.
 
-**The short version:** a computer is a **CPU** that executes instructions, very fast, on data it has to **fetch** from somewhere. The closer the data, the faster: CPU **cache** (about 1 ns), main **memory** (about 100 ns), **disk** (milliseconds when it must be safe), and the **network** (milliseconds to the other side of the world). Each step is about **a hundred to a thousand times slower** than the last. A **program** is a file. A **process** is that program running, with its own memory, managed by the **operating system**. Nearly every trick in infrastructure, from caching to connection pools to putting servers near users, is a way to avoid the slow places.
+**The short version:** underneath everything are **bits**, 0s and 1s, grouped into **bytes**; text, numbers, images and secrets are all bytes. A computer is a **CPU** that executes instructions, very fast, on data it has to **fetch** from somewhere. The closer the data, the faster: CPU **cache** (about 1 ns), main **memory** (about 100 ns), **disk** (milliseconds when it must be safe), and the **network** (milliseconds to the other side of the world). Each step is about **a hundred to a thousand times slower** than the last. A **program** is a file. A **process** is that program running, with its own memory, managed by the **operating system**. Nearly every trick in infrastructure, from caching to connection pools to putting servers near users, is a way to avoid the slow places.
+
+---
+
+## Before anything: everything is bits
+
+Every layer in this series, from memory to Kubernetes Secrets, stores and moves the same thing: **bits**. It's worth five minutes to see them, because they keep coming back in disguise.
+
+### Why binary
+
+A computer is built from billions of tiny switches (**transistors**) that are either **off or on**. Off and on are easy to tell apart reliably, even with electrical noise, so computers count with two digits: **0** and **1**. One such digit is a **bit**.
+
+A very short history, just for orientation: the first electronic computers of the 1940s used vacuum tubes and filled rooms; the **transistor** (1947) replaced tubes with something small and reliable; **integrated circuits** put many transistors on one chip; and in 1971 a whole CPU fit on a single chip. Your laptop's CPU has billions of transistors, but each one is still a switch, and the language is still 0 and 1.
+
+### Counting with two digits
+
+With ten digits you carry at 10; with two digits you carry at 2:
+
+```text
+   0  binary         0  hex   0
+   1  binary         1  hex   1
+   2  binary        10  hex   2
+   3  binary        11  hex   3
+   4  binary       100  hex   4
+   5  binary       101  hex   5
+  10  binary      1010  hex   a
+ 255  binary  11111111  hex  ff
+ 256  binary 100000000  hex 100
+```
+
+```mermaid
+flowchart LR
+  B["8 bits = 1 byte<br/>00000000 to 11111111"] --> R["256 possible values<br/>0 to 255"]
+  R --> U["one character of English text,<br/>one part of an IP address (part 5),<br/>one pixel colour channel"]
+```
+
+- **8 bits = 1 byte.** A byte holds 256 values, 0 to 255. That's why each part of `10.0.1.25` is at most 255 ([part 5](/blog/infra-ip-addresses-and-subnets)): it's one byte.
+- **Hexadecimal** (base 16: digits 0–9 then a–f) is a short way to write bytes: one byte is always two hex digits, `00` to `ff`. You'll see hex in image digests, memory addresses, MAC addresses and IPv6.
+
+### Text is numbers too
+
+Text is stored as numbers, using an agreed table. Here's `Hi!` as the computer sees it:
+
+```text
+$ printf "Hi!" | xxd -b      (each byte as 8 bits)
+00000000: 01001000 01101001 00100001                             Hi!
+
+$ printf "Hi!" | xxd       (the same bytes in hex)
+00000000: 4869 21                                  Hi!
+
+$ printf "é🙂" | xxd       (UTF-8: some characters take several bytes)
+00000000: c3a9 f09f 9982                           ......
+```
+
+`H` is 72 (`48` in hex), `i` is 105 (`69`), `!` is 33 (`21`). English letters take one byte each; with **UTF-8**, the encoding used almost everywhere, `é` takes two bytes and the emoji four. That's why "length in characters" and "length in bytes" can differ, and why a database column sized in bytes can overflow on names with accents.
+
+### Three disguises you'll meet later
+
+**1. KB is not KiB.** Computers count memory in powers of 2, people count in powers of 10, and both use similar names:
+
+```text
+1 KB  = 1000 bytes   1 KiB = 1024
+1 GB  = 1,000,000,000 bytes   1 GiB = 1,073,741,824
+Kubernetes 128Mi = 134,217,728 bytes; 128M = 128,000,000
+```
+
+In Kubernetes ([part 24](/blog/infra-config-secrets-storage)), `128Mi` and `128M` are different amounts, almost 5% apart. A disk sold as "500 GB" shows as about 465 "GB" in a tool that really means GiB.
+
+**2. Base64 is not encryption.** Base64 writes any bytes using only 64 safe characters, so binary data can travel inside text (YAML, JSON, email):
+
+```text
+$ printf "lab-only-password" | base64     (a Kubernetes Secret: an encoding, not encryption)
+bGFiLW9ubHktcGFzc3dvcmQ=
+```
+
+It looks scrambled, but anyone can turn it back. That's exactly how Kubernetes stores Secrets ([part 24](/blog/infra-config-secrets-storage)).
+
+**3. A digest is a fingerprint.** A **hash** function turns any amount of data into a fixed-size fingerprint; change one bit of the input and the fingerprint changes completely:
+
+```text
+$ echo hello | shasum -a 256     (a digest: like an image digest, always 64 hex digits)
+5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03  -
+```
+
+256 bits, written as 64 hex digits. Container images are identified this way (`sha256:…`, [part 13](/blog/infra-images-and-registries)), and so are downloads, Git commits and stored passwords.
+
+With that, on to the machine itself.
 
 ---
 
@@ -156,6 +242,14 @@ go run latency.go
 ping -c 5 1.1.1.1
 ```
 
+And look at bytes yourself (`01-computer/binary.sh` runs all the examples above):
+
+```bash
+printf 'Hi!' | xxd -b
+echo -n 'secret' | base64 | base64 -d
+echo hello | shasum -a 256
+```
+
 Your numbers will differ. The **ratios** won't: cache to memory about 100×, memory to disk tens of thousands of times, and the internet slower still.
 
 Then try this: open your computer's activity monitor (Activity Monitor on a Mac, `top` on Linux) and find a process. Note its PID, its memory and its CPU. Start the same program again: a new PID, separate memory.
@@ -164,6 +258,8 @@ Then try this: open your computer's activity monitor (Activity Monitor on a Mac,
 
 ## Remember
 
+- Everything is **bits**; 8 bits = 1 **byte** (0–255); **hex** writes a byte as two digits.
+- **KiB ≠ KB**, **base64 ≠ encryption**, a **digest** is a fingerprint.
 - The CPU is fast. **Fetching data** is slow, and the farther, the slower.
 - Cache ~1 ns, memory ~100 ns, safe disk write ~ms, internet tens to hundreds of ms.
 - A program is a file, a process is the program running, with its own memory and PID.

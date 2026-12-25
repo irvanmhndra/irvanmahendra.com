@@ -1,0 +1,243 @@
+---
+title: "Reliability: High Availability, Backups, Retries and Queues"
+excerpt: "Everything fails eventually: machines, zones, networks, other services, your own code. Reliability is designing so that a failure stays small. Blast radius, redundancy across zones, RTO and RPO, idempotency keys, retries with backoff and jitter, backpressure and dead letter queues, with the last four measured."
+publishedAt: 2026-12-26T02:33:00Z
+readingTime: 9
+tags: ["infrastructure", "devops", "learning", "reliability"]
+series: infra
+level: Operating it
+---
+
+Every part so far quietly assumed something would fail: a Pod, a node, a deploy. This part makes it the main topic. In production, failure isn't an exception, it's the weather: disks die, a zone loses power, a partner API slows to a crawl, a client retries a payment it already made.
+
+You can't prevent all of it. You can design so that each failure is **small, short, and doesn't spread**.
+
+**The short version:** first, limit the **blast radius**: how much breaks when one thing breaks. Then add **redundancy** with no **single point of failure**: several copies, spread across **availability zones**, behind a load balancer that routes around dead ones (**high availability**, HA). For data, decide your **RPO** (how much data you can afford to lose) and **RTO** (how long you can afford to be down), and pick backups and replicas to match; then **test the restore**. Between services, failures spread through retries and waiting, so: make operations **idempotent** (an **idempotency key** turned 3 charges into 1 in the lab), retry with **exponential backoff and jitter** (26 times fewer requests to a service that was down), apply **backpressure** with bounded queues (a 250 ms wait instead of a growing 1.6 s and climbing), and move messages that keep failing to a **dead letter queue** so they don't block the rest.
+
+---
+
+## Blast radius
+
+```mermaid
+flowchart TB
+  F["One thing fails"] --> Q{"What else breaks?"}
+  Q --> S["Small radius:<br/>one Pod → Service routes around it<br/>one zone → other zones serve"]
+  Q --> L["Large radius:<br/>one shared database → every service<br/>one config push → every region<br/>one admin key → everything"]
+```
+
+**Blast radius** is the amount of damage one failure can do. Most reliability work is shrinking it:
+
+| Technique | Shrinks the radius of |
+|---|---|
+| several replicas, across zones | a crashed process, a dead machine, a lost zone |
+| separate databases per service | one service's bad query |
+| canary deploys ([part 29](/blog/infra-scaling-and-deploys)) | a bad release |
+| least privilege ([part 30](/blog/infra-security)) | a stolen key |
+| separate accounts or clusters for staging and production | a mistake in staging |
+| timeouts and circuit breakers | a slow dependency |
+| cells: independent copies of the whole stack, each serving some customers | almost anything |
+
+---
+
+## High availability: no single point of failure
+
+A **single point of failure** (SPOF) is any one thing whose failure takes everything down. Find them by drawing the request path and asking, for each box, *"what if this disappears?"*
+
+```mermaid
+flowchart TB
+  U["Users"] --> LB["Load balancer<br/>(managed: itself spread over zones)"]
+  subgraph A["Zone a"]
+    A1["app"]
+    DBP[("database primary")]
+  end
+  subgraph B["Zone b"]
+    B1["app"]
+    DBS[("standby replica")]
+  end
+  subgraph C["Zone c"]
+    C1["app"]
+  end
+  LB --> A1
+  LB --> B1
+  LB --> C1
+  DBP -->|"synchronous copy"| DBS
+  A ~~~ B ~~~ C
+```
+
+- **Availability zones** ([part 16](/blog/infra-cloud-models)) are separate data centers in one region. Running copies in **at least two**, ideally three, survives a whole zone failing.
+- The **load balancer** health-checks the copies and stops sending to dead ones ([part 9](/blog/infra-nat-firewalls-proxies-load-balancers)).
+- **Stateless** app copies are easy: any one can serve any request. **State** (databases, files, sessions) is the hard part. A managed database in **Multi-AZ** mode ([part 19](/blog/infra-managed-services)) keeps a standby in another zone and **fails over** to it automatically, usually within a minute or two.
+- In Kubernetes: replicas ≥ 2, **topology spread constraints** so they land in different zones, a PodDisruptionBudget, and nodes in several zones.
+
+### What "nines" mean
+
+| Availability | Down per year | Down per month |
+|---|---|---|
+| 99% | about 3.7 days | about 7 hours |
+| 99.9% | about 8.8 hours | about 44 minutes |
+| 99.99% | about 53 minutes | about 4 minutes |
+
+Each extra nine costs a lot more. And your availability can't be higher than what you depend on: an app on one database with 99.95% can't promise 99.99%. Set the target from what users need (the **SLO**, [part 28](/blog/infra-observability)), not from pride.
+
+**SLA, SLO, SLI**, since they come up together: an **SLI** is a measurement (share of successful requests), an **SLO** is your internal target for it (99.9% over 30 days), an **SLA** is a promise in a contract, usually with money back if broken, and usually looser than the SLO.
+
+---
+
+## Backups, RPO and RTO
+
+Replicas protect against a machine dying. They **don't** protect against a mistake: a `DELETE` without a `WHERE` is copied to the replica in milliseconds. For that you need **backups**, and two numbers to plan them:
+
+```mermaid
+flowchart LR
+  B["Last good backup<br/>or recovery point"] -->|"RPO: data you lose"| X["💥 Disaster"]
+  X -->|"RTO: time you're down"| R["Service restored"]
+```
+
+- **RPO** (recovery point objective): how much **data** you can lose, measured in time. Nightly backups = up to 24 hours of lost orders. Continuous backups (a managed database's point-in-time recovery, from its WAL) = minutes or less.
+- **RTO** (recovery time objective): how long you can be **down** while restoring. Restoring a 500 GB database from a backup can take hours; failing over to a standby takes a minute.
+
+| Strategy | RPO | RTO | Cost |
+|---|---|---|---|
+| nightly dump to object storage | up to a day | hours | low |
+| point-in-time recovery (managed DB) | minutes | an hour or more (restore to a new instance) | low |
+| standby replica, automatic failover | about zero | minutes | double the database |
+| a second region, warm | seconds to minutes | minutes to an hour | high |
+
+Rules that matter more than the table:
+
+- **A backup you haven't restored is a hope, not a backup.** Restore it on a schedule, into a throwaway environment, and time it: that's your real RTO.
+- Keep backups **somewhere else**: another account or region, with deletion protection, so the mistake (or attacker) that deletes production can't delete the backups too.
+- **MTTR** (mean time to recovery) is the average of how long incidents last. Fast detection ([part 28](/blog/infra-observability)), a good playbook ([part 31](/blog/infra-debugging-production)) and quick rollbacks reduce it more than anything else.
+
+---
+
+## Failures between services
+
+Inside a system of many services, the classic disasters aren't one thing dying. They're failures **spreading**: through retries, through waiting, through piling up. The lab (`33-reliability`, plain Go, no cluster needed) measures four patterns that stop that.
+
+### 1. Idempotency: safe to repeat
+
+A payment endpoint takes 300 ms today; the client gives up after 200 ms and retries. The server did charge, the client just never heard. Three attempts:
+
+```text
+## 1. idempotency keys
+without a key          client attempts 3, customer charged 3 time(s)
+with key order-1234    client attempts 2, customer charged 1 time(s)
+```
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Payment API
+  C->>S: charge, Idempotency-Key: order-1234
+  Note over S: charges, remembers the key
+  Note over C: timeout after 200 ms
+  C->>S: retry, same key
+  S-->>C: already charged (no second charge)
+```
+
+An operation is **idempotent** if doing it twice has the same effect as doing it once. `GET` and `PUT x = 5` are naturally; `POST /charge` and `x = x + 1` are not. The fix is an **idempotency key**: the client sends a unique id per intended action (the order id, or a random id kept across retries), and the server stores which keys it has already handled. Payment providers support exactly this header. **Any retry, by a client, a proxy, a mesh or a queue, is only safe if the operation is idempotent.**
+
+### 2. Retries: backoff and jitter
+
+200 clients call a service that's down for 2 seconds. How many requests does the struggling service receive?
+
+```text
+## 2. retries while a service is down for 2 s (200 clients)
+retry at once      requests while down:  36400   in its first second back: 200
+backoff + jitter   requests while down:   1394   in its first second back: 114
+```
+
+Retrying immediately sent **36,400** requests at a service that was already down: 26 times more than with backoff. In real life, that flood is often what keeps a service down after it restarts (a **retry storm**). Then, when it came back, all 200 clients arrived in the same instant.
+
+```mermaid
+flowchart LR
+  F["Call fails"] --> W["Wait a random time between 0 and the delay<br/>(jitter: clients spread out)"]
+  W --> T["Try again"]
+  T -->|"fails"| D["Double the delay, up to a cap<br/>50 ms → 100 → 200 → … → 2 s"]
+  D --> W
+  T -->|"works"| OK["Done"]
+```
+
+- **Exponential backoff**: wait longer after each failure.
+- **Jitter**: a random part of the wait, so thousands of clients don't retry in lockstep.
+- **A limit**: a maximum number of attempts or total time, then give up and report the error.
+- Retry only what can succeed later (timeouts, 503, 429), never a 400.
+- Retries at every layer multiply: 3 retries in the app × 3 in the mesh × 3 in the client = 27 calls. Retry in **one** layer.
+- A **circuit breaker** goes further: after many failures, stop calling for a while and fail fast.
+
+### 3. Backpressure: say no early
+
+Jobs arrive at 1,000 a second for 2 seconds; the worker can do 200 a second:
+
+```text
+## 3. backpressure: 1,000 jobs/s arrive for 2 s, the worker does 200 jobs/s
+unbounded queue  accepted 2000, rejected    0, still queued after 2 s: 1604, longest wait so far: 1.6s
+queue limit 50   accepted  446, rejected 1554, still queued after 2 s:   50, longest wait so far: 250ms
+```
+
+The unbounded queue accepted everything, so everything got **slow**: the newest job will wait about 8 seconds (1,604 jobs ÷ 200 per second), and the wait keeps growing as long as the overload lasts, until memory runs out. The bounded queue **rejected** what it couldn't handle, and kept the wait for accepted jobs at 250 ms.
+
+```mermaid
+flowchart LR
+  P["Producers"] --> Q{"Queue full?"}
+  Q -->|"no"| QQ["Bounded queue"] --> W["Worker"]
+  Q -->|"yes"| R["Reject now: 429 / 503<br/>→ caller backs off,<br/>sheds load, or tries later"]
+```
+
+**Backpressure** means pushing "slow down" back to whoever is sending. It feels wrong to reject work, but the alternative is accepting work you'll finish too late to matter, while everything else slows down too. Rate limits at the edge, connection pool limits, bounded queues and autoscaling ([part 29](/blog/infra-scaling-and-deploys)) are all forms of it.
+
+### 4. Dead letter queues: park the poison
+
+Five messages; one has bad data and will fail no matter how often you try:
+
+```text
+## 4. a poison message among 5
+retry forever          after 300 ms: 268 attempts, done [order-1 order-2], dead letters []
+max 3 attempts + DLQ   after 300 ms:   7 attempts, done [order-1 order-2 order-4 order-5], dead letters [order-3 (bad data)]
+```
+
+Retrying forever, the worker spent all its time on `order-3`, and orders 4 and 5 never ran: one bad message blocked the queue. With a limit of 3 attempts, the bad message went to a **dead letter queue** (DLQ), and everything else was processed.
+
+```mermaid
+flowchart LR
+  Q["Queue"] --> W["Worker"]
+  W -->|"success"| D["Done"]
+  W -->|"failed, attempts < 3"| Q
+  W -->|"failed 3 times"| DLQ["Dead letter queue<br/>+ alert"]
+  DLQ -->|"a human fixes the cause,<br/>then replays"| Q
+```
+
+Every managed queue supports this (SQS redrive policies, RabbitMQ dead-letter exchanges, Kafka by convention with a separate topic). Two must-dos: **alert** when the DLQ isn't empty, and have a way to **replay** messages after fixing the cause. Queue consumers must be **idempotent** too, because most queues deliver **at least once**.
+
+---
+
+## Testing that it works
+
+You only know a system survives a failure when you've seen it survive one:
+
+- **Game days**: on purpose, in staging (and later, carefully, in production), kill a node, block a dependency, fail over the database. Watch what alerts fire and how long recovery takes.
+- **Chaos engineering** tools (Chaos Mesh, Litmus, AWS Fault Injection Service) do this repeatably.
+- Every experiment in this series that broke something on purpose (the SIGKILL in [part 11](/blog/infra-a-real-linux-server), the OOM in [part 12](/blog/infra-containers-from-scratch), the stopped scheduler in [part 25](/blog/infra-control-plane), the debugging lab in [part 31](/blog/infra-debugging-production)) was a small game day.
+
+---
+
+## Try it yourself
+
+```bash
+cd 33-reliability && go run .
+```
+
+Change the numbers: a longer outage, more clients, a queue limit of 500. Watch which pattern changes what.
+
+---
+
+## Remember
+
+- Shrink the **blast radius**; remove **single points of failure**; spread copies across **zones**.
+- **SLI** = measurement, **SLO** = target, **SLA** = contract. Every nine costs more.
+- **RPO** = data you can lose, **RTO** = time you can be down. Replicas don't protect against mistakes; **backups do, if you test the restore**.
+- **Idempotency keys** make retries safe. **Backoff + jitter + a limit** keep retries from becoming a storm.
+- **Backpressure**: reject early rather than serve everyone late. **DLQ**: park the poison, alert, replay.
+
+Last part: a dictionary of every piece of jargon you'll hear. [Infrastructure jargon, decoded](/blog/infra-jargon).

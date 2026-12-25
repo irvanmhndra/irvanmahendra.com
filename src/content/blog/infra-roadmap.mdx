@@ -48,21 +48,23 @@ By the end of this series, each of those will be obvious. Not memorised. Obvious
 
 ```mermaid
 flowchart TB
-  M["1. The machine<br/>CPU, memory, disk, Linux, servers"] --> N["2. Networking<br/>IP, subnets, TCP, DNS, HTTP, TLS,<br/>NAT, load balancers"]
+  M["1. The machine<br/>bits, CPU, memory, disk,<br/>Linux, servers"] --> N["2. Networking<br/>IP, subnets, TCP, DNS, HTTP, TLS,<br/>NAT, load balancers"]
   N --> R["3. Running apps<br/>a real server, containers,<br/>images, compose, CI/CD"]
   R --> C["4. The cloud<br/>VPC, EC2, ECS, Fargate,<br/>Lambda, EKS, Terraform"]
   C --> K["5. Kubernetes<br/>Pods, Services, networking,<br/>control plane, k3s, Helm"]
-  K --> O["6. Operating it<br/>observability, scaling,<br/>security, debugging, mesh"]
+  K --> O["6. Operating it<br/>observability, scaling, security,<br/>debugging, mesh, reliability"]
+  O --> J["Reference<br/>a dictionary of the jargon"]
 ```
 
 | Stage | Parts | You'll understand |
 |---|---|---|
-| **The machine** | 1–3 | why memory is fast and the network is slow; processes, signals, permissions; what "a server" really is |
+| **The machine** | 1–3 | bits, bytes, hex and base64; why memory is fast and the network is slow; processes, signals, permissions; what "a server" really is |
 | **Networking** | 4–10 | how a packet finds its way; what `10.0.0.0/16` means; ports; DNS; HTTPS; what happens when you type a URL |
 | **Running apps** | 11–15 | running an app on a Linux server by hand; what a container *is*; images; compose; pipelines |
 | **The cloud** | 16–20 | VPCs and security groups; when to pick EC2, ECS, Fargate, Lambda or EKS; Terraform |
 | **Kubernetes** | 21–27 | the problem it solves; Pods, Deployments, Services; how its networking works; the control plane; k8s vs k3s vs EKS; Helm |
-| **Operating it** | 28–32 | logs, metrics and traces; scaling and safe deploys; security; a debugging playbook; service meshes |
+| **Operating it** | 28–33 | logs, metrics and traces; scaling and safe deploys; security; a debugging playbook; service meshes; staying up when things fail |
+| **Reference** | 34 | every piece of jargon from the series, and more, in one page |
 
 Read it in order if you can. Each part only uses words from the parts before it.
 

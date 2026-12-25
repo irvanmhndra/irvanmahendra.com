@@ -1,0 +1,196 @@
+---
+title: "Infrastructure Jargon, Decoded: A Dictionary for Meetings"
+excerpt: "North-south, blast radius, toil, golden path, day 2, RPO, noisy neighbour, bin packing: the words infra and platform teams use without explaining them. Each one in a sentence or two, grouped by topic, with a link to the part of the series that covers it."
+publishedAt: 2026-12-26T02:34:00Z
+readingTime: 9
+tags: ["infrastructure", "devops", "learning", "reference"]
+series: infra
+level: Reference
+---
+
+A lot of what makes infrastructure discussions confusing isn't the ideas, it's the vocabulary. People say *"that's east-west, keep it off the gateway"*, or *"what's the blast radius?"*, or *"it's toil, put it on the golden path"*, and everyone nods.
+
+This page is a dictionary for those moments. Each entry is short, and links to the part of the series that explains it properly. Use your browser's search to jump to a word.
+
+**The short version:** the jargon falls into a few families: **directions** (north-south, upstream), **planes and parts** (control plane, sidecar), **compute and scheduling** (bin packing, noisy neighbour), **deploying** (immutable, blue-green), **reliability** (blast radius, RPO), **operations and teams** (toil, golden path, day 2), and **security** (zero trust, least privilege). Almost every word is a short name for an idea you've already met in the series.
+
+---
+
+## Directions and traffic
+
+| Word | Means | Part |
+|---|---|---|
+| **north-south** | traffic in and out of the cluster or data center | [23](/blog/infra-kubernetes-networking) |
+| **east-west** | traffic between services inside | [23](/blog/infra-kubernetes-networking) |
+| **ingress / egress** | traffic coming in / going out; also a Kubernetes Ingress object | [23](/blog/infra-kubernetes-networking) |
+| **inbound / outbound** | same as ingress / egress, usually for firewall rules | [17](/blog/infra-vpc) |
+| **upstream / downstream** | the service you call / the side that calls you; relative | [23](/blog/infra-kubernetes-networking) |
+| **edge** | where outside traffic enters: CDN, load balancer, API gateway | [23](/blog/infra-kubernetes-networking) |
+| **hop** | one step between machines or proxies | [4](/blog/infra-how-the-internet-works) |
+| **L4 / L7** | load balancing by IP and port / by HTTP content | [9](/blog/infra-nat-firewalls-proxies-load-balancers) |
+| **reverse proxy / forward proxy** | sits in front of servers / in front of clients | [9](/blog/infra-nat-firewalls-proxies-load-balancers) |
+| **API gateway** | an L7 entry point with auth, rate limits, plugins (Kong, AWS API Gateway) | [23](/blog/infra-kubernetes-networking) |
+| **service discovery** | how a service finds the current addresses of another; in Kubernetes, Services + DNS | [23](/blog/infra-kubernetes-networking) |
+| **sticky sessions** | the load balancer sends one user to the same server each time; a sign of state kept in memory | [9](/blog/infra-nat-firewalls-proxies-load-balancers) |
+| **latency / throughput** | how long one request takes / how many per second | [1](/blog/infra-how-a-computer-runs-a-program) |
+| **tail latency** | the slowest requests: p99, p99.9 | [28](/blog/infra-observability) |
+
+---
+
+## Planes, parts and patterns
+
+| Word | Means | Part |
+|---|---|---|
+| **control plane** | the parts that decide and configure (API server, scheduler) | [25](/blog/infra-control-plane) |
+| **data plane** | the parts that carry the actual traffic or run the work | [23](/blog/infra-kubernetes-networking) |
+| **sidecar** | a helper container next to the main one in a Pod | [22](/blog/infra-pods-deployments-services), [32](/blog/infra-service-mesh) |
+| **DaemonSet** | one Pod on every node: log agents, kube-proxy | [22](/blog/infra-pods-deployments-services) |
+| **operator** | a controller that runs complex software for you (databases, certificates) | [27](/blog/infra-helm-and-gitops) |
+| **CRD** | CustomResourceDefinition: a new kind of object added to Kubernetes | [27](/blog/infra-helm-and-gitops) |
+| **reconciliation loop** | observe, compare with desired state, fix, repeat | [21](/blog/infra-why-kubernetes) |
+| **declarative / imperative** | describe the result / give step-by-step commands | [20](/blog/infra-terraform), [21](/blog/infra-why-kubernetes) |
+| **drift** | reality no longer matches the declared state | [20](/blog/infra-terraform) |
+| **stateless / stateful** | keeps nothing between requests / keeps data that must survive | [24](/blog/infra-config-secrets-storage) |
+| **managed service** | the provider runs it (RDS, EKS's control plane) | [19](/blog/infra-managed-services) |
+| **serverless** | you don't manage servers at all; billed per use (Lambda, Fargate) | [18](/blog/infra-ec2-ecs-fargate-lambda-eks) |
+
+---
+
+## Compute and scheduling
+
+| Word | Means | Part |
+|---|---|---|
+| **requests / limits** | resources reserved for scheduling / the ceiling enforced by the kernel | [24](/blog/infra-config-secrets-storage) |
+| **bin packing** | fitting Pods onto as few nodes as possible, like boxes into bins, to save money | [25](/blog/infra-control-plane) |
+| **noisy neighbour** | one workload hogging CPU, disk or network on a shared machine, slowing the others; limits and requests prevent it | [24](/blog/infra-config-secrets-storage) |
+| **taint / toleration** | "keep off this node" / "this Pod may ignore that" | [31](/blog/infra-debugging-production) |
+| **affinity / anti-affinity** | "schedule near" / "schedule away from" certain nodes or Pods |  |
+| **topology spread** | spread replicas across zones or nodes | [33](/blog/infra-reliability) |
+| **eviction** | a node removing Pods, usually because it ran low on memory or disk | [31](/blog/infra-debugging-production) |
+| **throttling** | a process slowed down for using more CPU than its limit | [24](/blog/infra-config-secrets-storage) |
+| **OOMKilled** | killed for using more memory than its limit; exit 137 | [12](/blog/infra-containers-from-scratch) |
+| **horizontal / vertical scaling** | more copies / bigger copies | [29](/blog/infra-scaling-and-deploys) |
+| **spot instances** | spare cloud capacity, much cheaper, but can be taken back at short notice |  |
+| **cold start** | the delay when a function or container starts from nothing | [18](/blog/infra-ec2-ecs-fargate-lambda-eks) |
+| **multi-tenancy** | many customers or teams sharing one system, kept apart (namespaces, separate databases, `company_id` on every row) |  |
+
+---
+
+## Building and deploying
+
+| Word | Means | Part |
+|---|---|---|
+| **artifact** | the built thing you deploy: an image, a binary | [15](/blog/infra-ci-cd) |
+| **immutable infrastructure** | never change a running server or container; replace it with a new one |  |
+| **pets vs cattle** | servers you name and nurse / servers you replace without a thought | [24](/blog/infra-config-secrets-storage) |
+| **IaC** | infrastructure as code: Terraform, CloudFormation, Pulumi | [20](/blog/infra-terraform) |
+| **GitOps** | the desired state lives in Git; an agent applies it | [27](/blog/infra-helm-and-gitops) |
+| **rolling / blue-green / canary** | replace a few at a time / switch all at once / send a small share first | [29](/blog/infra-scaling-and-deploys) |
+| **feature flag** | ship code switched off, turn it on separately | [29](/blog/infra-scaling-and-deploys) |
+| **shift left** | catch problems earlier: tests, security scans and reviews in CI rather than in production | [15](/blog/infra-ci-cd) |
+| **promotion** | moving the same artifact from staging to production | [13](/blog/infra-images-and-registries) |
+| **environment parity** | staging as close to production as possible |  |
+
+---
+
+## Reliability
+
+| Word | Means | Part |
+|---|---|---|
+| **blast radius** | how much breaks when one thing breaks | [33](/blog/infra-reliability) |
+| **SPOF** | single point of failure | [33](/blog/infra-reliability) |
+| **HA** | high availability: redundant copies, no SPOF | [33](/blog/infra-reliability) |
+| **multi-AZ / multi-region** | spread across data centers / across regions | [33](/blog/infra-reliability) |
+| **failover** | switching to a standby when the primary fails | [33](/blog/infra-reliability) |
+| **SLI / SLO / SLA** | measurement / target / contract | [33](/blog/infra-reliability) |
+| **error budget** | how much failure the SLO allows; spend it on risk, stop when it's gone | [28](/blog/infra-observability) |
+| **RPO / RTO** | data you can lose / time you can be down | [33](/blog/infra-reliability) |
+| **MTTR** | mean time to recovery | [33](/blog/infra-reliability) |
+| **idempotent** | safe to do twice | [33](/blog/infra-reliability) |
+| **backoff / jitter** | wait longer between retries / add randomness to the wait | [33](/blog/infra-reliability) |
+| **retry storm / thundering herd** | many clients retrying or arriving at once, overwhelming a service | [33](/blog/infra-reliability) |
+| **circuit breaker** | stop calling a failing dependency for a while | [32](/blog/infra-service-mesh) |
+| **backpressure / load shedding** | tell senders to slow down / drop work you can't handle | [33](/blog/infra-reliability) |
+| **DLQ** | dead letter queue: where messages go after failing too often | [33](/blog/infra-reliability) |
+| **at-least-once / exactly-once** | may be delivered twice / delivered once (rare, expensive) | [33](/blog/infra-reliability) |
+| **graceful shutdown / degradation** | finish work before stopping / keep core features when parts fail | [29](/blog/infra-scaling-and-deploys) |
+| **chaos engineering / game day** | breaking things on purpose to learn | [33](/blog/infra-reliability) |
+
+---
+
+## Operations and teams
+
+| Word | Means | Part |
+|---|---|---|
+| **observability** | being able to tell what's going on from the outside: logs, metrics, traces | [28](/blog/infra-observability) |
+| **golden signals** | latency, traffic, errors, saturation | [28](/blog/infra-observability) |
+| **cardinality** | how many distinct label values a metric has; too many (a user id as a label) and the metrics store struggles | [28](/blog/infra-observability) |
+| **runbook / playbook** | step-by-step instructions for a known problem | [31](/blog/infra-debugging-production) |
+| **on-call / page** | the person responsible right now / an alert that wakes them | [28](/blog/infra-observability) |
+| **postmortem / blameless** | the write-up after an incident / focused on the system, not on who | [31](/blog/infra-debugging-production) |
+| **toil** | manual, repetitive work that grows with the system and adds no lasting value (restarting things by hand, copying configs); the target for automation | |
+| **day 0 / day 1 / day 2** | designing / installing / running it for years: upgrades, backups, scaling, incidents. "Day 2" is where most of the work is | |
+| **SRE** | site reliability engineering: running operations with software-engineering methods, SLOs and error budgets | |
+| **DevOps** | the practice of developers and operations sharing responsibility for running software, with automation | |
+| **platform engineering** | a team building an internal platform so product teams can ship without becoming infra experts | |
+| **golden path / paved road** | the supported, easy way to do a common thing (a service template with CI, deploy, metrics built in) | |
+| **IDP** | internal developer platform or portal: the self-service front of the platform (Backstage is a common one) | |
+| **ClickOps** | changing infrastructure by clicking in a console instead of code; causes drift | [20](/blog/infra-terraform) |
+| **FinOps** | managing cloud cost as an ongoing practice | [16](/blog/infra-cloud-models) |
+
+---
+
+## Security
+
+| Word | Means | Part |
+|---|---|---|
+| **least privilege** | only the access that's needed | [30](/blog/infra-security) |
+| **defense in depth** | several layers, so one failure isn't the end | [30](/blog/infra-security) |
+| **zero trust** | trust nothing because of where it is on the network; verify every request's identity | [32](/blog/infra-service-mesh) |
+| **mTLS** | TLS where both sides prove who they are | [32](/blog/infra-service-mesh) |
+| **RBAC** | role-based access control | [30](/blog/infra-security) |
+| **IRSA / Pod Identity** | an AWS IAM role for a Kubernetes workload | [30](/blog/infra-security) |
+| **OIDC (in CI)** | short-lived cloud credentials for a pipeline, without stored keys | [30](/blog/infra-security) |
+| **secret sprawl** | secrets copied into too many places | [30](/blog/infra-security) |
+| **supply chain** | everything your software is built from: dependencies, base images, build tools | [30](/blog/infra-security) |
+| **CVE** | a publicly listed vulnerability, with an id like CVE-2026-12345 | [30](/blog/infra-security) |
+| **WAF** | web application firewall: filters malicious HTTP at the edge |  |
+| **bastion / jump host** | one hardened machine you log in to before reaching private ones (often replaced by AWS SSM Session Manager) | [17](/blog/infra-vpc) |
+
+---
+
+## Bytes and numbers
+
+| Word | Means | Part |
+|---|---|---|
+| **bit / byte** | one 0-or-1 / eight bits | [1](/blog/infra-how-a-computer-runs-a-program) |
+| **KiB vs KB** | 1,024 bytes vs 1,000 bytes; `Mi` vs `M` in Kubernetes | [1](/blog/infra-how-a-computer-runs-a-program) |
+| **hex** | base 16: one byte = two digits | [1](/blog/infra-how-a-computer-runs-a-program) |
+| **base64** | bytes written as text; not encryption | [1](/blog/infra-how-a-computer-runs-a-program) |
+| **hash / digest** | a fixed-size fingerprint of data | [1](/blog/infra-how-a-computer-runs-a-program) |
+| **CIDR** | `10.0.0.0/16`: an address range | [5](/blog/infra-ip-addresses-and-subnets) |
+| **millicore** | 1/1000 of a CPU core: `250m` | [24](/blog/infra-config-secrets-storage) |
+| **p50 / p95 / p99** | the time under which 50% / 95% / 99% of requests finish | [28](/blog/infra-observability) |
+
+---
+
+## When you hear a word that isn't here
+
+Most infra jargon is a new name for an old idea. Three questions decode almost any of it:
+
+```mermaid
+flowchart LR
+  W["New word"] --> L["Which layer?<br/>machine, network, container,<br/>cloud, cluster, team"]
+  L --> P["What problem does it solve?<br/>(what was annoying before it)"]
+  P --> R["What does it replace<br/>or add to?"]
+```
+
+Ask them out loud in the meeting. Someone else was wondering too.
+
+---
+
+## Remember
+
+- Jargon is mostly **short names for ideas** you've already seen in this series.
+- When stuck, ask: **which layer, which problem, what does it replace?**
+- The [roadmap](/blog/infra-roadmap) has the whole map, if you want to go back to the beginning.
