@@ -1,0 +1,487 @@
+---
+title: "Linked Lists: Every Item Knows Only the Next One"
+excerpt: "Adding 100,000 items at the front of an array took 738 ms. A linked list did it in 1.4 ms. Reading them was another story. What a linked list is, when it wins, and the pointer tricks that reverse it, find its middle and catch a loop."
+publishedAt: 2026-12-27T15:00:00Z
+readingTime: 9
+tags: ["algorithms", "data-structures", "linked-lists", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+I added 100,000 numbers to the front of an array, one at a time. Each time, every number already there had to move up one place to make room. That took **738 milliseconds**.
+
+A linked list did the same in **1.4 milliseconds**, because nothing ever moves.
+
+Then I added up a million numbers. The array took **0.39 ms**. The linked list took 1.2 ms, and when its items were scattered around memory, **10 ms**. Twenty-six times slower, for the exact same values.
+
+So a linked list isn't simply better or worse. It's a trade, and this part is about that trade and the handful of tricks that come up again and again with it.
+
+**The short version:** a linked list is a chain of small boxes. Each box, a **node**, holds a value and a pointer to the next node. Adding or removing a node at a place you're already holding is one step: you only change a pointer. But there's no "item number 500". To get there you walk from the start, one node at a time. The classic tricks are all about pointers: reverse the chain by turning each pointer around, find the middle or a loop with a **slow and a fast pointer**, and merge sorted lists with a fake first node.
+
+The code samples have a tab per language, all four versions give the same answers on 1,200 random cases, and the step tables are printed by a program that runs the real code.
+
+---
+
+## A chain of boxes
+
+```text
+head
+ |
+ v
+ 1 -> 2 -> 3 -> 4 -> nil
+```
+
+An array keeps its items side by side in one block of memory. That's why "give me item 500" is instant: the computer calculates where it is.
+
+A linked list's nodes can be anywhere in memory. All you hold is the **head**, the first node, and each node tells you where the next one is. The last one points to nothing, `nil`.
+
+What that buys you:
+
+| | Array | Linked list |
+|---|---|---|
+| Get item number k | one step | walk k nodes |
+| Add at the front | move everything: O(n) | one step |
+| Add after a node you hold | move the rest: O(n) | one step |
+| Read everything in order | fast, the memory is side by side | slower, jumping around memory |
+| Extra memory | none | a pointer per item |
+
+In everyday code, an array (or a slice, or a `Vec`) is the right choice nearly every time. Linked lists matter inside other structures: the chains of colliding keys in some hash maps, the list of free memory blocks in an allocator, the list that remembers what was used least recently in a cache. And they're a favourite in interviews, because they test whether you can keep track of pointers without losing the rest of the chain.
+
+---
+
+## Reverse: turn every pointer around
+
+**The problem:** reverse a list in place. `1 → 2 → 3 → 4` becomes `4 → 3 → 2 → 1`, without making new nodes.
+
+Walk along the list and turn each node's pointer backwards. The catch: once you point a node backwards, you've lost the way forward. So **remember the next node before you cut it off**.
+
+You need three pointers: `prev`, the part already reversed; `cur`, the node you're turning around; and `next`, where the rest of the list starts.
+
+```text
+reversed (prev):  2 -> 1 -> nil
+to do (cur):      3 -> 4 -> nil
+```
+
+That's the picture halfway through. Turning the 3 around means pointing it at the 2, which joins it to the reversed part.
+
+<CodeTabs>
+
+```go
+// Node is one item. It knows its value and the next node, nothing else.
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+// Reverse turns the list around in place and returns the new head.
+func Reverse(head *Node) *Node {
+	var prev *Node // the part that's already reversed
+	cur := head
+	for cur != nil {
+		next := cur.Next // remember the rest before cutting it off
+		cur.Next = prev  // point backwards
+		prev = cur
+		cur = next
+	}
+	return prev
+}
+```
+
+```ts
+/** One item: its value and the next node, nothing else. */
+interface ListNode {
+  val: number;
+  next: ListNode | null;
+}
+
+/** Turns the list around in place and returns the new head. */
+function reverse(head: ListNode | null): ListNode | null {
+  let prev: ListNode | null = null; // the part that's already reversed
+  let cur = head;
+  while (cur !== null) {
+    const next = cur.next; // remember the rest before cutting it off
+    cur.next = prev; // point backwards
+    prev = cur;
+    cur = next;
+  }
+  return prev;
+}
+```
+
+```rust
+/// One item: its value and the next node, nothing else.
+struct Node {
+    val: i64,
+    next: Option<Box<Node>>,
+}
+
+/// Turns the list around and returns the new head.
+fn reverse(mut head: Option<Box<Node>>) -> Option<Box<Node>> {
+    let mut prev = None; // the part that's already reversed
+    while let Some(mut node) = head {
+        head = node.next.take(); // remember the rest, cut it off
+        node.next = prev; // point backwards
+        prev = Some(node);
+    }
+    prev
+}
+```
+
+```ruby
+# One item: its value and the next node, nothing else.
+Node = Struct.new(:val, :next)
+
+# Turns the list around in place and returns the new head.
+def reverse(head)
+  prev = nil # the part that's already reversed
+  cur = head
+  while cur
+    nxt = cur.next # remember the rest before cutting it off
+    cur.next = prev # point backwards
+    prev = cur
+    cur = nxt
+  end
+  prev
+end
+```
+
+</CodeTabs>
+
+| Step | Turned around | next | Reversed so far | Still to do |
+|---|---|---|---|---|
+| 1 | 1 | 2 | 1 | 2 → 3 → 4 |
+| 2 | 2 | 3 | 2 → 1 | 3 → 4 |
+| 3 | 3 | 4 | 3 → 2 → 1 | 4 |
+| 4 | 4 | nil | 4 → 3 → 2 → 1 | nil |
+
+The first node ends up pointing to `nil`, because `prev` starts as nothing. That's exactly right: it's the new last node.
+
+If you swap the order of the lines and move forward with `cur.Next` *after* turning the pointer, `cur` walks backwards into the part you've already reversed. My tests caught that at once when I planted it.
+
+---
+
+## The middle: one pointer at double speed
+
+**The problem:** find the middle node without counting the list first.
+
+Two runners start together. The fast one takes two steps for every step of the slow one. When the fast one reaches the end, the slow one is halfway.
+
+<CodeTabs>
+
+```go
+// Middle returns the middle node; with two middles, the second one.
+// fast takes two steps for every step of slow.
+func Middle(head *Node) *Node {
+	slow, fast := head, head
+	for fast != nil && fast.Next != nil {
+		slow = slow.Next
+		fast = fast.Next.Next
+	}
+	return slow // fast reached the end: slow is halfway
+}
+```
+
+```ts
+/** The middle node; with two middles, the second one. */
+function middle(head: ListNode | null): ListNode | null {
+  let slow = head;
+  let fast = head; // two steps for every step of slow
+  while (fast !== null && fast.next !== null) {
+    slow = slow!.next;
+    fast = fast.next.next;
+  }
+  return slow; // fast reached the end: slow is halfway
+}
+```
+
+```rust
+/// The middle value; with two middles, the second one.
+fn middle(head: &Option<Box<Node>>) -> Option<i64> {
+    let mut slow = head.as_ref();
+    let mut fast = head.as_ref(); // two steps for every step of slow
+    while let Some(f) = fast {
+        let Some(f2) = f.next.as_ref() else { break };
+        fast = f2.next.as_ref();
+        slow = slow.and_then(|s| s.next.as_ref());
+    }
+    slow.map(|n| n.val) // fast reached the end: slow is halfway
+}
+```
+
+```ruby
+# The middle node; with two middles, the second one.
+def middle(head)
+  slow = fast = head # fast takes two steps for every step of slow
+  while fast&.next
+    slow = slow.next
+    fast = fast.next.next
+  end
+  slow # fast reached the end: slow is halfway
+end
+```
+
+</CodeTabs>
+
+For five nodes, the slow pointer stops on the 3:
+
+| Step | slow | fast |
+|---|---|---|
+| start | 1 | 1 |
+| 1 | 2 | 3 |
+| 2 | 3 | 5 |
+
+For six nodes, there are two middles, 3 and 4. This loop gives the second one:
+
+| Step | slow | fast |
+|---|---|---|
+| start | 1 | 1 |
+| 1 | 2 | 3 |
+| 2 | 3 | 5 |
+| 3 | 4 | nil |
+
+The loop condition decides which middle you get. `fast != nil && fast.Next != nil` gives the second; checking one node further ahead gives the first. Both are fine, as long as you know which one you want. My tests expect the second, and fail when the condition changes.
+
+You saw slow and fast pointers on arrays in [part 1](/blog/two-pointers-and-sliding-windows), where they moved the same direction at their own pace. Here the pace itself is the trick.
+
+---
+
+## A loop: the fast runner laps the slow one
+
+**The problem:** a bug has made the last node point back into the middle of the list. Following `next` now goes round forever. How do you notice?
+
+```text
+1 -> 2 -> 3 -> 4 -> 5
+          ^         |
+          +---------+
+```
+
+The obvious answer is to remember every node you've visited, in a set like the ones in [part 2](/blog/hash-maps-and-sets). If you meet one again, there's a loop.
+
+The neat answer uses no memory at all. Send the slow and the fast pointer around again. Without a loop, the fast one falls off the end. With a loop, both end up going round the circle, and the fast one gains one node on the slow one every step, so it has to catch up. It's like two runners on a circular track. This is **Floyd's cycle detection**.
+
+<CodeTabs>
+
+```go
+// HasCycle says whether following Next ever comes back to a node. On a
+// circular track, a runner twice as fast always laps the slow one.
+func HasCycle(head *Node) bool {
+	slow, fast := head, head
+	for fast != nil && fast.Next != nil {
+		slow = slow.Next
+		fast = fast.Next.Next
+		if slow == fast { // the same node, not just the same value
+			return true
+		}
+	}
+	return false // fast fell off the end: no cycle
+}
+```
+
+```ts
+/** Does following next ever come back to a node? */
+function hasCycle(head: ListNode | null): boolean {
+  let slow = head;
+  let fast = head;
+  while (fast !== null && fast.next !== null) {
+    slow = slow!.next;
+    fast = fast.next.next;
+    if (slow === fast) return true; // the same node, not equal values
+  }
+  return false; // fast fell off the end: no cycle
+}
+```
+
+```rust
+/// Does following `next` ever come back to a node? Box can't build a
+/// cycle, so here node i points to next[i], or to nothing.
+fn has_cycle(next: &[Option<usize>], head: Option<usize>) -> bool {
+    let step = |i: Option<usize>| i.and_then(|i| next[i]);
+    let (mut slow, mut fast) = (head, head);
+    while fast.is_some() && step(fast).is_some() {
+        slow = step(slow);
+        fast = step(step(fast));
+        if slow == fast {
+            return true; // the same node
+        }
+    }
+    false // fast fell off the end: no cycle
+}
+```
+
+```ruby
+# Does following next ever come back to a node?
+def cycle?(head)
+  slow = fast = head
+  while fast&.next
+    slow = slow.next
+    fast = fast.next.next
+    return true if slow.equal?(fast) # the same node, not equal values
+  end
+  false # fast fell off the end: no cycle
+end
+```
+
+</CodeTabs>
+
+| Step | slow | fast | Same node? |
+|---|---|---|---|
+| 1 | 2 | 3 | no |
+| 2 | 3 | 5 | no |
+| 3 | 4 | 4 | yes: there is a cycle |
+
+At step 2, fast went 3 → 4 → 5. At step 3, it went 5 → 3 → 4, round the loop, and landed on the same node as slow.
+
+Compare the *nodes*, not the values. Two different nodes can both hold a 4.
+
+On a million nodes:
+
+| | Time | Extra memory |
+|---|---|---|
+| Set of visited nodes | 73 ms | about 76 MB |
+| Slow and fast pointers | 0.9 ms | none |
+
+A note on the Rust tab: Rust's `Box` gives every node exactly one owner, so you can't build a loop with it at all. The Rust version keeps its nodes in a `Vec` and links them by position instead, which is also how many real Rust programs store graphs.
+
+---
+
+## Merge two sorted lists: start with a fake node
+
+**The problem:** join `1 → 4 → 6` and `2 → 3 → 7` into one sorted list, reusing the nodes.
+
+Compare the two fronts, take the smaller, move on, like zipping two sorted piles of cards. The awkward part is the very first node: before it, there's no list to add to, so the code would need a special case.
+
+The fix is a **dummy node**: a fake first node that the result hangs off. You always add after `tail`, from the first node to the last, and at the end you return what comes after the dummy.
+
+<CodeTabs>
+
+```go
+// Merge joins two sorted lists into one sorted list, reusing the nodes.
+func Merge(a, b *Node) *Node {
+	dummy := &Node{} // a fake first node: no special case for the head
+	tail := dummy
+	for a != nil && b != nil {
+		if a.Val <= b.Val {
+			tail.Next, a = a, a.Next
+		} else {
+			tail.Next, b = b, b.Next
+		}
+		tail = tail.Next
+	}
+	if a != nil { // one list is empty: hang the rest of the other on
+		tail.Next = a
+	} else {
+		tail.Next = b
+	}
+	return dummy.Next
+}
+```
+
+```ts
+/** Joins two sorted lists into one sorted list, reusing the nodes. */
+function merge(a: ListNode | null, b: ListNode | null): ListNode | null {
+  const dummy: ListNode = { val: 0, next: null }; // a fake first node
+  let tail = dummy;
+  while (a !== null && b !== null) {
+    if (a.val <= b.val) {
+      tail.next = a;
+      a = a.next;
+    } else {
+      tail.next = b;
+      b = b.next;
+    }
+    tail = tail.next;
+  }
+  tail.next = a ?? b; // hang the rest of the other list on
+  return dummy.next;
+}
+```
+
+```rust
+/// Joins two sorted lists into one sorted list, reusing the nodes.
+fn merge(a: Option<Box<Node>>, b: Option<Box<Node>>) -> Option<Box<Node>> {
+    match (a, b) {
+        (None, rest) | (rest, None) => rest, // hang the rest on
+        (Some(mut x), Some(mut y)) => {
+            if x.val <= y.val {
+                x.next = merge(x.next.take(), Some(y));
+                Some(x)
+            } else {
+                y.next = merge(Some(x), y.next.take());
+                Some(y)
+            }
+        }
+    }
+}
+```
+
+```ruby
+# Joins two sorted lists into one sorted list, reusing the nodes.
+def merge(a, b)
+  dummy = Node.new(nil, nil) # a fake first node
+  tail = dummy
+  while a && b
+    if a.val <= b.val
+      tail.next = a
+      a = a.next
+    else
+      tail.next = b
+      b = b.next
+    end
+    tail = tail.next
+  end
+  tail.next = a || b # hang the rest of the other list on
+  dummy.next
+end
+```
+
+</CodeTabs>
+
+| Compare | Take | Merged so far |
+|---|---|---|
+| 1 vs 2 | 1 | 1 |
+| 4 vs 2 | 2 | 1 → 2 |
+| 4 vs 3 | 3 | 1 → 2 → 3 |
+| 4 vs 7 | 4 | 1 → 2 → 3 → 4 |
+| 6 vs 7 | 6 | 1 → 2 → 3 → 4 → 6 |
+| one list is empty | the rest | 1 → 2 → 3 → 4 → 6 → 7 |
+
+When one list runs out, the rest of the other is already sorted and already linked, so you hang it on in one step. Forget that step and the 7 disappears; my tests noticed that too.
+
+The Rust tab does the same thing recursively, which is the shortest way to write it with owned nodes. This merge is also the second half of **merge sort**, which comes up in the part on sorting.
+
+---
+
+## How to recognise them
+
+| The problem says | Try |
+|---|---|
+| reverse a list, or part of it | prev, cur, next, and remember next first |
+| the middle, or the k-th node from the end | two pointers at different speeds or with a head start |
+| a loop, a cycle, "does it ever repeat" | slow and fast pointers |
+| combine sorted lists | a dummy node and a tail |
+| lots of adding and removing in the middle, little reading | a linked list may fit; otherwise an array |
+
+---
+
+## Common questions
+
+**Why was the scattered list so much slower than the ordered one?** The processor doesn't fetch single numbers from memory. It fetches a small block of neighbouring bytes at a time and keeps it close by, in its cache. An array uses every byte of that block. A list whose nodes were made one after another is still fairly close together. A list whose nodes are all over memory makes the processor wait for a new block at almost every step.
+
+**Then why use linked lists at all?** When you hold a node and need to add or remove next to it in one step, and you rarely need "item number k". A cache that moves recently used items to the front is the classic case: a map finds the node, the list moves it.
+
+**What's a doubly linked list?** Each node points both to the next and the previous one. That costs another pointer per node, but you can walk backwards and remove a node without knowing the one before it.
+
+**How do I find the k-th node from the end?** Start one pointer k nodes ahead, then move both one step at a time. When the front one reaches the end, the back one is k from the end. It's the same "two pointers, different start" idea.
+
+---
+
+## Looking back
+
+A linked list trades instant access for cheap changes: no "item number k", but adding or removing where you stand is one pointer.
+
+Almost every trick on it is about not losing the rest of the chain: remember `next` before you cut, let a fast pointer run ahead to find the middle or a loop, and use a dummy node so the first item isn't a special case.
+
+And measure before you choose. On paper, both walk through n items. In memory, the array was 26 times faster than the scattered list.
+
+Next in the series: binary search, where every step throws away half of what's left, and the easy-looking code that hides the most off-by-one bugs.
