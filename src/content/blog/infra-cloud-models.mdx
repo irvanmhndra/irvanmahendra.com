@@ -1,0 +1,186 @@
+---
+title: "The Cloud, Explained by What You Give Up and What You Get"
+excerpt: "IaaS, PaaS, containers as a service, serverless: every cloud product is a line drawn between what you manage and what the provider manages. Regions and availability zones, the shared responsibility line, and how to read any AWS product name by asking which floor it takes off your hands."
+publishedAt: 2026-12-26T02:16:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "cloud", "aws"]
+series: infra
+level: The cloud
+---
+
+AWS has more than two hundred products. Their console looks like an airport departure board in a language you half speak. It's easy to conclude that the cloud is a separate world you need to learn from scratch.
+
+It isn't. Everything in the cloud is something from the first three stages of this series, run by someone else. The only real question for any product is: **which floors of the stack do they run, and which do you?**
+
+**The short version:** "the cloud" is renting computers, networks and software from a provider by the hour, through an API. The service models differ in **where the line sits** between your job and theirs: **IaaS** (virtual machines: you manage the OS and up), **containers as a service** (you bring images), **PaaS** (you bring code), **serverless functions** (you bring a function), and **managed services** (they run the whole thing, like a database). Further up, you do less and control less, and usually pay more per unit of work. The provider's machines live in **regions** (a city, like Jakarta or Singapore), each made of several **availability zones** (separate data centers). Running in two zones is how you survive one burning down.
+
+---
+
+## Renting instead of owning
+
+Before the cloud, a new server meant buying one, waiting weeks, and installing it in a rack. Now it's an API call, and it's there in a minute, billed per second.
+
+That changes more than speed:
+
+- **You can throw things away.** Need ten machines for an hour of testing? Rent them, delete them.
+- **Capacity follows demand.** Add servers at 7 p.m. when everyone orders dinner, remove them at midnight.
+- **Everything is an API.** If a human can click it, a script can do it. That's what makes [infrastructure as code](/blog/infra-terraform) possible.
+
+And the cost: you pay for what you leave running, the bill is complicated, and some things (moving data out of the cloud, NAT gateways, idle databases) cost more than people expect.
+
+---
+
+## The stack, and where the line goes
+
+Remember the floors from [the introduction](/blog/infra-roadmap)? Here they are with the main cloud service models, and who looks after each floor:
+
+| Floor | Own servers | IaaS (EC2) | Containers (ECS on Fargate) | PaaS (Heroku-style) | Functions (Lambda) |
+|---|---|---|---|---|---|
+| your code | you | you | you | you | you |
+| runtime, libraries | you | you | you (in the image) | provider | provider |
+| scaling, restarts | you | you | provider, configured by you | provider | provider |
+| operating system | you | you | provider | provider | provider |
+| virtual machine | you | provider | provider | provider | provider |
+| hardware, network, building | you | provider | provider | provider | provider |
+
+Moving right in that table:
+
+```mermaid
+flowchart LR
+  A["IaaS<br/>EC2"] --> B["Containers<br/>ECS, Fargate"] --> C["PaaS<br/>Render, Heroku"] --> D["Functions<br/>Lambda"]
+```
+
+- **less to manage**: no OS patches, no machines to replace;
+- **less control**: you can't install a kernel module on Lambda, or SSH into Fargate;
+- **often more per unit of work**, but **less total cost** when the work is small or bursty, because you don't pay for idle machines.
+
+There's no best column. A team of two with a steady web app might pick a PaaS or a single VM. A company with fifty services might pick Kubernetes. A webhook that runs a hundred times a day might be a function.
+
+---
+
+## The models, briefly
+
+**IaaS: virtual machines.** You rent a VM ([part 3](/blog/infra-what-is-a-server)) and do everything from [part 11](/blog/infra-a-real-linux-server) on it. AWS **EC2**, Google Compute Engine, a VPS. Maximum control, maximum chores.
+
+**Containers as a service.** You give the provider an image ([part 13](/blog/infra-images-and-registries)) and say *"run three copies, restart them if they die, put them behind this load balancer"*. AWS **ECS** (with **Fargate**, you don't even see machines), Google **Cloud Run**, Azure Container Apps. The Compose file from [part 14](/blog/infra-docker-compose), but across many machines.
+
+**Kubernetes as a service.** The provider runs Kubernetes' brain for you; you run workloads on it. AWS **EKS**, Google **GKE**, Azure **AKS**. More powerful, more to learn. That's stage 5.
+
+**PaaS: platform as a service.** You give it code; it builds, runs and scales it. Heroku, Render, Fly.io, Railway. Wonderful until you need something it doesn't offer.
+
+**Functions (serverless).** You give it one function; it runs a copy for each event (an HTTP request, a file upload, a message), and nothing when there are no events. AWS **Lambda**, Cloudflare Workers.
+
+**Managed services.** The provider runs a whole product: a database (**RDS**), a cache, a queue, object storage (**S3**). You get an address and a password. [Part 19](/blog/infra-managed-services).
+
+Part [18](/blog/infra-ec2-ecs-fargate-lambda-eks) puts EC2, ECS, Fargate, Lambda and EKS side by side, with a map for choosing.
+
+---
+
+## Regions and availability zones
+
+The cloud is real buildings. Providers group them like this:
+
+```mermaid
+flowchart TB
+  subgraph R1["Region: ap-southeast-3 (Jakarta)"]
+    AZ1["Zone a<br/>one or more<br/>data centers"]
+    AZ2["Zone b"]
+    AZ3["Zone c"]
+  end
+  subgraph R2["Region: ap-southeast-1 (Singapore)"]
+    AZ4["Zone a"]
+    AZ5["Zone b"]
+    AZ6["Zone c"]
+  end
+  AZ1 <-->|"fast private links,<br/>~1–2 ms"| AZ2
+  AZ2 <--> AZ3
+  R1 <-.->|"~15 ms, the internet<br/>or the provider's backbone"| R2
+```
+
+- A **region** is a geographic area, usually a city: Jakarta, Singapore, Tokyo. You choose one. Your data stays there unless you move it, which matters for laws about where data may live.
+- An **availability zone** (AZ) is one or more data centers inside a region, with its own power, cooling and network, far enough from the others that a fire or flood shouldn't take two at once, close enough that the network between them is fast.
+
+The rule that follows: **run at least two copies of everything important, in two different zones.** A load balancer spans zones, two app servers sit in two zones, and the database has a standby in another zone. When a zone fails (it happens a few times a year somewhere in the world), you lose capacity, not the service.
+
+```mermaid
+flowchart TB
+  LB["Load balancer<br/>(spans both zones)"] --> A1
+  LB --> A2
+  subgraph ZA["Zone a"]
+    A1["App"] --> DB1[("Database primary")]
+  end
+  subgraph ZB["Zone b"]
+    A2["App"] --> DB1
+    DB2[("Database standby")]
+  end
+  DB1 -. "copies every change" .-> DB2
+```
+
+Choose the region closest to your users ([part 1](/blog/infra-how-a-computer-runs-a-program): distance is time). For users in Indonesia, that's Jakarta or Singapore.
+
+---
+
+## The shared responsibility line
+
+Providers describe the split like this: **they're responsible for the security *of* the cloud, you're responsible for security *in* the cloud.**
+
+```mermaid
+flowchart TB
+  subgraph You["You"]
+    Y1["Your data and who can read it"]
+    Y2["Your code and its bugs"]
+    Y3["Accounts, passwords, access keys"]
+    Y4["Firewall rules (security groups)"]
+    Y5["OS patches, on IaaS"]
+  end
+  subgraph Provider["The provider"]
+    P1["Buildings, guards, hardware"]
+    P2["The hypervisor and the physical network"]
+    P3["The managed services' internals"]
+  end
+  You ~~~ Provider
+```
+
+Most cloud disasters you read about aren't the provider being hacked. They're a storage bucket set to public, an access key pushed to GitHub, or a database open to `0.0.0.0/0`. All on the customer's side of the line. [Part 30](/blog/infra-security) is about that side.
+
+---
+
+## The bill
+
+Cloud costs come from a few places, and it helps to know them before the first invoice:
+
+| Cost | Charged for |
+|---|---|
+| compute (VMs, Fargate, Lambda) | time running, by size |
+| storage | GB per month |
+| managed services | size and time, plus extras |
+| **data out to the internet** | per GB, often the surprise |
+| **NAT gateways** | per hour and per GB passing through |
+| load balancers | per hour plus usage |
+
+Things that run all the time cost money all the time, whether anyone uses them or not. The most common waste: test environments nobody turned off, and oversized databases.
+
+---
+
+## How to read any cloud product
+
+When you meet a new product name, ask four questions:
+
+1. **Which floor does it take off my hands?** (OS? Scaling? The whole database?)
+2. **What do I still give it?** (A VM image? A container image? Code? A function?)
+3. **Where does it run?** (In my VPC, or outside it on the provider's network?)
+4. **How is it billed?** (Per hour running? Per request? Per GB?)
+
+With those four, *"ECS on Fargate"* becomes: *it runs my container images and restarts them; I give it an image and a size; it runs in my VPC's subnets; billed per second of CPU and memory.* Much less scary.
+
+---
+
+## Remember
+
+- The cloud = renting the stack's floors by the hour, through an API.
+- **IaaS → containers → PaaS → functions**: you manage less, control less, pay per unit more.
+- **Region** = a city; **availability zone** = separate data centers in it. Run in **two zones**.
+- Security **of** the cloud is theirs; security **in** the cloud is yours.
+- For any product, ask: which floor, what do I give it, where does it run, how is it billed.
+
+Next: the network you get in the cloud, and the thing most beginners get wrong. [VPCs, subnets and security groups](/blog/infra-vpc).

@@ -1,0 +1,199 @@
+---
+title: "Managed Services: Databases, Storage, Queues and Secrets You Don't Run Yourself"
+excerpt: "The real value of the cloud isn't VMs, it's the things you stop doing: backups, failover, patching, disks filling up. RDS, S3, SQS, ElastiCache, CloudFront, secrets and IAM roles, with the parts that stay your job."
+publishedAt: 2026-12-26T02:19:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "cloud", "aws"]
+series: infra
+level: The cloud
+---
+
+You can run Postgres yourself on a VM. Many people do. Then you need backups, and a way to restore them that you've actually tested. Then a standby in another zone, and automatic failover. Then security patches, version upgrades, monitoring for a full disk at 2 a.m.
+
+None of that is your product. **Managed services** are the cloud's best offer: the provider does those chores for a whole category of software, and you get an address and a password.
+
+**The short version:** for each common building block there's a managed version: **RDS / Aurora** (relational databases with backups, point-in-time restore and a standby in another zone), **ElastiCache** (Redis-compatible caches), **S3** (object storage: files by key, practically unlimited), **SQS** and **SNS** (queues and notifications), **CloudFront** (a CDN), **Route 53** (DNS), **ACM** (TLS certificates), **Secrets Manager** and **Parameter Store** (secrets and config), and **CloudWatch** (logs and metrics). The provider handles hardware, patching, replication and backups. **You** still own: choosing the size, the network access, who can do what (**IAM**), testing restores, and the bill. Your code should get its permissions from an **IAM role**, never from access keys in a file.
+
+---
+
+## What "managed" takes away
+
+Take the database, the thing you least want to lose:
+
+```mermaid
+flowchart TB
+  subgraph Self["Postgres on your own VM"]
+    direction TB
+    s1["Install and configure"] --> s2["Backups: script, storage,<br/>test restores"]
+    s2 --> s3["Standby in another zone,<br/>replication, failover"]
+    s3 --> s4["OS and Postgres patches,<br/>version upgrades"]
+    s4 --> s5["Disk full? Monitor,<br/>resize at 2 a.m."]
+  end
+  subgraph Managed["RDS"]
+    direction TB
+    m1["Choose size and version"] --> m2["Tick: backups, 7–35 days,<br/>restore to any second"]
+    m2 --> m3["Tick: Multi-AZ standby,<br/>automatic failover"]
+    m3 --> m4["Pick a maintenance window"]
+    m4 --> m5["Storage autoscaling"]
+  end
+```
+
+You pay more per hour than for the bare VM. You save the hours, and you avoid the day you find out your backup script stopped working three months ago.
+
+---
+
+## The building blocks
+
+### Relational databases: RDS and Aurora
+
+**RDS** runs Postgres, MySQL and others for you. **Aurora** is AWS's own engine, compatible with Postgres or MySQL, with storage spread over three zones.
+
+```mermaid
+flowchart LR
+  APP["App in private subnets"] -->|"db.xxxx.rds.amazonaws.com:5432"| P[("Primary<br/>zone a")]
+  P -. "synchronous copy" .-> S[("Standby<br/>zone b")]
+  P -. "async copy" .-> R[("Read replica<br/>for reports")]
+  APP -.->|"reads"| R
+```
+
+- **Multi-AZ**: a standby in another zone receives every change. If the primary's zone fails, the database name switches to the standby in a minute or two. Your app reconnects (make sure it retries).
+- **Automated backups** with **point-in-time restore**: *"give me the database as it was at 14:32 yesterday"*, before the bad migration.
+- **Read replicas**: copies for heavy reads, slightly behind the primary.
+
+Your app connects with a **DNS name**, not an IP. That's how failover works without changing config ([part 7](/blog/infra-dns)).
+
+Still your job: the instance size, indexes and slow queries, connection limits, and putting it in **private subnets** with a security group that only allows your app ([part 17](/blog/infra-vpc)).
+
+### Object storage: S3
+
+**S3** stores **objects** (files of any size) in **buckets**, addressed by key: `s3://shop-uploads/products/42/photo.jpg`. It's not a disk you mount; you read and write whole objects over HTTPS.
+
+- Practically unlimited size; you pay per GB stored and per request.
+- Designed for extreme durability: copies across several zones.
+- Use it for uploads, backups, logs, static websites, and data files.
+- To let a browser upload or download a private file directly, your app creates a **pre-signed URL**: a link valid for a few minutes for one object.
+
+The one rule: **buckets are private by default; keep them that way.** Public buckets full of customer data are among the most common cloud leaks ever reported.
+
+### Caches: ElastiCache
+
+Managed **Redis** or **Valkey** (or Memcached), with replicas and failover. For sessions, caching expensive queries, rate limits and leaderboards. Remember [part 1](/blog/infra-how-a-computer-runs-a-program): memory is far faster than a database round trip.
+
+### Queues: SQS and SNS
+
+```mermaid
+flowchart LR
+  API["API: order placed"] -->|"send message"| Q["SQS queue"]
+  Q -->|"receive, process,<br/>delete"| W1["Worker"]
+  Q --> W2["Worker"]
+  API2["Something happened"] -->|"publish"| T["SNS topic"]
+  T --> E1["email"]
+  T --> E2["another queue"]
+  T --> E3["a Lambda"]
+```
+
+- **SQS** is a queue: producers put messages in, workers take them out and delete them when done. If a worker crashes mid-job, the message becomes visible again and another worker takes it. It decouples the fast part (accept the order) from the slow part (send the invoice email).
+- **SNS** broadcasts one event to many subscribers.
+
+Both delivery models usually mean **at least once**: a message can arrive twice, so processing should be safe to repeat.
+
+### Content delivery: CloudFront
+
+A **CDN**: copies of your static files (and cacheable responses) in hundreds of locations near users, including in Jakarta. It cuts the distance from [part 4](/blog/infra-how-the-internet-works), takes load off your servers, and terminates TLS close to the user.
+
+### DNS and certificates: Route 53 and ACM
+
+**Route 53** hosts your domain's DNS records ([part 7](/blog/infra-dns)), with health-checked routing. **ACM** gives free TLS certificates for AWS load balancers and CloudFront, and renews them automatically ([part 8](/blog/infra-http-and-tls)). No more expired-certificate outages for those.
+
+### Logs and metrics: CloudWatch
+
+Container and Lambda logs go to **CloudWatch Logs** by default; AWS services report **metrics** there; **alarms** notify you. [Part 28](/blog/infra-observability) covers observability in general.
+
+---
+
+## Secrets and config
+
+Your app needs a database password and API keys. Where do they live?
+
+```mermaid
+flowchart LR
+  SM["Secrets Manager /<br/>Parameter Store<br/>(encrypted)"] -->|"read at start,<br/>allowed by the task role"| APP["App container"]
+  APP -->|"env var or file<br/>inside the container"| C["Code reads<br/>DATABASE_URL"]
+```
+
+- **AWS Secrets Manager**: secrets, encrypted, with automatic rotation for some (like RDS passwords).
+- **Systems Manager Parameter Store**: config values and secrets, simpler and cheaper.
+
+ECS task definitions and Kubernetes (with the right add-on) can inject them as environment variables at start. The rule from [part 13](/blog/infra-images-and-registries) holds: never bake secrets into images, and never commit them to Git.
+
+---
+
+## IAM: who may do what
+
+Every call to an AWS service is checked by **IAM** (Identity and Access Management): *is this caller allowed to do this action on this resource?*
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["s3:GetObject", "s3:PutObject"],
+  "Resource": "arn:aws:s3:::shop-uploads/*"
+}
+```
+
+That **policy** allows reading and writing objects in one bucket, and nothing else.
+
+Who's the caller?
+
+- **Users**: people, with a console login. (Better: single sign-on.)
+- **Roles**: identities that a service *takes on* for a while. Your ECS task, EC2 instance, Lambda or EKS pod gets a role, and AWS hands it **short-lived credentials** automatically.
+
+```mermaid
+flowchart LR
+  T["ECS task / Lambda / pod"] -->|"assumes"| R["IAM role 'shop-api'<br/>policy: read/write shop-uploads"]
+  R -->|"temporary credentials,<br/>rotated automatically"| S3["S3"]
+  K["Access key in a .env file"] -. "don't" .-> S3
+```
+
+**Never put long-lived access keys in code, images or `.env` files for apps running in AWS.** Use roles. Keys leak (into Git history, logs, screenshots), and leaked AWS keys are found by bots within minutes and used to mine cryptocurrency on your bill. Give each role **only** what that app needs: least privilege, [part 30](/blog/infra-security).
+
+---
+
+## What stays your job
+
+| Managed service | Provider does | Still yours |
+|---|---|---|
+| RDS | hardware, patches, backups, failover | size, schema, indexes, slow queries, **testing restores**, network access |
+| S3 | durability, scaling | bucket policies, keeping it private, lifecycle rules for old files |
+| ElastiCache | failover, patches | what you cache and for how long, memory limits |
+| SQS | storing and delivering messages | handling duplicates, dead-letter queues, monitoring queue length |
+| All of them | | **IAM permissions**, **cost**, **knowing it's there** |
+
+That last line matters: managed services are easy to create and easy to forget. Tag everything with an owner and an environment, and look at the bill monthly.
+
+---
+
+## The lock-in question
+
+Managed services tie you to a provider: SQS isn't on Google Cloud, Aurora's features aren't plain Postgres. Two sensible positions:
+
+- prefer services with a standard interface (**Postgres**, **Redis**, **S3's API**, which many providers copy), so moving is possible if it ever matters;
+- accept deep lock-in where it saves a lot of work, and don't spend months building for a migration that may never happen.
+
+---
+
+## Try it yourself
+
+No lab for this part: these are services you rent. Locally, the [Compose lab](/blog/infra-docker-compose) is your "self-managed" version: a Postgres container with a volume. Ask yourself, for that setup: how would I back it up, restore it, survive the machine dying, and upgrade Postgres? Your answers are the list of what RDS does.
+
+(For local development against AWS-like APIs, tools such as LocalStack, or MinIO for S3, imitate some of these services on your laptop.)
+
+---
+
+## Remember
+
+- Managed services take away **backups, failover, patching and scaling** for a building block.
+- **RDS** (Multi-AZ, point-in-time restore), **S3** (objects, keep private), **ElastiCache**, **SQS/SNS** (at-least-once), **CloudFront**, **Route 53**, **ACM**, **Secrets Manager**.
+- Apps get permissions from **IAM roles**, never from access keys in files. Least privilege.
+- Still yours: size, network access, permissions, testing restores, cost.
+
+Next: describing all of this in files instead of clicking. [Infrastructure as code with Terraform](/blog/infra-terraform).

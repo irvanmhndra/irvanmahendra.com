@@ -1,0 +1,236 @@
+---
+title: "EC2, ECS, Fargate, Lambda or EKS? A Map for Choosing"
+excerpt: "Five AWS ways to run the same app, and what each one takes off your hands. What ECS clusters, task definitions, tasks and services are, what Fargate really means, where Lambda shines and hurts, what EKS adds, and a decision map you can use on Monday."
+publishedAt: 2026-12-26T02:18:00Z
+readingTime: 7
+tags: ["infrastructure", "devops", "learning", "cloud", "aws"]
+series: infra
+level: The cloud
+---
+
+This is the part many people came for. ECS, EKS, Fargate: three-letter names that sound the same and mean overlapping things. Teams argue about them. Job ads list them like ingredients.
+
+Here's the trick that makes them simple: there are only two questions.
+
+1. **What do you hand over?** A machine image, a container image, or a function?
+2. **Who runs the machines underneath?** You, or AWS?
+
+**The short version:** **EC2** is a virtual machine: you do everything from [part 11](/blog/infra-a-real-linux-server). **ECS** is AWS's own container orchestrator: you describe containers in a **task definition**, run them as **tasks**, and keep N of them alive behind a load balancer with a **service**. **EKS** is managed **Kubernetes**: same job as ECS, with Kubernetes' API, ecosystem and complexity. **Fargate** isn't an orchestrator: it's a way to run ECS tasks or EKS pods **without managing any EC2 machines**, paying per task by CPU and memory. **Lambda** runs a **function** per event and nothing when idle: perfect for small, bursty jobs, awkward for long-running servers. Default choice for a normal web API on AWS with a small team: **ECS on Fargate**. Choose EKS when you need Kubernetes itself.
+
+---
+
+## Two questions, one table
+
+```mermaid
+flowchart TB
+  Q1{"What do you hand over?"}
+  Q1 -->|"a machine"| EC2["EC2"]
+  Q1 -->|"a container image"| Q2{"Which orchestrator?"}
+  Q1 -->|"a function"| L["Lambda"]
+  Q2 -->|"AWS's own, simpler"| ECS["ECS"]
+  Q2 -->|"Kubernetes"| EKS["EKS"]
+  ECS --> Q3{"Who runs the machines<br/>under the containers?"}
+  EKS --> Q3
+  Q3 -->|"you: EC2 instances"| N["EC2 capacity /<br/>node groups"]
+  Q3 -->|"AWS"| F["Fargate<br/>(or EKS Auto Mode)"]
+```
+
+| | You give it | Machines underneath | Scales to zero | Good for |
+|---|---|---|---|---|
+| **EC2** | a VM: OS, runtime, app | yours | no | full control, special software, steady load |
+| **ECS on EC2** | container images | your EC2 instances | no | many containers, cost control |
+| **ECS on Fargate** | container images | AWS's | no (min 1 task per service, unless you set 0) | most web APIs and workers |
+| **EKS** | Kubernetes manifests | yours, or Fargate, or Auto Mode | no | teams that need Kubernetes |
+| **Lambda** | a function (zip or image) | AWS's | **yes** | events, webhooks, small APIs, cron jobs |
+
+---
+
+## EC2: a virtual machine
+
+An **EC2 instance** is a VM ([part 3](/blog/infra-what-is-a-server)) in your VPC. You choose:
+
+- an **instance type**: CPU, memory and family, like `t4g.small` (small, burstable, ARM) or `c7i.xlarge` (compute-heavy, Intel);
+- an **AMI**: the disk image it boots from (Ubuntu, Amazon Linux, or your own);
+- a **subnet** and **security groups** ([part 17](/blog/infra-vpc));
+- a disk (**EBS volume**).
+
+Then it's yours: SSH in, install things, keep it patched. To run several copies and replace dead ones automatically, you put them in an **Auto Scaling group** behind a load balancer.
+
+EC2 is also what's underneath most other services. ECS on EC2 and EKS node groups are EC2 instances with a container agent installed.
+
+---
+
+## ECS: AWS's container orchestrator
+
+**ECS** (Elastic Container Service) runs your containers across machines, restarts them, connects them to load balancers, and replaces them on deploy. Its vocabulary maps straight onto [Docker Compose](/blog/infra-docker-compose):
+
+```mermaid
+flowchart TB
+  subgraph Cluster["ECS cluster: a group of capacity"]
+    subgraph Service["ECS service 'api': keep 3 tasks running"]
+      T1["Task<br/>(container: api)"]
+      T2["Task"]
+      T3["Task"]
+    end
+  end
+  TD["Task definition 'api:42'<br/>image, CPU, memory, ports,<br/>env, secrets, logs, IAM role"] -.->|"blueprint for"| T1
+  ALB["Load balancer<br/>target group"] --> T1
+  ALB --> T2
+  ALB --> T3
+```
+
+| ECS | Means | In Compose |
+|---|---|---|
+| **cluster** | a named group of capacity where tasks run | the machine |
+| **task definition** | a versioned blueprint: image, CPU, memory, ports, environment, secrets, log settings, IAM role | one service's block in the file |
+| **task** | one running copy of a task definition (one or more containers that live together) | one container |
+| **service** | keeps N tasks running, replaces failed ones, registers them with a load balancer, rolls out new versions | `replicas:` + `restart:` + a proxy |
+
+A deploy on ECS: register a new task definition revision with the new image tag, then update the service to use it. The service starts new tasks, waits until the load balancer's health checks pass, then stops old ones: a rolling deploy with no gap ([part 29](/blog/infra-scaling-and-deploys)).
+
+Each task usually gets **its own network interface and private IP in your VPC** (the `awsvpc` mode), and its own security group. That's why ECS tasks in private subnets need a NAT gateway or VPC endpoints to pull images ([part 17](/blog/infra-vpc)).
+
+Two roles trip everyone up at first:
+
+- the **task execution role**: what ECS itself needs to *start* your task (pull the image, read secrets, write logs);
+- the **task role**: what *your code* may do while running (read this S3 bucket, send to that queue).
+
+---
+
+## Fargate: no machines to manage
+
+With plain ECS, you also run the EC2 instances in the cluster: choose sizes, patch them, scale them, pack tasks onto them. **Fargate** removes that layer: you say *"this task needs 0.5 vCPU and 1 GB"*, and AWS finds somewhere to run it. Each task gets its own small, isolated VM under the hood (Firecracker, [part 12](/blog/infra-containers-from-scratch)).
+
+```mermaid
+flowchart TB
+  subgraph EC2mode["ECS on EC2"]
+    direction TB
+    E1["Your EC2 instance"] --> TA["task"]
+    E1 --> TB["task"]
+    E2["Your EC2 instance"] --> TC["task"]
+    Y["You: size, patch,<br/>scale the instances"] -.-> E1
+  end
+  subgraph FGmode["ECS on Fargate"]
+    direction TB
+    F1["task (own micro-VM)"]
+    F2["task (own micro-VM)"]
+    F3["task (own micro-VM)"]
+    A["AWS: finds capacity"] -.-> F1
+  end
+  EC2mode ~~~ FGmode
+```
+
+| | ECS on EC2 | ECS on Fargate |
+|---|---|---|
+| you manage machines | yes | no |
+| price per unit of CPU | lower | higher |
+| idle capacity you pay for | yes, unused room on instances | no |
+| SSH to the host, GPUs, special kernels | yes | no |
+
+For most small and medium teams, Fargate's higher unit price is cheaper than an engineer's time spent on patching and packing machines. Fargate also works with **EKS**: each pod gets its own micro-VM.
+
+---
+
+## Lambda: functions on demand
+
+**Lambda** runs your code when an **event** arrives: an HTTP request (through API Gateway or a function URL), a file landing in S3, a message in a queue, a schedule. No events, no running copies, no cost.
+
+```mermaid
+sequenceDiagram
+  participant E as Event (HTTP, S3, queue, cron)
+  participant L as Lambda
+  participant F as Your function
+  E->>L: event
+  alt no warm copy
+    L->>F: start a new copy (cold start: 100 ms to seconds)
+  end
+  L->>F: handle(event)
+  F-->>L: result
+  Note over F: copy kept warm for a while,<br/>then removed
+  E->>L: 1,000 events at once
+  L->>F: up to 1,000 copies in parallel
+```
+
+Where it shines:
+
+- **bursty or rare work**: webhooks, image resizing on upload, nightly jobs;
+- **glue between AWS services**: *when a file arrives, process it and write a row*;
+- **scaling from zero to thousands** without planning.
+
+Where it hurts:
+
+- **cold starts**: the first request to a new copy waits while it starts;
+- **limits**: a single run stops at 15 minutes;
+- **many copies, many connections**: a thousand copies opening a thousand database connections can overwhelm Postgres (a connection proxy like **RDS Proxy** helps);
+- **steady, high traffic** usually costs more than containers;
+- local development and debugging feel different from a normal server.
+
+---
+
+## EKS: Kubernetes, managed
+
+**EKS** runs Kubernetes' **control plane** (its brain, [part 25](/blog/infra-control-plane)) for you, across zones, patched and backed up. You pay a fixed fee per cluster per hour, plus whatever runs your pods:
+
+- **managed node groups**: EC2 instances AWS helps you create and upgrade;
+- **Karpenter**: an open-source autoscaler that picks the right EC2 instances for waiting pods;
+- **Fargate**: a micro-VM per pod;
+- **EKS Auto Mode**: AWS manages the nodes for you too.
+
+ECS and EKS do the same job. Why choose Kubernetes?
+
+| Choose ECS when | Choose EKS when |
+|---|---|
+| you're all-in on AWS | you need to run the same way on other clouds or on-premises |
+| the team is small and wants fewer moving parts | the team already knows Kubernetes |
+| a web API, workers and cron jobs are all you run | you want Kubernetes tools: Helm charts, operators, Argo CD, service meshes |
+| you'd rather not upgrade a cluster version every few months | you have people to own the platform |
+
+Kubernetes is more powerful and more work. Stage 5 of this series explains it from the ground up, and [part 26](/blog/infra-k8s-k3s-eks-kind) compares EKS with k3s, kind and the rest.
+
+---
+
+## The decision map
+
+```mermaid
+flowchart TB
+  S["What are you running?"] --> Q1{"Runs only on events,<br/>short, bursty?"}
+  Q1 -->|"yes"| L["Lambda"]
+  Q1 -->|"no: a server<br/>or worker"| Q2{"Already using Kubernetes,<br/>or need it across clouds?"}
+  Q2 -->|"yes"| EKS["EKS<br/>(nodes: Karpenter, Auto Mode or Fargate)"]
+  Q2 -->|"no"| Q3{"Need special hardware,<br/>a GPU, or host access?"}
+  Q3 -->|"yes"| E["ECS on EC2,<br/>or EC2 directly"]
+  Q3 -->|"no"| F["ECS on Fargate"]
+```
+
+And outside AWS, the same shapes: Google **Cloud Run** is roughly *Fargate with Lambda's scale-to-zero*; **GKE** and **AKS** are EKS's siblings; a **VPS with Docker Compose** is a perfectly good *"EC2 with containers"* for a small product.
+
+---
+
+## One app, five ways
+
+The series' lab app (a container image listening on 8080), deployed each way, in one line:
+
+| Service | What you'd write |
+|---|---|
+| EC2 | a launch template with a script that installs Docker and runs the image, in an Auto Scaling group behind an ALB |
+| ECS on Fargate | a task definition (image, 0.25 vCPU, 512 MB, port 8080) and a service with 2 tasks behind an ALB |
+| EKS | a Deployment, a Service and an Ingress (stage 5) |
+| Lambda | wrap the handler with an adapter for HTTP events, or use the image with the Lambda Web Adapter |
+| A VPS | the Compose file from [part 14](/blog/infra-docker-compose) |
+
+---
+
+## Try it yourself
+
+This part needs an AWS account for real experiments, so there's no lab. To make it concrete without spending money: read the AWS console's *create task definition* form for ECS and match each field to the table above, or read an existing task definition JSON at work and find the image, CPU, memory, port mappings, environment, secrets, log configuration, and the two roles.
+
+---
+
+## Remember
+
+- **EC2** = a VM. **ECS** = AWS's orchestrator. **EKS** = managed Kubernetes. **Fargate** = no machines to manage, for ECS or EKS. **Lambda** = a function per event.
+- ECS words: **cluster**, **task definition** (blueprint), **task** (running copy), **service** (keeps N alive behind a load balancer).
+- Two roles: the **execution role** starts the task; the **task role** is what your code may do.
+- Small team, normal web API on AWS: **ECS on Fargate**. Kubernetes needs: **EKS**. Bursty events: **Lambda**.
+
+Next: the services you don't run yourself at all. [Databases, caches, queues and storage, managed](/blog/infra-managed-services).

@@ -1,0 +1,205 @@
+---
+title: "VPCs, Subnets and Security Groups: Your Own Network in the Cloud"
+excerpt: "A VPC is the networking stage, rented: a private CIDR range, subnets per zone, route tables, an internet gateway, NAT gateways and security groups. What makes a subnet 'public', why your private servers can't download anything, and the classic diagram every AWS setup follows."
+publishedAt: 2026-12-26T02:17:00Z
+readingTime: 7
+tags: ["infrastructure", "devops", "learning", "cloud", "aws", "networking"]
+series: infra
+level: The cloud
+---
+
+Your app on ECS can't pull its image: *timeout*. Your Lambda can't reach the database. A new EC2 instance can't run `apt update`. A teammate says *"check the route table"* or *"it's in a private subnet without a NAT"*, and you nod.
+
+Every one of these is the networking stage from parts [4](/blog/infra-how-the-internet-works) to [9](/blog/infra-nat-firewalls-proxies-load-balancers), with AWS names on it. If you followed those parts, there's almost nothing new here. Only labels.
+
+**The short version:** a **VPC** (virtual private cloud) is your own private network in a region, with a CIDR range like `10.0.0.0/16`. You divide it into **subnets**, each inside **one availability zone**. Each subnet follows a **route table**. A subnet is **public** if its route table sends `0.0.0.0/0` to an **internet gateway**: machines there can have public IPs and be reached from the internet. A subnet is **private** if it doesn't: machines there can only reach the internet **out** through a **NAT gateway** that sits in a public subnet. **Security groups** are stateful firewalls attached to each machine, with allow rules only, and they can allow *"anything in that other security group"*. The standard layout: load balancers in public subnets, apps and databases in private ones, two zones of each.
+
+---
+
+## The standard picture
+
+Almost every AWS setup you'll see at work is a version of this:
+
+```mermaid
+flowchart TB
+  I["Internet"] <--> IGW["Internet gateway"]
+  subgraph VPC["VPC 10.0.0.0/16, region ap-southeast-3"]
+    subgraph AZA["Zone a"]
+      PUBA["Public subnet 10.0.1.0/24<br/>load balancer, NAT gateway"]
+      PRIA["Private subnet 10.0.11.0/24<br/>app servers / ECS tasks / pods"]
+      DBA["Private subnet 10.0.21.0/24<br/>database primary"]
+    end
+    subgraph AZB["Zone b"]
+      PUBB["Public subnet 10.0.2.0/24<br/>load balancer, NAT gateway"]
+      PRIB["Private subnet 10.0.12.0/24<br/>app servers"]
+      DBB["Private subnet 10.0.22.0/24<br/>database standby"]
+    end
+  end
+  IGW <--> PUBA
+  IGW <--> PUBB
+  PUBA --> PRIA --> DBA
+  PUBB --> PRIB --> DBB
+```
+
+Three layers of subnets, repeated in two zones:
+
+- **public**: only things that must face the internet: load balancers and NAT gateways;
+- **private (app)**: your code;
+- **private (data)**: databases and caches.
+
+Let's see what each piece is.
+
+---
+
+## The VPC: a CIDR range
+
+When you create a VPC, you pick its address range ([part 5](/blog/infra-ip-addresses-and-subnets)): between `/16` (65,536 addresses) and `/28`. `10.0.0.0/16` is the common choice.
+
+Pick it with care, because changing it later is painful:
+
+- **don't overlap** with your office network, other VPCs, or anything you may connect with a VPN or peering later;
+- **leave room**: on EKS, every pod usually takes a real VPC address.
+
+---
+
+## Subnets live in one zone
+
+A **subnet** is a slice of the VPC's range, and it sits in **exactly one availability zone**. To survive a zone failure ([part 16](/blog/infra-cloud-models)), you make each kind of subnet once **per zone**. That's why the picture has pairs.
+
+Remember that AWS reserves 5 addresses in every subnet: the network address, the router, DNS, one for later, and the broadcast address.
+
+---
+
+## Route tables decide public or private
+
+Here's the part most people never get told clearly: **there's no "public" checkbox on a subnet.** A subnet is public or private only because of its **route table** ([part 4](/blog/infra-how-the-internet-works): where to send packets that aren't local).
+
+The public subnets' route table:
+
+| Destination | Target |
+|---|---|
+| 10.0.0.0/16 | local |
+| **0.0.0.0/0** | **igw-…** (internet gateway) |
+
+The private subnets' route table:
+
+| Destination | Target |
+|---|---|
+| 10.0.0.0/16 | local |
+| **0.0.0.0/0** | **nat-…** (NAT gateway, in a public subnet of the same zone) |
+
+The database subnets often have only the `local` line: no way out to the internet at all.
+
+```mermaid
+flowchart TB
+  P["Packet from a server,<br/>to 52.x.x.x (an external API)"] --> Q{"Which subnet is the server in?<br/>Read its route table for 0.0.0.0/0"}
+  Q -->|"public: igw"| I["Internet gateway<br/>(server needs a public IP)"]
+  Q -->|"private: nat"| N["NAT gateway<br/>rewrites the source to its own<br/>public IP, then the internet gateway"]
+  Q -->|"no route"| X["Dropped:<br/>timeout"]
+```
+
+**The internet gateway** connects the VPC to the internet. For a machine to be reachable through it, the machine also needs a **public IP** (or an **Elastic IP**, a fixed one). The internet gateway does the one-to-one translation between public and private address.
+
+**The NAT gateway** is the NAT router from [part 9](/blog/infra-nat-firewalls-proxies-load-balancers), managed by AWS: machines in private subnets go **out** through it (to download packages, pull images, call payment APIs), and nothing from outside can come **in**. You saw that exact behaviour with a router container in the lab.
+
+Now the opening problems explain themselves:
+
+- *ECS task in a private subnet can't pull its image* → the private route table has no route to a NAT gateway (or a VPC endpoint for the registry), so the request to the registry times out.
+- *EC2 instance can't `apt update`* → same.
+- *Lambda attached to the VPC lost internet access* → Lambda in a VPC gets private addresses only; it needs a NAT gateway like everything else.
+
+**About NAT gateway cost:** they're billed per hour **and** per GB that passes through, and teams often have one per zone. Heavy traffic to AWS services (S3, the container registry) through a NAT gateway is a classic surprise on the bill. **VPC endpoints** let private subnets reach those AWS services directly, without the NAT. The S3 one (a *gateway endpoint*) is free.
+
+---
+
+## Security groups: a firewall per machine
+
+A **security group** is a firewall attached to each network interface: each EC2 instance, load balancer, RDS database, ECS task, or EKS pod (in some setups). It's **stateful** ([part 9](/blog/infra-nat-firewalls-proxies-load-balancers)): allow a request in, and its reply is allowed out automatically.
+
+Rules are **allow only**. Anything not allowed is **dropped**, which means a client sees a **timeout**, not *refused* ([part 6](/blog/infra-tcp-udp-and-ports)). By default, everything inbound is blocked and everything outbound is allowed.
+
+The best feature: a rule's source can be **another security group** instead of an address range.
+
+```mermaid
+flowchart TB
+  I["Internet<br/>0.0.0.0/0"] -->|"443 allowed by sg-lb"| LB["Load balancer<br/>sg-lb"]
+  LB -->|"8080 allowed by sg-app<br/>source: sg-lb"| APP["App servers<br/>sg-app"]
+  APP -->|"5432 allowed by sg-db<br/>source: sg-app"| DB[("Database<br/>sg-db")]
+  X["Anything else"] -.->|"dropped"| DB
+```
+
+| Security group | Inbound rule | Means |
+|---|---|---|
+| sg-lb | 443 from 0.0.0.0/0 | anyone can reach the load balancer over HTTPS |
+| sg-app | 8080 from **sg-lb** | only the load balancer can reach the apps |
+| sg-db | 5432 from **sg-app** | only the apps can reach the database |
+
+No addresses anywhere. When the app scales from 2 servers to 20, nothing changes: new servers get `sg-app`, and they're allowed in.
+
+The rules to remember:
+
+- Never open databases or SSH (22) to `0.0.0.0/0`. Bots scan the whole internet constantly.
+- A **timeout** inside AWS: check the security groups first, then route tables.
+
+### Network ACLs
+
+There's a second firewall, the **network ACL**, attached to subnets instead of machines. It's **stateless**: every packet is checked on its own, so you need rules for replies too, including the random ports they come back on ([part 6](/blog/infra-tcp-udp-and-ports)). It has allow **and** deny rules. Most teams leave the default ACL (allow everything) and do all their filtering with security groups. Know that it exists, for the day a subnet mysteriously drops traffic.
+
+---
+
+## Getting in to private machines
+
+If app servers have no public IP, how do you log in to debug? Options, from old to modern:
+
+- a **bastion host**: one small machine in a public subnet, with SSH allowed only from your office IP; you jump through it;
+- a **VPN** into the VPC;
+- **AWS Systems Manager Session Manager**: a shell in the browser or CLI, through an agent on the machine, with no inbound ports at all and every session logged. The modern default.
+
+---
+
+## Connecting VPCs and offices
+
+As companies grow, they have several VPCs (one per environment or team) and an office:
+
+- **VPC peering**: a private link between two VPCs.
+- **Transit Gateway**: a hub that many VPCs and VPNs connect to.
+- **Site-to-site VPN** or **Direct Connect**: from the office or data center.
+
+All of them require **non-overlapping** CIDR ranges. That's the overlap trap from [part 5](/blog/infra-ip-addresses-and-subnets), with a price tag.
+
+---
+
+## The same picture in other clouds
+
+| Idea | AWS | Google Cloud | Azure |
+|---|---|---|---|
+| private network | VPC | VPC | Virtual Network (VNet) |
+| subnet | subnet (one zone) | subnet (one region) | subnet |
+| NAT for private machines | NAT gateway | Cloud NAT | NAT Gateway |
+| firewall per machine | security group | firewall rules (by tag) | network security group |
+
+Same networking, different labels.
+
+---
+
+## Try it yourself
+
+This part has no experiment of its own, because it needs a cloud account. But you already ran its two key ideas:
+
+- a private network going out through a NAT router, in [part 9's lab](/blog/infra-nat-firewalls-proxies-load-balancers) (`09-nat-lb/nat.sh`);
+- a firewall that drops instead of rejecting, in the same part (`firewall.sh`), which is exactly how a security group feels from the client side.
+
+If you do have an AWS account, open *VPC → Your VPCs* on the default VPC and read its route tables with this part next to you. Then look at a running instance's security groups.
+
+---
+
+## Remember
+
+- **VPC** = your private network with a CIDR range. **Subnets** = slices, **one zone each**.
+- **Public** subnet = route `0.0.0.0/0 → internet gateway`. **Private** = `0.0.0.0/0 → NAT gateway` (or nothing).
+- Private machines reach the internet **out** through NAT; nothing comes **in**.
+- **Security groups**: stateful, allow-only, attached to machines; reference **other security groups**.
+- Inside AWS, a **timeout** usually means a security group or a route.
+- Layout: load balancers public; apps and databases private; everything in two zones.
+
+Next: where your code actually runs. [EC2, ECS, Fargate, Lambda and EKS, and how to choose](/blog/infra-ec2-ecs-fargate-lambda-eks).

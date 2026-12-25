@@ -1,0 +1,290 @@
+---
+title: "Infrastructure as Code with Terraform: Plan, Apply, Drift"
+excerpt: "Clicking in a console doesn't scale, can't be reviewed and can't be repeated. Terraform describes infrastructure in files, compares them with reality, and shows the difference before changing anything. A real run against local Docker: plan, apply, scale, drift, destroy."
+publishedAt: 2026-12-26T02:20:00Z
+readingTime: 7
+tags: ["infrastructure", "devops", "learning", "terraform", "cloud"]
+series: infra
+level: The cloud
+---
+
+Somebody set up the production VPC two years ago by clicking in the console. Nobody remembers exactly how. Now you need a staging environment that's the same, and you spend a week clicking, comparing screenshots, and still miss one security group rule.
+
+**Infrastructure as code** means describing infrastructure in text files, in Git, and letting a tool make reality match them. **Terraform** is the most common such tool.
+
+**The short version:** you write **resources** (a VPC, a subnet, a database, a container) in **HCL** files. Terraform keeps a **state** file that records what it created. `terraform plan` compares **your files**, **the state** and **reality**, and prints exactly what it would add, change or destroy. `terraform apply` does it. Change a number in a file and apply: Terraform changes only that. Someone deletes something by hand (**drift**): the next plan shows it and puts it back. **Providers** teach Terraform to talk to an API (AWS, Google Cloud, Cloudflare, Docker, …). **Modules** package resources for reuse. In a team, the state lives in **remote storage with locking**, and plans are reviewed in pull requests like code.
+
+---
+
+## Why code
+
+| Clicking in a console | Infrastructure as code |
+|---|---|
+| nobody knows exactly what exists or why | the files say what exists, Git says why |
+| a second environment means clicking again | a second environment is the same files with other variables |
+| changes happen without review | changes go through a pull request, with the plan attached |
+| *"who opened port 22?"* | `git blame` |
+| undoing a change is guesswork | revert the commit, plan, apply |
+
+It's the same lesson as [CI/CD](/blog/infra-ci-cd): make the steps repeatable, reviewable and reversible.
+
+---
+
+## Declarative: say what, not how
+
+You don't write *"create a network, then create two containers"*. You write **what should exist**:
+
+```hcl
+resource "docker_network" "app" {
+  name = "tf-lab"
+}
+
+resource "docker_container" "app" {
+  count = var.replicas            # how many copies
+  name  = "tf-app-${count.index + 1}"
+  image = "infra-app:v1"
+  networks_advanced {
+    name = docker_network.app.name   # a reference: also tells Terraform the order
+  }
+}
+```
+
+Terraform figures out the **how**: what's missing, what's different, and in which order to do it. Because the container refers to the network, Terraform knows the network must exist first. It builds a **dependency graph** from those references:
+
+```mermaid
+flowchart LR
+  V["var.replicas"] --> C["docker_container.app[0..n]"]
+  N["docker_network.app"] --> C
+  C --> O["output: containers"]
+```
+
+This style, *describe the goal and let the tool get there*, is called **declarative**. Kubernetes works the same way, and it's the most important idea in stage 5.
+
+---
+
+## The cycle, for real
+
+The lab is a small Terraform project whose "cloud" is your local Docker, so the whole cycle runs without any account. Terraform itself runs in a container. The real output, trimmed.
+
+### init: download the provider
+
+```text
+$ terraform init
+- Installing kreuzwerker/docker v3.9.0...
+- Installed kreuzwerker/docker v3.9.0 (self-signed, key ID 0DCE698927DAF8EC)
+Terraform has been successfully initialized!
+```
+
+A **provider** is a plugin that knows one API. AWS's provider knows how to create a VPC; this one knows how to create Docker containers.
+
+### plan: what would change?
+
+```text
+$ terraform plan
+  # docker_container.app[0] will be created
+  # docker_container.app[1] will be created
+  # docker_network.app will be created
+Plan: 3 to add, 0 to change, 0 to destroy.
+```
+
+Nothing has happened yet. **Plan is a dry run.** Reading plans carefully is the most important Terraform skill: the words *destroy* and *must be replaced* deserve full attention, especially next to a database.
+
+### apply: make it so
+
+```text
+$ terraform apply
+Apply complete! Resources: 3 added, 0 changed, 0 destroyed.
+
+$ docker ps (tf-*)
+  tf-app-1
+  tf-app-2
+```
+
+### Change the description
+
+```text
+$ terraform apply -var replicas=3
+Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+```
+
+One more copy. The two existing containers weren't touched.
+
+### Drift: someone changes reality by hand
+
+```text
+# drift: someone removes tf-app-2 by hand
+$ terraform plan -var replicas=3
+  # docker_container.app[1] will be created
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+$ terraform apply -var replicas=3
+Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+```
+
+Terraform noticed that reality no longer matched the files, and put back exactly the missing piece.
+
+```mermaid
+flowchart LR
+  F["Your files<br/>(what should exist)"] --> P["terraform plan"]
+  S["State<br/>(what Terraform made)"] --> P
+  R["Reality<br/>(asked from the API)"] --> P
+  P --> D["Difference:<br/>+ add, ~ change, - destroy"]
+  D --> A["terraform apply"]
+  A --> R
+  A --> S
+```
+
+### destroy
+
+```text
+$ terraform destroy
+Destroy complete! Resources: 4 destroyed.
+```
+
+Everything it made, and nothing else, is gone. That's how teams spin up a test environment for a day and remove it completely afterwards.
+
+### A detail from the lab
+
+The first run kept *replacing* containers that hadn't changed. The plan explained why: the Docker setup on this machine adds default log settings to every container, and since the files didn't mention them, Terraform saw a difference every time. Writing the log settings into the file explicitly fixed it. The lesson is general: **if a plan shows changes you didn't make, read the attribute it names**. Some defaults belong in your files.
+
+---
+
+## State
+
+Terraform keeps a **state file**: a JSON record mapping each resource in your files to the real thing it created (`docker_container.app[0]` is container `2ffd92…`; on AWS, `aws_vpc.main` is `vpc-0a1b…`).
+
+```text
+$ terraform state list
+  docker_container.app[0]
+  docker_container.app[1]
+  docker_container.app[2]
+  docker_network.app
+```
+
+In a team, state needs care:
+
+- **Store it remotely**, not on a laptop: commonly an S3 bucket (with versioning) or Terraform Cloud. Two people with two local state files will fight.
+- **Lock it**, so two applies can't run at once and corrupt it. Recent Terraform versions can lock directly in S3; older setups use a DynamoDB table.
+- **Protect it**: state can contain secrets, like a database's initial password. Treat it as sensitive.
+- **Don't edit it by hand.** Use `terraform state mv`, `import` and `rm` when you must.
+
+---
+
+## A real AWS example
+
+Here's what part [17](/blog/infra-vpc)'s network starts to look like in Terraform:
+
+```hcl
+provider "aws" {
+  region = "ap-southeast-3"
+}
+
+resource "aws_vpc" "main" {
+  cidr_block = "10.0.0.0/16"
+  tags       = { Name = "shop-prod" }
+}
+
+resource "aws_subnet" "public_a" {
+  vpc_id                  = aws_vpc.main.id
+  cidr_block              = "10.0.1.0/24"
+  availability_zone       = "ap-southeast-3a"
+  map_public_ip_on_launch = true
+}
+
+resource "aws_security_group" "db" {
+  vpc_id = aws_vpc.main.id
+  ingress {
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.app.id]   # only the app may connect
+  }
+}
+```
+
+Every box in the VPC diagram becomes a block. Nobody writes all of it from scratch: there are well-used **modules** that create a whole VPC with public and private subnets, NAT gateways and route tables from a few inputs.
+
+```hcl
+module "vpc" {
+  source = "terraform-aws-modules/vpc/aws"
+  name   = "shop-prod"
+  cidr   = "10.0.0.0/16"
+  azs             = ["ap-southeast-3a", "ap-southeast-3b"]
+  public_subnets  = ["10.0.1.0/24", "10.0.2.0/24"]
+  private_subnets = ["10.0.11.0/24", "10.0.12.0/24"]
+  enable_nat_gateway = true
+}
+```
+
+---
+
+## Environments
+
+One set of files, different variables:
+
+```mermaid
+flowchart TB
+  M["modules/ (shared building blocks)"] --> ST["envs/staging<br/>small sizes, 1 NAT"]
+  M --> PR["envs/prod<br/>bigger sizes, Multi-AZ,<br/>NAT per zone"]
+  ST --> S1["state: staging"]
+  PR --> S2["state: prod"]
+```
+
+Separate state per environment, so a mistake in staging can't touch production.
+
+---
+
+## Terraform in a team
+
+```mermaid
+sequenceDiagram
+  participant Dev as Engineer
+  participant PR as Pull request
+  participant CI as CI
+  participant Cloud as AWS
+  Dev->>PR: change: replicas 2 → 3
+  PR->>CI: run terraform plan
+  CI-->>PR: comment: 1 to add, 0 to change, 0 to destroy
+  Note over PR: a teammate reviews the code AND the plan
+  PR->>CI: merge → terraform apply
+  CI->>Cloud: add one
+```
+
+Rules that save teams:
+
+- changes go through pull requests, with the **plan** posted for review;
+- applies happen from CI, with a role that has the needed permissions, not from laptops;
+- no more console clicking for anything Terraform manages, or drift starts again;
+- protect important resources with `prevent_destroy`.
+
+---
+
+## Alternatives
+
+- **OpenTofu**: an open-source fork of Terraform, created after Terraform's licence changed; mostly compatible.
+- **Pulumi**: the same idea, written in TypeScript, Python or Go instead of HCL.
+- **AWS CloudFormation** and **CDK**: AWS's own, AWS only.
+- In Kubernetes, the cluster itself is declarative: you'll describe apps in YAML the same way (stage 5), and tools like Crossplane even manage cloud resources from inside Kubernetes.
+
+---
+
+## Try it yourself
+
+The lab, `20-terraform/run.sh`, needs only Docker. Then edit `main.tf`: change the image tag, or add an environment variable, and run plan to see which changes Terraform does in place and which need a replacement.
+
+```bash
+docker run --rm -it -v $PWD:/work -w /work -v /var/run/docker.sock:/var/run/docker.sock hashicorp/terraform:1.14 plan
+```
+
+---
+
+## Remember
+
+- Infrastructure as code: **files in Git** describe what exists; changes are reviewed and repeatable.
+- **Declarative**: write the goal; Terraform works out the steps and order.
+- `init` → **`plan`** (read it!) → `apply` → `destroy`.
+- **State** maps files to real resources: keep it remote, locked and private.
+- Terraform repairs **drift**. Plans that show changes you didn't make point to a missing default.
+- **Modules** for reuse, separate state per environment.
+
+That's the cloud stage. Now the top floor everyone was waiting for: [why Kubernetes exists](/blog/infra-why-kubernetes).
