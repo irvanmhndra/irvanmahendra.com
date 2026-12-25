@@ -1,0 +1,495 @@
+---
+title: "Designing a Real-Time Leaderboard: What's My Rank Among a Million?"
+excerpt: "The top 10 is easy for any database. \"You are 512,331st\" isn't: Postgres needs 33 ms with a perfect index, a Redis sorted set 0.4 ms. Why counting is hard, how to break ties fairly, why you should store sums and never steps, how to refill an empty Redis while new scores pour in, and the bug that would have left half a board looking perfectly fine."
+publishedAt: 2026-12-26T10:00:00Z
+readingTime: 13
+tags: ["system-design", "redis", "postgres", "reliability"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+You finish a match, and the screen says: *You are number 512,331 of 1,000,000. Eleven points to the next player.*
+
+It feels like the simplest thing in the world. The database knows everybody's points, so sort them and look. But there are thousands of matches ending every second, and after each one, somebody wants to see their new rank *right now*.
+
+A leaderboard is one of my favourite small design questions, because it has one surprising fact at its centre: **finding the top 10 and finding your own rank are completely different problems.** The first is easy for every database. The second is hard for nearly all of them.
+
+**The short version:** your rank is the number of players above you, and a normal index can find a place but can't count what lies before it. A Redis **sorted set** can, in 0.4 ms instead of 33 ms for a million players. But Redis may forget, so **Postgres holds the truth**: each result is saved once, however often it's sent, and Redis gets the new **sum**, never "add 30". With the rule "only accept larger values", it doesn't matter if updates come twice or in the wrong order. Ties go to whoever got there first, by packing points and time into one number. And if Redis comes back empty, say "one moment" instead of showing an empty board, and fill it again while new results come in.
+
+I built it, killed a server and swapped Redis for an empty one while results poured in, and then compared every single rank. The code in the Ruby tab is the app's own logic; Go, TypeScript and Rust are translations, checked against it with the same random inputs.
+
+---
+
+## What it has to do
+
+- Game servers report results: which match, which player, how many points.
+- There are three boards: all time, this week, today.
+- A player can see the top 10, their own rank, the players just above and below them, and themselves among their friends.
+- With equal points, whoever got there first is in front.
+
+And how well:
+
+- **No point is ever lost or counted twice.** Players notice, and they're right to be angry.
+- A new result is on the board within about a second.
+- A rank may be a few seconds old. Nobody can check whether they're 512,331st or 512,340th.
+
+That difference is worth noticing. **Points must be right. Ranks may be a little late.** The whole design follows from it.
+
+---
+
+## The numbers
+
+Say 25 million players, 5 million of them every day, ten matches each:
+
+| | |
+|---|---|
+| Results | 50 million a day, about 600 a second, perhaps 3,000 in the evening |
+| Looking at the board | after every match and in between, perhaps 10,000 a second |
+| All ranks in memory | 25 million × 28 bytes = 700 MB |
+| Results on disk | 50 million × 100 bytes = 5 GB a day |
+
+None of this is huge. One Redis and one Postgres can do it. So the interesting part isn't size, it's counting quickly and not losing anything.
+
+---
+
+## Why your own rank is hard
+
+Here are all the players in a table, with an index on points. What does the database do for each question?
+
+**The top 10:** go to the high end of the index and read ten entries. Done.
+
+**My rank:** my rank is *one more than the number of players with more points*. The index finds my place quickly. But it has no idea how many entries lie before it. Think of a phone book: you find "Smith" in seconds, but how many people come before Smith? You'd have to count them.
+
+And that's what the database does. It walks past all of them:
+
+```sql
+SELECT count(*) + 1 FROM totals
+WHERE board = 'all' AND points > 530;
+```
+
+I measured it with a million players:
+
+| Rank of a player | Postgres, no index | Postgres, index | Redis |
+|---|---|---|---|
+| near the top (100th) | 32 ms | **0.2 ms** | 0.4 ms |
+| in the middle | 32 ms | 33 ms | **0.4 ms** |
+| near the end | 31 ms | 33 ms | **0.4 ms** |
+| the top 10 | – | **0.2 ms** | 0.3 ms |
+
+Two things to read here. In the middle, the perfect index is **no better than no index at all**. And for the top 10 and the first few hundred, Postgres is as fast as Redis. So if your game only shows the top 100, stop here. You don't need Redis.
+
+33 ms doesn't sound bad either. But with 10,000 requests a second, it would take 330 processor cores to do nothing but count.
+
+### How a sorted set counts
+
+A Redis sorted set also keeps players in order of points. Its trick is one extra number: every branch of the tree knows **how many players are below it**.
+
+```mermaid
+flowchart TD
+  R["everybody: 8 players"] --> A["points over 500<br/>4 players"]
+  R --> B["points up to 500<br/>4 players"]
+  B --> C["over 200<br/>2 players"]
+  B --> D["up to 200<br/>2 players"]
+  D --> E["180: you"]
+  D --> F["90"]
+```
+
+You have 180 points. Walk down from the top: you go right, so the 4 players on the left are all above you. Then right again: 2 more. Then you're there. 4 + 2 = 6 players above, so you're 7th. Three steps for 8 players, and only 20 for a million.
+
+It's like a phone book where every chapter says how many names it has. You add up whole chapters instead of counting names.
+
+These are the commands, with `530` standing for my value:
+
+```text
+my value     ZSCORE board ann
+my rank      ZCOUNT board (530 inf
+             then add 1
+top 10       ZRANGE board 0 9 REV
+             WITHSCORES
+```
+
+---
+
+## Ties: who was first?
+
+Ann and Zoe both have 100 points. Zoe got there yesterday, Ann a minute ago. Zoe should be in front.
+
+Redis disagrees. With equal scores, it sorts by *name*. Aaron beats Zoe, forever, in every tie.
+
+But Redis sorts by one number, so let's give it one number that contains both: the points in front, and the time behind them. It's the same idea as an id that begins with the time, from [the article about unique ids](/blog/designing-a-unique-id-generator). Here, the points come first because they matter most.
+
+One twist: *earlier* must be *larger*. So don't store the time, store the **time that's left** until some day far in the future. Whoever arrived earlier had more time left.
+
+<CodeTabs>
+
+```go
+const (
+	epoch = 1_767_225_600 // 2026-01-01, in seconds
+	late  = 1<<31 - 1
+	Most  = 1<<22 - 1 // 4,194,303 points
+)
+
+// More points are larger. With equal points, earlier is larger.
+func Pack(points, reachedAt int64) int64 {
+	return points<<31 | (late - (reachedAt - epoch))
+}
+
+func Points(value int64) int64 { return value >> 31 }
+```
+
+```ts
+const EPOCH = 1_767_225_600; // 2026-01-01, in seconds
+const LATE = 2 ** 31 - 1;
+const MOST = 2 ** 22 - 1; // 4,194,303 points
+
+// More points are larger. With equal points, earlier is larger.
+// Not <<, which works with 32 bits only. This needs all 53.
+const pack = (points: number, reachedAt: number) =>
+  points * 2 ** 31 + (LATE - (reachedAt - EPOCH));
+
+const points = (value: number) => Math.floor(value / 2 ** 31);
+```
+
+```rust
+const EPOCH: i64 = 1_767_225_600; // 2026-01-01, in seconds
+const LATE: i64 = (1 << 31) - 1;
+const MOST: i64 = (1 << 22) - 1; // 4,194,303 points
+
+// More points are larger. With equal points, earlier is larger.
+fn pack(points: i64, reached_at: i64) -> i64 {
+    points << 31 | (LATE - (reached_at - EPOCH))
+}
+
+fn points(value: i64) -> i64 {
+    value >> 31
+}
+```
+
+```ruby
+EPOCH = 1_767_225_600 # 2026-01-01, in seconds
+LATE = 2**31 - 1
+MOST = 2**22 - 1 # 4,194,303 points
+
+# More points are larger. With equal points, earlier is larger.
+def pack(points, reached_at)
+  points << 31 | (LATE - (reached_at - EPOCH))
+end
+
+def points(value) = value >> 31
+```
+
+</CodeTabs>
+
+| Player | Points | Reached at second | Time left (say, of 1,000) | Packed |
+|---|---|---|---|---|
+| Zoe | 100 | 200 | 800 | 100·800 |
+| Ann | 100 | 950 | 50 | 100·050 |
+| Bob | 101 | 990 | 10 | **101·010** |
+
+Bob has the largest number, then Zoe, then Ann. That's the order we want.
+
+There's a limit. Redis keeps scores as floating-point numbers, which are only exact up to 2^53. That's 53 bits to share: 22 for the points (up to about 4 million), 31 for the seconds (68 years). If your game hands out billions of points, you have to give up some precision in the time.
+
+---
+
+## Never say "add 30"
+
+Here's the version everybody writes first:
+
+```text
+ZINCRBY board 30 ann
+```
+
+*Add 30 points to Ann.* It's one line, and it's wrong in two ways.
+
+**Twice.** The game server sends "Ann, 30 points". We add them and answer "ok", and the answer gets lost on the way. The game server doesn't know what happened, so it does the right thing and sends it again. Ann has 60.
+
+**Lost.** Redis crashes and comes back with what it had a second ago. A few hundred "add 30" are gone. Which ones? Nobody knows.
+
+So the adding happens in Postgres, where a primary key guards it:
+
+```sql
+CREATE TABLE results (
+  match_id  text,
+  player_id text,
+  points    integer NOT NULL,
+  PRIMARY KEY (match_id, player_id)
+);
+```
+
+A match can give points to a player only once. If the same result comes again, the insert does nothing, and nothing is added. In the same transaction, the player's sums for the three boards go up.
+
+And Redis gets the **sum**: not "30 more", but "Ann has 530".
+
+```mermaid
+sequenceDiagram
+  participant G as game server
+  participant A as API
+  participant D as Postgres
+  participant R as Redis
+  G->>A: match 7: ann, 30
+  A->>D: new result, add 30
+  D-->>A: ann has 530
+  A->>R: ann: 530
+  A-->>G: ok
+  Note over G,A: this answer gets lost
+  G->>A: match 7: ann, 30
+  A->>D: known already
+  D-->>A: ann has 530
+  A->>R: ann: 530
+  Note over R: nothing changes
+```
+
+You can say "Ann has 530" ten times, and it's still true. "Add 30" is only right once.
+
+### Updates that overtake each other
+
+One problem is left. Ann finishes two matches at nearly the same moment, handled by two servers. One gets the sum 500, the other 530. The 530 reaches Redis first, and then the 500 arrives, late. Now Ann has 500.
+
+Redis has a small word for this, `GT`, "greater than":
+
+```text
+ZADD board GT 500 ann
+```
+
+*Only if it's more than what's there.* Sums only grow, so a smaller one must be older. The late 500 is ignored.
+
+So we now have updates that may come twice, late and in any order, and the result is always the same. Everything that follows is easy because of this.
+
+---
+
+## Dying in between
+
+Postgres is saved, and in the next microsecond the server dies, before it has told Redis. The points are safe, but the board doesn't show them. Maybe until Ann's next match, maybe forever.
+
+The textbook answer is an *outbox*: a table of things that still need to be sent, as in [Designing Jira](/blog/designing-jira). Here there's something lazier. Because writing a sum again does no harm, every server does this every five seconds:
+
+> Take all sums that changed since my last round, and a minute more. Write them to Redis again.
+
+Nearly all of it is for nothing, and that's fine. It's cheap, needs no extra table, and it repairs everything: a dead server, a lost request, a Redis that came back a second older.
+
+---
+
+## When Redis is empty
+
+Redis restarts and has nothing. What do players see?
+
+With the obvious code: an empty top 10. "Nobody has played yet!" That's worse than an error, because it looks like an answer. For the program, an empty board and a *lost* board look exactly alike.
+
+So Redis also holds a small key that says "the boards are here". If it's missing, the API answers *503, one moment please*, and somebody starts to fill Redis from Postgres. For a million players, that took 22 seconds.
+
+But the game doesn't stop for 22 seconds. Results keep coming in while we read a million rows. How do we not miss any?
+
+```mermaid
+flowchart LR
+  A["1. announce:<br/>building B"] --> B["2. copy all sums<br/>from Postgres to B"] --> C["3. switch:<br/>B is the board"]
+  W["a new result"] --> P["save in Postgres"] --> Q["is one being built?<br/>then write to it too"]
+```
+
+It's safe because of the order. A server handling a new result **first** saves it in Postgres and **then** looks whether a board is being built. There are only two cases:
+
+- It sees "building B", and writes the new sum to B itself.
+- It doesn't see it, because it looked before the announcement. But then it had already saved to Postgres, also before the announcement. The copying starts after that, so it will find the new sum there.
+
+Either way it ends up in B. Sometimes both happen, and `GT` takes care of that.
+
+### The bug: half a board that looks fine
+
+The tests passed. Then I read the code again and asked: what if Redis is lost a *second* time, in the middle of copying?
+
+The first half of the players was written into the Redis that's now gone. The copying doesn't notice and writes the second half into the new, empty one. Then step 3 says: finished, here's your board.
+
+Half the players are missing, and there's no error anywhere. Every rank looks plausible. "You're 201st!" No, you're 402nd. And nothing would ever repair it, because the board says it's complete.
+
+The fix is one question in step 3: **is my announcement still there?** If Redis was lost, the announcement was lost with it. So the switch happens only if it's there, checked and switched in one step, and otherwise we start again.
+
+It's a pattern worth remembering. When you've built something in several steps, and something may have been swept away in between, put a marker there at the beginning and check at the end that it survived.
+
+---
+
+## A board on several machines
+
+One Redis can hold tens of millions of players. If you ever need more, a board can be split into parts, each on its own machine. Which player goes where?
+
+**By points** looks natural: 0 to 999 here, 1,000 to 1,999 there. But players move between parts all the time, and nearly everybody is a beginner in the lowest part.
+
+**By a hash of the name** gives equal parts, and nobody ever moves. The surprise is that every question still has an exact answer:
+
+- **My rank:** ask every part how many players are above my value, and add up the answers.
+- **The top 10:** ask every part for *its* ten best, and merge them.
+- **My neighbours:** ask every part for the five just above my value and the five just below. Merge, and keep the nearest five on each side.
+
+Why ten from every part, and not three or four? Because all of the ten best might happen to live in the same part.
+
+<CodeTabs>
+
+```go
+type Entry struct {
+	Player string
+	Value  int64
+}
+
+type Row struct {
+	Rank   int
+	Player string
+	Points int64
+}
+
+// parts: the best `count` of each part.
+func Top(parts [][]Entry, count int) []Row {
+	all := slices.Concat(parts...)
+	slices.SortFunc(all, func(a, b Entry) int {
+		return cmp.Or(cmp.Compare(b.Value, a.Value),
+			cmp.Compare(a.Player, b.Player))
+	})
+	all = all[:min(count, len(all))]
+
+	rows := make([]Row, 0, len(all))
+	for i, e := range all {
+		rank := i + 1
+		if i > 0 && e.Value == all[i-1].Value {
+			rank = rows[i-1].Rank // equal: 1, 2, 2, 4
+		}
+		rows = append(rows, Row{rank, e.Player, Points(e.Value)})
+	}
+	return rows
+}
+```
+
+```ts
+type Entry = { player: string; value: number };
+type Row = { rank: number; player: string; points: number };
+
+// parts: the best `count` of each part.
+function top(parts: Entry[][], count: number): Row[] {
+  const all = parts
+    .flat()
+    .sort((a, b) => b.value - a.value || (a.player < b.player ? -1 : 1))
+    .slice(0, count);
+
+  const rows: Row[] = [];
+  all.forEach(({ player, value }, i) => {
+    // equal: 1, 2, 2, 4
+    const same = i > 0 && value === all[i - 1]!.value;
+    const rank = same ? rows[i - 1]!.rank : i + 1;
+    rows.push({ rank, player, points: points(value) });
+  });
+  return rows;
+}
+```
+
+```rust
+struct Row {
+    rank: usize,
+    player: String,
+    points: i64,
+}
+
+// parts: the best `count` of each part.
+fn top(parts: Vec<Vec<(String, i64)>>, count: usize) -> Vec<Row> {
+    let mut all: Vec<_> = parts.into_iter().flatten().collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all.truncate(count);
+
+    let mut rows: Vec<Row> = Vec::with_capacity(all.len());
+    let mut previous = None;
+    for (i, (player, value)) in all.into_iter().enumerate() {
+        let rank = match rows.last() {
+            Some(row) if previous == Some(value) => row.rank,
+            _ => i + 1, // equal: 1, 2, 2, 4
+        };
+        previous = Some(value);
+        rows.push(Row {
+            rank,
+            player,
+            points: points(value),
+        });
+    }
+    rows
+}
+```
+
+```ruby
+# parts: the best `count` of each part.
+def top(parts, count)
+  all = parts.flatten(1)
+    .sort_by { |player, value| [-value, player] }
+    .first(count)
+
+  values = all.map { |_, value| value }
+  all.map do |player, value|
+    # equal: 1, 2, 2, 4
+    { rank: values.index(value) + 1, player:, points: points(value) }
+  end
+end
+```
+
+</CodeTabs>
+
+Two players with exactly the same value share a rank, and the next one is skipped: 1, 2, 2, 4. That's how sports do it.
+
+---
+
+## Today, this week, all time
+
+"Reset the daily board at midnight" sounds like a job that runs at midnight. Then one night the job fails.
+
+Put the date in the *name* of the board instead: `day-2026-12-25`. At midnight, the first result simply goes to a board called `day-2026-12-26`, which doesn't exist yet, so it begins. Old boards expire on their own after a few days. There's nothing to reset.
+
+Whose midnight, though? If each player used their own, a player in Tokyo would start the day many hours before one in Los Angeles. This app uses UTC for everybody.
+
+---
+
+## Breaking it on purpose
+
+Two API servers, and eight game servers that send results as fast as they can, and send one in ten of them twice. In the middle, one API server is killed, and Redis is replaced by an empty one. At the end, every player's points and rank are compared with what the game servers remember:
+
+```text
+39793 results, 3000 players
+391 requests repeated
+ok  Postgres has every point
+    that was sent, once
+ok  Redis has the same points
+ok  every rank is right
+```
+
+---
+
+## When things break
+
+| What | What players notice |
+|---|---|
+| Redis is empty or away | "one moment" until it's filled; their points are saved |
+| Redis comes back a second older | a few points are missing for up to 5 s |
+| An API server dies after saving | the rank is up to 5 s late |
+| Postgres is away | the board works; results are refused, and sent again later |
+| Redis runs out of memory | depends on a setting |
+
+The last one is a trap. When it's full, a Redis set up as a cache throws away old keys to make room. Here, a key is an *entire board*. For this use, the setting must be `noeviction`: refuse new writes, but never delete.
+
+---
+
+## Questions you might get
+
+**Why not only Redis? It can save to disk.** It can, and usually once a second, so a crash may cost the last second of results. For a casual game, that's a fine choice. Once there are prizes, it isn't.
+
+**Can Postgres do it alone?** Often, yes. If ranks may be a few minutes old, calculate all of them at once with `rank() OVER (ORDER BY points DESC)` and store the result. That's one query every few minutes, and no Redis at all.
+
+**What about hundreds of millions of players?** Then ask whether anybody needs the exact number. "You're in the top 12%" is nicer to read than "48,112,907th", and all it takes is a small table with the number of players for each range of points.
+
+**How do friends' boards work?** Ask for the points of your 200 friends and sort them in the app. A separate board for each circle of friends would mean writing every result to hundreds of boards.
+
+**How do you stop cheating?** Results are only accepted from game servers, never from a phone. After that it's detective work: impossible scores, matches that are too short, the same two players taking turns to win.
+
+**What if points can go down?** Then `GT` no longer works, because a smaller sum could be the newer one. Give each sum a version number that always grows, and compare that instead.
+
+---
+
+## Looking back
+
+Two ideas carry this design.
+
+The first is small and clever: a tree that knows how many entries are in each branch. That's the whole difference between 33 ms and 0.4 ms, and it's why sorted sets are the famous answer to this question.
+
+The second is more useful, because you can take it anywhere: **say what is, not what to add.** "Ann has 530" can be repeated, delayed or sent in the wrong order. Once every update had that form, retries, crashes, repairs and even refilling an empty Redis were all the same simple operation: write it again.
