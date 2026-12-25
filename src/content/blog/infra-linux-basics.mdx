@@ -1,0 +1,286 @@
+---
+title: "Linux for People Who Deploy: Processes, Signals, Files and Permissions"
+excerpt: "Every container and every Kubernetes node is Linux underneath. The handful of ideas that explain most production surprises: PID 1, SIGTERM and exit code 143, permissions, everything is a file, and systemd."
+publishedAt: 2026-12-26T02:02:00Z
+readingTime: 7
+tags: ["infrastructure", "devops", "learning", "linux"]
+series: infra
+level: The machine
+---
+
+Your app works on your laptop. In production, it gets `Permission denied` writing a log file. Or it ignores the shutdown signal and gets killed hard, losing the request it was handling. Or Kubernetes reports `exit code 143` and you wonder whether that's good or bad.
+
+These aren't Kubernetes problems or Docker problems. They're **Linux**, and they come back on every floor above.
+
+**The short version:** the **kernel** runs everything and hands out CPU, memory and files. Every running program is a **process** with an id, a parent and a user. Processes are stopped with **signals**: **SIGTERM** means *please finish and exit*, **SIGKILL** means *you're gone now*. A process ends with an **exit code**: 0 is success, anything else is a failure, and 128 + n means *killed by signal n* (so **143 = SIGTERM**, **137 = SIGKILL**). Every file has an **owner** and **permissions** (read, write, execute) for the owner, the group and everyone else. In Linux, nearly **everything is a file**, even the information about processes. And **systemd** is the program that starts and restarts services on a normal Linux server.
+
+---
+
+## Kernel and user space
+
+```mermaid
+flowchart TB
+  subgraph User space
+    A["nginx"]
+    B["your app"]
+    C["postgres"]
+    D["bash, where you type"]
+  end
+  subgraph Kernel space
+    K["Linux kernel:<br/>processes, memory, files,<br/>network, permissions"]
+  end
+  A --> K
+  B --> K
+  C --> K
+  D --> K
+  K --> HW["Hardware"]
+```
+
+The **kernel** is the only part that touches hardware. Everything else lives in **user space** and asks the kernel for things through **system calls** (*open this file, send these bytes*).
+
+This split matters for containers: **all containers on a machine share one kernel.** A container isn't a small computer. It's a group of processes that the kernel keeps apart. We'll take that apart in [part 12](/blog/infra-containers-from-scratch).
+
+---
+
+## Processes have a family tree
+
+Every process is started by another process, its **parent**. At the top is **process 1**, which the kernel starts at boot.
+
+```mermaid
+flowchart TB
+  P1["PID 1: systemd<br/>(or the first process<br/>in a container)"] --> S["sshd"]
+  P1 --> N["nginx (master)"]
+  N --> W1["nginx worker"]
+  N --> W2["nginx worker"]
+  S --> B["bash, your login"]
+  B --> APP["./my-app"]
+```
+
+Here's what that looks like inside a throwaway container (the experiment in this part):
+
+```text
+$ echo $$ (my process id) and my parent
+pid=1
+Name:	sh
+Pid:	1
+PPid:	0
+VmRSS:	    2152 kB
+
+$ sleep 300 & ; ps
+PID   PPID  USER     STAT COMMAND
+    1     0 root     S    sh
+    7     1 root     S    sleep 300
+    8     1 root     R    ps -o pid,ppid,user,stat,args
+```
+
+Look at the first line: **inside the container, my shell is PID 1.** On a normal machine, PID 1 is systemd. In a container, it's whatever program you started. That has consequences, which we'll come to in a minute.
+
+`VmRSS` is how much memory the process really uses right now: 2 MB for a tiny shell.
+
+---
+
+## Stopping a process: signals
+
+You don't *stop* a process. You send it a **signal**, a small numbered message from the kernel. The important ones:
+
+| Signal | Number | Meaning | Can the program react? |
+|---|---|---|---|
+| **SIGTERM** | 15 | please clean up and exit | yes, it can finish its work first |
+| **SIGINT** | 2 | interrupt (what Ctrl+C sends) | yes |
+| **SIGKILL** | 9 | die, now | **no**, the kernel removes it |
+| SIGHUP | 1 | often: reload your config | yes |
+
+Every orderly shutdown in infrastructure follows the same dance:
+
+```mermaid
+sequenceDiagram
+  participant O as Docker / Kubernetes / systemd
+  participant A as Your app
+  O->>A: SIGTERM ("please stop")
+  Note over A: stop taking new requests,<br/>finish the current ones,<br/>close database connections
+  A-->>O: exits with code 0
+  Note over O,A: if it hasn't exited after<br/>a grace period (Kubernetes: 30 s)
+  O->>A: SIGKILL (no discussion)
+```
+
+If your app ignores SIGTERM, it doesn't get a nicer shutdown. It gets SIGKILL thirty seconds later, in the middle of whatever it was doing. Users see errors during every deploy.
+
+### Exit codes
+
+When a process ends, it leaves a number:
+
+```text
+$ kill -TERM <sleep>; wait; echo exit code
+Terminated
+exit code: 143  (128 + 15 = killed by SIGTERM)
+
+$ false; echo $?
+exit code: 1
+```
+
+| Exit code | Meaning |
+|---|---|
+| **0** | success |
+| 1, 2, … | the program said something went wrong |
+| **128 + n** | killed by signal n |
+| **137** | 128 + 9: killed by SIGKILL, very often the **OOM killer** |
+| **143** | 128 + 15: stopped by SIGTERM, usually a normal shutdown |
+
+Now, when Kubernetes says *"exited with code 137"*, you know: something killed it hard, and the first suspect is memory. You've just learned to read half of the error messages in [the debugging part](/blog/infra-debugging-production).
+
+### The PID 1 problem
+
+PID 1 is special. The kernel doesn't apply the normal default action of signals to it: if PID 1 hasn't set up a handler for SIGTERM, **SIGTERM does nothing**.
+
+In a container, your app often *is* PID 1. If it doesn't handle SIGTERM itself, `docker stop` waits ten seconds and then kills it. That's why some images start a tiny helper (like `tini`) as PID 1, which passes signals on correctly. And it's why you should write `CMD ["./app"]` and not `CMD ./app` in a Dockerfile: the second form usually starts a shell as PID 1, and the shell doesn't pass the signal on. More in [part 13](/blog/infra-images-and-registries).
+
+---
+
+## Files, owners and permissions
+
+Every file has an **owner**, a **group**, and permissions for three kinds of people:
+
+```text
+-rw-r--r--    1 root   root   7 Dec 25 17:46 /tmp/notes.txt
+```
+
+```mermaid
+flowchart LR
+  T["-<br/>type:<br/>file"] --- U["rw-<br/>owner<br/>(root)"] --- G["r--<br/>group<br/>(root)"] --- O["r--<br/>everyone<br/>else"]
+```
+
+- **r**: read
+- **w**: write
+- **x**: execute (for a folder: enter it)
+
+People often write permissions as numbers: r = 4, w = 2, x = 1, added up per person. So `644` is `rw- r-- r--`, and `600` is `rw- --- ---`, *only the owner*.
+
+The experiment, with a normal user called `rani`:
+
+```text
+-rw-------    1 root     root             7 /tmp/notes.txt
+rani> cat: can't open '/tmp/notes.txt': Permission denied
+-rw-r--r--    1 root     root             7 /tmp/notes.txt
+rani> secret
+rani> sh: can't create /tmp/notes.txt: Permission denied
+```
+
+With `600`, rani can't even read it. With `644`, rani can read but not write.
+
+### Root
+
+User **root** (id 0) may do everything. It's tempting to run everything as root, because then *Permission denied* never happens. It's also how one bug in a web app becomes control over the whole machine. That's why good container images create a normal user and switch to it, and why Kubernetes can refuse to start containers that run as root.
+
+The classic production surprise: the app runs as user 1000, but the folder it writes logs into belongs to root. *Permission denied.* The fix is to give the folder to the right user, not to run the app as root.
+
+---
+
+## Everything is a file
+
+Linux shows almost everything as a file, even things that aren't:
+
+```text
+crw-rw-rw-    1 root     root        1,   3 /dev/null
+-r--r--r--    1 root     root             0 /proc/1/cmdline
+/proc/meminfo:
+MemTotal:        8196284 kB
+MemFree:         4389968 kB
+MemAvailable:    5395080 kB
+```
+
+- `/dev/null`: a black hole. Write anything into it, and it's gone.
+- `/proc/<pid>/`: a folder for every running process: its command, memory, open files. It's not on any disk. The kernel makes it up when you look. `ps` and `top` just read these files.
+- `/proc/meminfo`: the machine's memory, as text.
+
+That's why monitoring tools can be so simple: they read files.
+
+---
+
+## Environment variables
+
+Every process carries a list of **environment variables**: names with values, given by its parent.
+
+```text
+child sees: hello
+without it: []
+```
+
+`GREETING=hello sh -c '…'` gave the child the variable. The next child, started without it, saw nothing.
+
+This is how almost all modern apps get their configuration: `DATABASE_URL`, `PORT`, `LOG_LEVEL`. Docker's `-e`, Compose's `environment:`, Kubernetes' `env:` and ConfigMaps all do the same thing in the end: they set environment variables on a process.
+
+---
+
+## Pipes: small programs together
+
+```text
+$ ps -o args | grep -v grep | wc -l
+5
+```
+
+Three programs, joined by `|`. The output of one becomes the input of the next. Every Linux tool does one small thing, and you build bigger things by joining them. You'll use this every day when reading logs: `kubectl logs my-pod | grep ERROR | tail -20`.
+
+Two more joiners worth knowing: `>` writes output into a file, and `2>&1` sends error messages (stream 2) to the same place as normal output (stream 1).
+
+---
+
+## systemd: keeping services alive
+
+On a normal Linux server, who starts nginx at boot? Who restarts your app when it crashes? **systemd**, which runs as PID 1. You describe a service in a small file:
+
+```ini
+[Unit]
+Description=My app
+After=network.target
+
+[Service]
+User=app
+ExecStart=/opt/app/server
+Environment=PORT=8080
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+systemctl start my-app      # start it now
+systemctl enable my-app     # start it at every boot
+systemctl status my-app     # is it running? last log lines
+journalctl -u my-app -f     # follow its logs
+```
+
+Look at what this file does: **which program, as which user, with which settings, restart when it fails.** Keep that list in mind. Docker's restart policies, ECS task definitions and Kubernetes Deployments all answer the same four questions, for many machines at once.
+
+```mermaid
+flowchart LR
+  A["systemd unit<br/>one machine"] --> B["Docker / Compose<br/>one machine, containers"]
+  B --> C["ECS / Kubernetes<br/>many machines, containers"]
+```
+
+---
+
+## Try it yourself
+
+The experiment is a script that runs everything above in a throwaway `busybox` container, so nothing touches your machine: `02-linux/run.sh` in the lab repo.
+
+```bash
+docker run --rm -it busybox sh
+# then, inside:
+echo $$; ps; sleep 100 & kill -TERM $!; wait $!; echo $?
+```
+
+Then, on any Linux machine or container, look around `/proc/self/`: it's the folder of the process that's looking.
+
+---
+
+## Remember
+
+- The kernel runs everything. Containers share **one** kernel.
+- SIGTERM: *please stop*. SIGKILL: *gone*. Handle SIGTERM in your app.
+- Exit **137** = killed hard (often out of memory). **143** = SIGTERM.
+- Permissions: owner, group, everyone; r, w, x. Don't fix *Permission denied* with root.
+- Configuration arrives as **environment variables**.
+- systemd answers: which program, which user, which settings, restart how.
+
+Next: [what a server really is](/blog/infra-what-is-a-server).

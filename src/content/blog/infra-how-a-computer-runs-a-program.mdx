@@ -1,0 +1,172 @@
+---
+title: "How a Computer Runs a Program, and Why the Network Is So Slow"
+excerpt: "CPU, cache, memory, disk and network, measured on a real laptop. If reading memory took one second, a database write would take months. That one fact explains caching, connection pools and half of system design."
+publishedAt: 2026-12-26T02:01:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "linux"]
+series: infra
+level: The machine
+---
+
+Why does everybody put a cache in front of the database? Why is one query in a loop (the famous N+1) so much worse than one query that fetches everything? Why does a database care so much about the disk?
+
+The answers aren't about software. They're about **distance**. Some places where data lives are close to the processor, and some are very, very far. Let's measure them.
+
+**The short version:** a computer is a **CPU** that executes instructions, very fast, on data it has to **fetch** from somewhere. The closer the data, the faster: CPU **cache** (about 1 ns), main **memory** (about 100 ns), **disk** (milliseconds when it must be safe), and the **network** (milliseconds to the other side of the world). Each step is about **a hundred to a thousand times slower** than the last. A **program** is a file. A **process** is that program running, with its own memory, managed by the **operating system**. Nearly every trick in infrastructure, from caching to connection pools to putting servers near users, is a way to avoid the slow places.
+
+---
+
+## The parts
+
+```mermaid
+flowchart LR
+  CPU["CPU<br/>does the work"] <--> C["Cache<br/>tiny, very fast"]
+  C <--> RAM["Memory (RAM)<br/>big, fast, forgets<br/>on power off"]
+  RAM <--> D["Disk (SSD)<br/>huge, slow,<br/>remembers"]
+  RAM <--> NIC["Network card<br/>to other computers"]
+```
+
+- **CPU** (processor): follows instructions like *add these two numbers*, *compare*, *jump to another instruction*. A modern CPU does billions per second, and has several **cores** that each work on their own. The Apple M2 laptop these numbers come from has 8.
+- **Cache**: a small, very fast memory **inside** the CPU. It holds copies of the data used most recently.
+- **Memory** (RAM): where running programs keep their data. Fast, but it forgets everything when the power goes off. This laptop has 16 GB.
+- **Disk** (SSD): keeps data without power. Big, and much slower.
+- **Network card**: the door to other computers.
+
+The CPU can only work on data that's already close to it. Everything else has to be **fetched** first, and while it waits, it does nothing useful.
+
+---
+
+## Measuring the distance
+
+Here's a small Go program (see [Try it yourself](#try-it-yourself)) that measures how long one fetch takes from each place:
+
+- **memory, in order**: read 64 MB of numbers one after another;
+- **memory, at random**: jump around the same 64 MB, where each read tells you where the next one is, so the CPU can't guess ahead;
+- **disk**: write 4 KB and wait until it's *really* stored (that's called **fsync**);
+- **network**: send one byte to a server on the same machine and wait for the reply.
+
+The real output, on a laptop with an Apple M2:
+
+```text
+memory, in order        0.82 ns per read
+memory, at random      99.34 ns per read
+disk write + fsync  9.979634ms per write
+network, loopback   25.576µs per round trip
+
+$ ping -c 5 1.1.1.1
+round-trip min/avg/max/stddev = 25.467/28.990/34.882/3.361 ms
+```
+
+(The disk number changed between 3 and 11 ms over several runs. Disks are moody.)
+
+Reading memory **in order** costs under a nanosecond, because the CPU sees the pattern and loads the next pieces into its cache before you ask. Reading **at random** costs about 100 ns: that's the real trip to RAM. Same memory, same data, 120 times slower, only because of the order.
+
+---
+
+## The same numbers, at human speed
+
+Nanoseconds are hard to feel. So let's pretend that **one nanosecond is one second**:
+
+| | Real time | If 1 ns were 1 second |
+|---|---|---|
+| read from the CPU cache | ~1 ns | **1 second** |
+| read from memory | ~100 ns | **1.5 minutes** |
+| round trip to another program on the same machine | ~25 µs | **7 hours** |
+| write to disk safely (fsync) | ~3–10 ms | **1 to 4 months** |
+| ping Cloudflare from Jakarta | ~29 ms | **11 months** |
+| a request to a server in the US | ~200 ms | **6 years** |
+
+```mermaid
+flowchart TB
+  A["Cache: 1 second"] --> B["Memory: 1.5 minutes"]
+  B --> C["Same machine, other program: 7 hours"]
+  C --> D["Disk, safely: months"]
+  D --> E["Across the internet: a year"]
+  E --> F["To another continent: years"]
+```
+
+Now read some everyday advice again:
+
+- **"Cache the result."** Instead of a year-long trip to the database across the network, take a minute-long trip to memory.
+- **"Avoid N+1 queries."** 100 queries in a loop means 100 network round trips. One query means one.
+- **"Put servers close to users."** A CDN in Jakarta turns a six-year trip into a few months.
+- **"Batch your writes."** Ten writes with one fsync wait once, not ten times.
+- **"Keep connections open."** Opening a new connection costs extra round trips. A **connection pool** reuses them.
+
+None of these are tricks. They're all the same idea: **stay close to the CPU**.
+
+---
+
+## Program and process
+
+A **program** is a file on disk: instructions, waiting. When you run it, the operating system creates a **process**:
+
+```mermaid
+flowchart LR
+  F["Program<br/>(a file on disk)"] -->|"you run it"| OS["Operating system"]
+  OS --> P1["Process 1<br/>its own memory,<br/>its own id"]
+  OS --> P2["Process 2<br/>same program,<br/>separate memory"]
+```
+
+- It gets a number, the **process id (PID)**.
+- It gets its **own memory**. One process can't read another's memory. That's a safety wall, and we'll see it again in containers.
+- It gets **CPU time**. The operating system switches between processes many times a second, so they all seem to run at once.
+
+You can run the same program twice and get two separate processes. That's exactly what "run three copies of the app" means later, whether on a server, in ECS or in Kubernetes.
+
+---
+
+## The operating system
+
+Programs don't talk to hardware directly. They ask the **operating system** (OS), and its core, the **kernel**:
+
+```mermaid
+flowchart TB
+  A["Your app"] -->|"please open this file,<br/>send these bytes,<br/>give me memory"| K["Kernel"]
+  B["Database"] --> K
+  C["Web server"] --> K
+  K --> H["Hardware: CPU, memory,<br/>disk, network card"]
+```
+
+The kernel decides:
+
+- which process runs on which core, and for how long;
+- how much memory each one gets, and what happens when it runs out;
+- who may open which file;
+- which process gets the data arriving on the network.
+
+On servers, the operating system is almost always **Linux**. Containers are a Linux feature, Kubernetes nodes run Linux, and most cloud machines run Linux. That's the next part.
+
+---
+
+## Two words you'll meet everywhere
+
+**Memory is limited, and running out is violent.** When a machine has no memory left, Linux picks a process and kills it. This is the **OOM killer** (*out of memory*). In Kubernetes, you'll see it as `OOMKilled`. It's not a bug in Kubernetes. It's this.
+
+**CPU is shared, and waiting is invisible.** A process that waits for the disk or the network uses no CPU. That's why a server can look idle (5% CPU) and still be slow: everything is waiting for something far away. When something is slow, the first question isn't *is the CPU busy?* It's ***what is it waiting for?***
+
+---
+
+## Try it yourself
+
+The lab code is in a folder of the series repository: `01-computer/latency.go`. Run it with Go installed:
+
+```bash
+go run latency.go
+ping -c 5 1.1.1.1
+```
+
+Your numbers will differ. The **ratios** won't: cache to memory about 100×, memory to disk tens of thousands of times, and the internet slower still.
+
+Then try this: open your computer's activity monitor (Activity Monitor on a Mac, `top` on Linux) and find a process. Note its PID, its memory and its CPU. Start the same program again: a new PID, separate memory.
+
+---
+
+## Remember
+
+- The CPU is fast. **Fetching data** is slow, and the farther, the slower.
+- Cache ~1 ns, memory ~100 ns, safe disk write ~ms, internet tens to hundreds of ms.
+- A program is a file, a process is the program running, with its own memory and PID.
+- Most infrastructure advice means: **stay close, and make fewer trips**.
+
+Next: [Linux, the operating system under almost everything](/blog/infra-linux-basics).

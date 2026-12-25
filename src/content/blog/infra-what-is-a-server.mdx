@@ -1,0 +1,200 @@
+---
+title: "What a Server Really Is: Ports, Listening, and the 127.0.0.1 Trap"
+excerpt: "A server isn't a special computer. It's a program waiting on a port. What listening means, why there are 65,535 ports, the bind address mistake that breaks half of all first Docker setups, and what a VPS is."
+publishedAt: 2026-12-26T02:03:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "networking"]
+series: infra
+level: The machine
+---
+
+The app runs in a container. The logs say *"Listening on 127.0.0.1:3000"*. You open `localhost:3000` in your browser. Nothing. The container is running, the port is published, everything looks right.
+
+This exact problem has cost people whole afternoons. By the end of this part, you'll see it in one second.
+
+**The short version:** the word **server** means two things: a **program** that waits for requests, and the **machine** it runs on. A server program asks the kernel to **listen** on a **port**, a number from 1 to 65,535 that says *which program* on the machine should get incoming data. A **client** connects to an **address and port**, sends a request and gets a response. The address a server listens on matters: **127.0.0.1** accepts only connections from the same machine, **0.0.0.0** accepts them from anywhere. A **VPS** or cloud **VM** is a slice of a big physical server, with its own operating system.
+
+---
+
+## Client and server
+
+```mermaid
+sequenceDiagram
+  participant C as Client (browser, app, curl)
+  participant S as Server program
+  Note over S: started earlier,<br/>listening on port 8401
+  C->>S: connect to 127.0.0.1:8401
+  C->>S: request: GET /
+  S->>C: response: 200 OK, "hello"
+```
+
+That's the whole idea. The **server** starts first and waits. The **client** comes, asks, gets an answer. The same program can be both: your app is a server for browsers and a **client** of the database.
+
+---
+
+## Ports: which program?
+
+An IP address finds the **machine**. But one machine runs many server programs. When data arrives, the kernel needs to know which program it's for. That's the **port**:
+
+```mermaid
+flowchart LR
+  I["Data for<br/>203.0.113.10"] --> K["Kernel of<br/>203.0.113.10"]
+  K -->|"port 22"| S["sshd"]
+  K -->|"port 443"| N["nginx"]
+  K -->|"port 5432"| P["postgres"]
+  K -->|"port 6379"| R["redis"]
+```
+
+Think of a building: the IP address is the street address, the port is the apartment number.
+
+Some ports have well-known owners:
+
+| Port | Usually |
+|---|---|
+| 22 | SSH (remote login) |
+| 53 | DNS |
+| 80 | HTTP |
+| 443 | HTTPS |
+| 5432 | PostgreSQL |
+| 3306 | MySQL |
+| 6379 | Redis |
+
+These are conventions, not laws. Postgres works fine on 5433. Ports below 1024 traditionally need root to listen on.
+
+Only **one** program can listen on a given address and port at a time. If you start a second, you get the famous *"address already in use"*. Then the question is: who has it?
+
+---
+
+## Listening, for real
+
+The experiment starts a tiny web server on port 8401 and then asks the system who's listening:
+
+```text
+$ lsof -iTCP:8401 -sTCP:LISTEN
+COMMAND PID   TYPE NODE NAME
+Python  29089 IPv4 TCP  127.0.0.1:8401 (LISTEN)
+```
+
+A Python process, PID 29089, listening on 127.0.0.1, port 8401. On Linux, `ss -tlnp` shows the same thing.
+
+And because a web server is just a program reading text on a port, you can talk to it without a browser:
+
+```text
+$ printf "GET / HTTP/1.0\r\n\r\n" | nc 127.0.0.1 8401
+HTTP/1.0 200 OK
+Server: SimpleHTTP/0.6 Python/3.9.6
+Content-type: text/html
+Content-Length: 20
+
+hello from a server
+```
+
+That's what your browser does too, with more politeness. HTTP itself is [part 8](/blog/infra-http-and-tls).
+
+---
+
+## The 127.0.0.1 trap
+
+A machine has several network addresses. Two special ones:
+
+- **127.0.0.1** (also called **localhost** or the **loopback** address): *this machine, from inside*. Traffic to it never leaves the machine.
+- **0.0.0.0** when listening: *every address this machine has*.
+
+So a server listening on 127.0.0.1 only accepts connections from programs **on the same machine**. That's great for a database you don't want the world to see. It's terrible when the client is somewhere else.
+
+And here's the catch: **a container is "somewhere else"**. It has its own network, with its own 127.0.0.1. Your laptop's localhost and the container's localhost are different places:
+
+```mermaid
+flowchart LR
+  subgraph Laptop
+    B["Browser<br/>localhost:8402"]
+  end
+  subgraph Container
+    E["eth0: 172.17.0.2<br/>(where port 8402 arrives)"]
+    L["127.0.0.1<br/>server listens ONLY here"]
+  end
+  B -->|"published port"| E
+  E -. "nobody listening" .-> L
+```
+
+The experiment runs the same web server twice in containers. One listens on 127.0.0.1, one on 0.0.0.0:
+
+```text
+$ curl localhost:8402/hostname   (server listens on 127.0.0.1 inside)
+http 000, error Empty reply from server
+$ curl localhost:8403/hostname   (server listens on 0.0.0.0 inside)
+6ed19eb11177
+  <- body, http 200
+```
+
+Same image, same port publishing. The only difference is one address in the server's own settings.
+
+**The rule:** inside a container, a server must listen on **0.0.0.0** (or `::` for IPv6 too). Many frameworks listen on 127.0.0.1 by default *for development*, which is why the trap is so common. Look for a `HOST` or `--bind` setting.
+
+---
+
+## How a server handles many clients
+
+A web server may have thousands of clients connected at once. Roughly three designs:
+
+| Design | How it works | Used by |
+|---|---|---|
+| processes or threads | one worker per request, waiting is fine | classic Ruby, PHP and Java servers |
+| event loop | one thread, never waits, jumps to whichever connection is ready | Node.js, nginx |
+| light threads | written like the first, runs like the second | Go goroutines, Rust async |
+
+Why it matters for you: a server with 5 worker threads can work on **5 requests at the same time**. If each one waits 2 seconds for a slow database, the sixth user waits. CPU at 3%, users unhappy. Remember the last part: *what is it waiting for?*
+
+---
+
+## The other meaning: the machine
+
+When people say *"we need another server"*, they mean a computer. In a data center, that's a flat box in a rack, with many CPU cores and lots of memory, connected to fast networks.
+
+Almost nobody gets a whole box. You get a slice:
+
+```mermaid
+flowchart TB
+  H["One physical server<br/>64 cores, 512 GB memory"] --> HV["Hypervisor<br/>(splits the machine)"]
+  HV --> V1["VM 1: 4 cores, 8 GB<br/>Linux, your app"]
+  HV --> V2["VM 2: 2 cores, 4 GB<br/>someone else's"]
+  HV --> V3["VM 3: 8 cores, 32 GB<br/>someone else's"]
+```
+
+A **hypervisor** splits one physical machine into several **virtual machines (VMs)**. Each VM believes it's a whole computer, with its own operating system and kernel. That's what you rent as a **VPS** (from Contabo, DigitalOcean, Hetzner) or an **EC2 instance** (from AWS).
+
+Compare this with containers: a VM has **its own kernel**, containers on one machine **share** one. VMs are stronger walls and heavier. Containers are lighter, with thinner walls. In the cloud, you usually get both: containers running inside VMs.
+
+---
+
+## Try it yourself
+
+The experiment is `03-server/run.sh` in the lab repo. Or by hand:
+
+```bash
+# a server on your own machine
+python3 -m http.server 8401 --bind 127.0.0.1
+# in another terminal
+lsof -nP -iTCP:8401 -sTCP:LISTEN
+curl localhost:8401
+
+# the trap
+docker run --rm -p 8402:80 busybox httpd -f -p 127.0.0.1:80
+curl localhost:8402       # empty reply
+docker run --rm -p 8403:80 busybox httpd -f -p 0.0.0.0:80
+curl localhost:8403       # works
+```
+
+Then look at what's listening on your own machine: `lsof -nP -iTCP -sTCP:LISTEN`. You'll probably find a few surprises.
+
+---
+
+## Remember
+
+- A server program **listens** on a **port**. A client connects to **address:port**.
+- One program per address and port. *Address already in use* = somebody has it.
+- **127.0.0.1** = only this machine. **0.0.0.0** = every address.
+- A container has its own localhost. Servers in containers listen on **0.0.0.0**.
+- A VPS is a **VM**: a slice of a physical server, with its own kernel.
+
+That's the machine. Now, how do two machines find each other? [How the internet works](/blog/infra-how-the-internet-works).
