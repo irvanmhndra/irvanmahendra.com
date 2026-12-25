@@ -2,7 +2,7 @@
 title: "Kubernetes Networking: How a Request Finds a Pod"
 excerpt: "Every Pod gets its own IP, a Service IP belongs to no machine at all, and the cluster has its own DNS. Pod networks, the iptables rules kube-proxy writes, CoreDNS, NodePort, LoadBalancer and Ingress, all read straight off a real cluster."
 publishedAt: 2026-12-26T02:23:00Z
-readingTime: 8
+readingTime: 9
 tags: ["infrastructure", "devops", "learning", "kubernetes", "networking"]
 series: infra
 level: Kubernetes
@@ -209,6 +209,35 @@ $ curl http://other.localtest.me:8480/   (no rule for this host)
 Laptop → NodePort → Traefik Pod → reads the Host header → Service `app` → kube-proxy rules → a Pod. Every hop is something from an earlier part. The 404 for an unknown host comes from Traefik itself, not your app.
 
 **Gateway API** is the newer standard that's replacing Ingress: the same idea, with separate objects for the shared entry point (**Gateway**, owned by the platform team) and the routes (**HTTPRoute**, owned by app teams), and more features built in. New clusters increasingly use it; Ingress will be around for years.
+
+---
+
+## North-south and east-west
+
+Infra people describe traffic by direction, as if the cluster were drawn on a map with the internet at the top:
+
+```mermaid
+flowchart TB
+  I["Internet, users, partners"] <-->|"north-south:<br/>in and out of the cluster"| GW["Entry point<br/>load balancer + Ingress / Gateway<br/>or an API gateway (Kong, …)"]
+  GW --> A
+  subgraph Cluster
+    A["orders"] <-->|"east-west:<br/>service to service"| B["payments"]
+    A <-->|"east-west"| C["stock"]
+  end
+```
+
+- **North-south** traffic crosses the edge of the cluster: a customer's browser calling your API, or your app calling an outside service. It goes through **one entry point**, so that's where edge concerns live: TLS certificates, routing by host and path, authentication of outside callers, API keys, rate limits, request size limits.
+- **East-west** traffic stays inside: one service calling another, through Services and cluster DNS. There's far more of it (one checkout can mean ten internal calls), and by default nothing checks it at all.
+
+Different tools sit on each axis:
+
+| | North-south | East-west |
+|---|---|---|
+| Typical tools | cloud load balancer, Ingress controller, Gateway API, **API gateways** such as Kong, Traefik, AWS API Gateway | Services + kube-proxy, NetworkPolicies, a **service mesh** ([part 32](/blog/infra-service-mesh)) |
+| Main concerns | TLS, routing, auth of outside clients, rate limits, WAF | which service may call which, encryption inside, retries, timeouts |
+| Who usually owns it | platform or edge team | each team, with platform rules |
+
+An **API gateway** like Kong is an Ingress controller with more edge features: plugins for API keys, JWT checks, rate limiting, request transformation, per-consumer quotas. In Kubernetes it runs as Pods behind a load balancer, reads Ingress or Gateway API objects (plus its own), and is the north-south door. When a team discusses "Kong or a mesh?", the honest answer is usually that they solve different directions: Kong for traffic coming **in**, a mesh for traffic **between** services. Some products (Kong among them) offer both.
 
 ---
 

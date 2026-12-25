@@ -43,7 +43,7 @@ flowchart TB
   CP -.-> XB
 ```
 
-The apps talk plain HTTP to `localhost`; their proxies do the rest.
+The apps talk plain HTTP to `localhost`; their proxies do the rest. In the terms of [part 23](/blog/infra-kubernetes-networking), a mesh is mainly about **east-west** traffic (service to service), while the Ingress or API gateway handles **north-south** (in and out of the cluster).
 
 ---
 
