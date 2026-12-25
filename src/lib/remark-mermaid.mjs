@@ -2,6 +2,7 @@
 // diagrams ships no JavaScript for them. Each diagram is drawn twice, once per
 // theme; global.css shows the one that matches `data-theme`.
 import mermaid from 'mermaid'
+import logos from './logos.json' with { type: 'json' }
 
 const THEMES = { light: 'default', dark: 'dark' }
 
@@ -13,6 +14,27 @@ const COMPACT = {
 }
 
 let count = 0
+
+// Mermaid accepts `A@{ icon: "si:docker", form: "square", label: "Docker" }` but its
+// headless renderer leaves the square empty. Draw the logo (from simple-icons, CC0;
+// only the ones in logos.json) into that square ourselves, on a white tile so
+// brand colours stay readable in both themes.
+const ICON_NODE = /([\w-]+)@\{\s*icon:\s*"si:([a-z0-9]+)"/g
+
+export function addLogos(svg, source) {
+  for (const [, id, slug] of source.matchAll(ICON_NODE)) {
+    const logo = logos[slug]
+    if (!logo) throw new Error(`No logo "${slug}" in src/lib/logos.json`)
+    const node = new RegExp(`(<g class="node[^"]*" data-id="${id}"[^>]*>)<rect x="([-\\d.]+)" y="([-\\d.]+)" width="([\\d.]+)" height="([\\d.]+)" fill="[^"]*"`)
+    const m = svg.match(node)
+    if (!m) throw new Error(`Logo node "${id}" needs form: "square"`)
+    const [x, y, w, h] = m.slice(2).map(Number)
+    const pad = w * 0.18
+    const icon = `<svg x="${x + pad}" y="${y + pad}" width="${w - 2 * pad}" height="${h - 2 * pad}" viewBox="0 0 24 24" role="img" aria-label="${logo.title}"><path fill="#${logo.hex}" d="${logo.path}"/></svg>`
+    svg = svg.replace(node, (all) => all.replace(/fill="[^"]*"$/, 'fill="#ffffff"')).replace(new RegExp(`(<g class="node[^"]*" data-id="${id}"[^>]*><rect [^>]*/>)`), `$1${icon}`)
+  }
+  return svg
+}
 
 export default function remarkMermaid() {
   return async (tree) => {
@@ -29,7 +51,8 @@ export default function remarkMermaid() {
       for (const [name, theme] of Object.entries(THEMES)) {
         mermaid.initialize({ theme, ...COMPACT })
         // A broken diagram should fail the build, not ship as an error picture.
-        const { svg } = await mermaid.render(`${id}-${name}`, node.value)
+        const rendered = await mermaid.render(`${id}-${name}`, node.value)
+        const svg = addLogos(rendered.svg, node.value)
         // How wide it would like to be; on a phone global.css scrolls instead of shrinking.
         const width = Math.round(svg.match(/viewBox="\S+ \S+ ([\d.]+)/)?.[1] ?? 0)
         drawn.push(`<div class="diagram-${name}" style="--width: ${width}px">${svg}</div>`)
