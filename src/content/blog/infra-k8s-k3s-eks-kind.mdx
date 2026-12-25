@@ -1,0 +1,202 @@
+---
+title: "k8s, k3s, EKS, kind, minikube: Which Kubernetes Is Which"
+excerpt: "They're all the same Kubernetes API, packaged differently: by who runs the control plane, how heavy it is, and where it's meant to live. A real comparison of k3s and kind on one laptop, and a table for every flavour you'll meet."
+publishedAt: 2026-12-26T02:26:00Z
+readingTime: 5
+tags: ["infrastructure", "devops", "learning", "kubernetes", "aws"]
+series: infra
+level: Kubernetes
+---
+
+k8s, k3s, k0s, EKS, GKE, AKS, kind, minikube, k3d, MicroK8s, OpenShift, Rancher. It sounds like a dozen different technologies. It's mostly one.
+
+**The short version:** **k8s** is just short for **Kubernetes** (k, 8 letters, s). Every flavour runs the **same Kubernetes API**: the same YAML, the same `kubectl`, the same objects. They differ in three ways: **who runs the control plane** (you, or a cloud: **EKS**, **GKE**, **AKS**), **how it's packaged** (separate components, or **k3s**'s single small program), and **where it's meant to live** (a data center, a cheap VPS or a Raspberry Pi, or your laptop for testing: **kind**, **minikube**, **k3d**). On one laptop, k3s became Ready in 9 seconds using 383 MB, against 809 MB for kind's control-plane node. Choose by the job: a cloud's managed Kubernetes for production on that cloud, k3s for small servers and edge devices, kind for tests and CI.
+
+---
+
+## Same API, different packaging
+
+```mermaid
+flowchart TB
+  API["The Kubernetes API<br/>Pods, Deployments, Services…<br/>kubectl, Helm, your YAML"]
+  API --- U["Upstream Kubernetes<br/>(kubeadm)"]
+  API --- K3["k3s / k0s"]
+  API --- M["EKS / GKE / AKS"]
+  API --- L["kind / minikube / k3d"]
+  API --- O["OpenShift"]
+```
+
+Each flavour passes the official **conformance tests**, which check that the API behaves as specified. That's why YAML written for kind runs on EKS: same objects, same meaning. What differs is everything *around* the API: who installs and upgrades it, which add-ons come with it, how heavy it is.
+
+---
+
+## The flavours
+
+| Name | What it is | Control plane run by | Typical place |
+|---|---|---|---|
+| **Kubernetes (k8s)** with **kubeadm** | the upstream project, installed component by component | you | your own servers, learning the hard way |
+| **EKS** (AWS), **GKE** (Google), **AKS** (Azure) | managed Kubernetes | the cloud | production on that cloud |
+| **k3s** | a certified, lightweight distribution in one binary | you | small VPSs, edge devices, Raspberry Pi, homelabs, CI |
+| **k0s** | similar idea to k3s, another vendor | you | same |
+| **kind** | Kubernetes **in Docker**: each node is a container | you, locally | tests, CI, learning (this series) |
+| **minikube** | a local single-node cluster, in a VM or container | you, locally | learning, local development |
+| **k3d** | k3s in Docker, like kind for k3s | you, locally | fast local clusters |
+| **MicroK8s** | Canonical's snap-packaged Kubernetes | you | Ubuntu machines |
+| **OpenShift** | Red Hat's platform built on Kubernetes, with much more included | you or Red Hat | enterprises |
+| **Rancher** | not a Kubernetes, a **manager** for many clusters | | companies with many clusters |
+
+---
+
+## k3s: Kubernetes in one program
+
+Upstream Kubernetes is several programs: API server, controller manager, scheduler, etcd, kubelet, kube-proxy, plus containerd. **k3s** compiles all of them into **one binary** and makes choices to keep it small:
+
+- **SQLite** instead of etcd for single-server setups (etcd is available for several servers);
+- containerd, a CNI (flannel), CoreDNS, an Ingress controller (Traefik), a load balancer and local storage **built in**;
+- old and cloud-specific code removed.
+
+The lab starts k3s in a container next to the kind cluster:
+
+```text
+$ k3s: from docker run to a Ready node: 9 s
+$ docker exec k3s-lab kubectl get nodes
+NAME           STATUS   VERSION
+90479eec192e   Ready    v1.34.1+k3s1
+```
+
+Inside the k3s node, the whole control plane is one process:
+
+```text
+$ docker exec k3s-lab ps -o pid,rss,args
+PID   RSS  COMMAND
+    1 123m /bin/k3s init
+   67 358m {exe} k3s server
+  106 129m containerd
+```
+
+Inside kind's control-plane node, the same jobs are separate programs:
+
+```text
+$ docker exec lab-control-plane ps
+    PID   RSS COMMAND
+    126 55096 containerd
+    557 90828 kube-controller
+    580 436616 kube-apiserver
+    640 74700 etcd
+    738 68844 kubelet
+    944 22116 kube-proxy
+   2613 57092 kube-scheduler
+```
+
+And the memory each node container used:
+
+```text
+$ docker stats (memory)
+  k3s-lab             383.1MiB
+  lab-control-plane   808.9MiB
+  lab-worker          140.9MiB
+```
+
+(The comparison isn't perfectly fair: the kind control plane was also hosting the lab's other Pods, and k3s was started with its bundled Traefik and metrics-server turned off. The difference is still real, and it's why k3s exists.)
+
+```mermaid
+flowchart LR
+  subgraph K8S["Upstream (kind node)"]
+    a1["kube-apiserver"]
+    a2["kube-controller-manager"]
+    a3["kube-scheduler"]
+    a4["etcd"]
+    a5["kubelet"]
+    a6["kube-proxy"]
+  end
+  subgraph K3S["k3s node"]
+    b1["k3s server<br/>(all of them, one binary,<br/>SQLite instead of etcd)"]
+  end
+  K8S ~~~ K3S
+```
+
+That's why k3s runs on a 1 GB VPS or a Raspberry Pi, and why it's popular for small self-hosted setups: a single command installs a real, certified Kubernetes.
+
+---
+
+## EKS: the managed one
+
+EKS ([part 18](/blog/infra-ec2-ecs-fargate-lambda-eks)) is upstream Kubernetes with the control plane run by AWS ([part 25](/blog/infra-control-plane)), plus AWS integrations:
+
+```mermaid
+flowchart TB
+  subgraph AWS["Run by AWS (you never see these machines)"]
+    CP["API server, etcd, scheduler,<br/>controllers, across 3 zones"]
+  end
+  subgraph You["In your VPC, run by you (or Auto Mode)"]
+    N1["Node: EC2 instance<br/>kubelet, VPC CNI, kube-proxy"]
+    N2["Node"]
+  end
+  CP <--> N1
+  CP <--> N2
+  IAM["IAM: who can use kubectl,<br/>which Pods get which AWS role"] -.-> CP
+  LBC["AWS Load Balancer Controller:<br/>Ingress → ALB, Service → NLB"] -.-> N1
+  EBS["EBS CSI driver:<br/>PVC → EBS volume"] -.-> N1
+```
+
+The AWS-specific parts you'll meet:
+
+- **VPC CNI**: Pods get real VPC IP addresses ([part 23](/blog/infra-kubernetes-networking)).
+- **IAM authentication**: `kubectl` logs in with your AWS identity.
+- **Pod Identity / IRSA**: a Pod gets an IAM role, so your code can call AWS without keys ([part 19](/blog/infra-managed-services)).
+- **AWS Load Balancer Controller**: an Ingress becomes an ALB; a `LoadBalancer` Service becomes an NLB.
+- **EBS CSI driver**: a PVC becomes an EBS volume ([part 24](/blog/infra-config-secrets-storage)).
+- **Nodes**: managed node groups, Karpenter, Fargate, or **Auto Mode** where AWS manages nodes too.
+
+The same pattern holds for GKE and AKS: upstream Kubernetes, managed brain, cloud integrations for networking, identity, load balancers and disks.
+
+---
+
+## Which one, when
+
+```mermaid
+flowchart TB
+  Q{"What's it for?"} -->|"production on a cloud"| M["That cloud's managed<br/>Kubernetes: EKS / GKE / AKS"]
+  Q -->|"production on your own servers"| Q2{"How big?"}
+  Q2 -->|"a few small machines,<br/>edge, homelab"| K3["k3s (or k0s)"]
+  Q2 -->|"large, with a platform team"| UP["kubeadm, or a distribution<br/>like OpenShift / RKE2"]
+  Q -->|"tests, CI, learning"| L["kind, or k3d"]
+  Q -->|"local development"| L2["kind, minikube, or the one<br/>built into Docker Desktop / OrbStack"]
+```
+
+And the thing that makes all of this easier: because the API is the same, you can **learn and test on kind**, then deploy to **EKS** with the same manifests. The differences you'll meet are at the edges: the Ingress controller, the StorageClass names, how identities work.
+
+---
+
+## Words that sound alike
+
+- **kubectl**: the command-line client. Works with every flavour.
+- **kubeadm**: a tool to **install** upstream Kubernetes on your own machines.
+- **kubelet**: the agent on each node.
+- **kubeconfig**: the file that says which cluster `kubectl` talks to, and as whom. `KUBECONFIG` picks the file.
+- **Rancher** vs **k3s**: both from the same company; Rancher manages clusters, k3s is a cluster.
+
+---
+
+## Try it yourself
+
+The lab, `k8s/26/run.sh`, starts k3s in Docker and compares it with kind. Or try k3d, which wraps it nicely:
+
+```bash
+docker run -d --name k3s --privileged rancher/k3s:latest server
+docker exec k3s kubectl get nodes          # wait ~10 s
+docker exec k3s ps                         # one k3s process
+docker rm -f k3s
+```
+
+---
+
+## Remember
+
+- **k8s = Kubernetes.** Every flavour runs the **same API**; your YAML moves between them.
+- They differ by **who runs the control plane**, **how it's packaged**, and **where it lives**.
+- **EKS/GKE/AKS**: managed brain + cloud integrations (CNI, IAM, load balancers, disks).
+- **k3s**: the whole thing in one small binary; 9 s to Ready, half the memory of kind's control plane here.
+- **kind**: Kubernetes in Docker, for tests and learning.
+
+Next: packaging apps for Kubernetes, and deploying them from Git. [Helm and GitOps](/blog/infra-helm-and-gitops).

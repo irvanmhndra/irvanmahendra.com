@@ -1,0 +1,289 @@
+---
+title: "Pods, Deployments and Services: The Three Objects You Use Every Day"
+excerpt: "A Pod runs containers, a Deployment keeps the right number of the right version, a Service gives them one stable name. Labels tie them together. Applied, scaled, updated and rolled back on a real cluster, with the YAML explained line by line."
+publishedAt: 2026-12-26T02:22:00Z
+readingTime: 7
+tags: ["infrastructure", "devops", "learning", "kubernetes"]
+series: infra
+level: Kubernetes
+---
+
+Most Kubernetes YAML at work is some combination of three objects. Learn them well and you can read most of what your team writes, and debug most of what goes wrong.
+
+**The short version:** a **Pod** is the smallest thing Kubernetes runs: one or more containers that share an IP address and live and die together. You almost never create Pods yourself. A **Deployment** says *"keep N Pods from this template running"*; it does it through a **ReplicaSet** per version, and updates by creating a new ReplicaSet and shrinking the old one (a **rolling update**), which also makes **rollback** one command. A **Service** gives a changing set of Pods **one stable name and IP**, and spreads connections across them. They're connected by **labels** and **selectors**, not by names: the Deployment stamps `app: app` on its Pods, and the Service sends traffic to whatever has that label right now.
+
+---
+
+## The YAML, line by line
+
+Here's the lab's `app.yaml`, the series' app on Kubernetes:
+
+```yaml
+apiVersion: apps/v1          # which API group and version this object belongs to
+kind: Deployment             # what kind of object
+metadata:
+  name: app                  # its name
+spec:                        # the desired state
+  replicas: 3                # how many Pods
+  selector:
+    matchLabels: { app: app }      # "my Pods are the ones labelled app=app"
+  template:                  # the Pod to make copies of
+    metadata:
+      labels: { app: app }         # stamp this label on each Pod
+    spec:
+      containers:
+        - name: app
+          image: infra-app:v1
+          env:
+            - { name: VERSION, value: v1 }
+          ports:
+            - containerPort: 8080
+          readinessProbe:          # "only send me traffic when /readyz says OK"
+            httpGet: { path: /readyz, port: 8080 }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }   # what the scheduler reserves
+            limits: { memory: 128Mi }              # the cgroup limit (part 12)
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: app
+spec:
+  selector: { app: app }     # send traffic to Pods with this label
+  ports:
+    - port: 80               # the Service's port
+      targetPort: 8080       # the container's port
+```
+
+Every Kubernetes object has the same four top-level parts: **apiVersion**, **kind**, **metadata** (name, labels) and **spec** (what you want). The cluster adds a fifth, **status** (what's actually happening), which you can see with `kubectl get … -o yaml`.
+
+---
+
+## Pod: containers that live together
+
+```mermaid
+flowchart TB
+  subgraph Pod["Pod app-8768fd4d8-cr6x8 (IP 10.244.1.2)"]
+    C1["container: app<br/>listens on 8080"]
+    C2["(optional) sidecar container<br/>e.g. a log shipper"]
+    V[("shared volumes")]
+    C1 --- V
+    C2 --- V
+  end
+```
+
+A Pod is one or more containers that:
+
+- share **one IP address** and one network namespace (they can talk over `localhost`);
+- can share volumes;
+- are **scheduled together** onto one node, and **die together**.
+
+Most Pods have one container. A second one, a **sidecar**, helps the main one: ships logs, proxies traffic ([part 32](/blog/infra-service-mesh)). **Init containers** run to completion before the main container starts, for setup like waiting for a database or running a migration.
+
+Pods are **disposable**. When one dies, it isn't repaired; a new one with a **new name and new IP** replaces it. That's why you never point anything at a Pod's IP, and why you never create bare Pods for real work: nothing would replace them.
+
+---
+
+## Deployment: the right number of the right version
+
+The lab applies the file:
+
+```text
+$ kubectl apply -f app.yaml
+deployment.apps/app created
+service/app created
+
+$ kubectl get deploy,rs,pods -o wide
+NAME   READY   UP-TO-DATE   AVAILABLE
+app    3/3     3            3
+
+NAME            DESIRED   CURRENT   READY
+app-8768fd4d8   3         3         3
+
+NAME                  READY   STATUS    IP           NODE
+app-8768fd4d8-bwnxj   1/1     Running   10.244.3.3   lab-worker
+app-8768fd4d8-cr6x8   1/1     Running   10.244.1.2   lab-worker2
+app-8768fd4d8-j9sg6   1/1     Running   10.244.3.2   lab-worker
+```
+
+Three levels, and the names show how they're related:
+
+```mermaid
+flowchart TB
+  D["Deployment 'app'<br/>replicas: 3, template: v1"] -->|"owns"| RS["ReplicaSet 'app-8768fd4d8'<br/>(one per version of the template)"]
+  RS -->|"owns"| P1["Pod app-8768fd4d8-bwnxj"]
+  RS --> P2["Pod app-8768fd4d8-cr6x8"]
+  RS --> P3["Pod app-8768fd4d8-j9sg6"]
+```
+
+- The **ReplicaSet** has one job: keep exactly N Pods matching its template. It's the loop that replaced the deleted Pod in [part 21](/blog/infra-why-kubernetes).
+- The **Deployment** manages ReplicaSets: one per version of the Pod template. The odd part of the names (`8768fd4d8`) is a hash of the template.
+
+The scheduler spread the Pods over both workers. Scaling is a change of one number:
+
+```text
+$ kubectl scale deploy/app --replicas=5
+NAME                  STATUS    NODE
+app-8768fd4d8-57cln   Running   lab-worker
+app-8768fd4d8-cr6x8   Running   lab-worker2
+app-8768fd4d8-h5d9h   Running   lab-worker2
+app-8768fd4d8-j9sg6   Running   lab-worker
+app-8768fd4d8-vmm2n   Running   lab-worker2
+```
+
+### A new version: rolling update
+
+Change the template (new image `v2`, `VERSION=v2`) and apply again:
+
+```text
+$ (image infra-app:v2, VERSION v2) kubectl apply -f -
+deployment.apps/app configured
+deployment "app" successfully rolled out
+NAME             DESIRED   CURRENT   READY
+app-84d5489988   3         3         3
+app-8768fd4d8    0         0         0
+hello from app-84d5489988-k54jw, version v2
+hello from app-84d5489988-g9kgh, version v2
+hello from app-84d5489988-qmjgp, version v2
+```
+
+A new template means a new hash, so a **new ReplicaSet** (`84d5489988`). The Deployment grew the new one and shrank the old one step by step, never dropping below the number of ready Pods it's allowed to:
+
+```mermaid
+sequenceDiagram
+  participant D as Deployment
+  participant Old as ReplicaSet v1
+  participant New as ReplicaSet v2
+  D->>New: scale to 1
+  Note over New: Pod starts, readiness probe passes
+  D->>Old: scale to 2
+  D->>New: scale to 2
+  Note over New: ready
+  D->>Old: scale to 1
+  D->>New: scale to 3
+  Note over New: ready
+  D->>Old: scale to 0 (kept, empty, for rollback)
+```
+
+The old ReplicaSet stays, with 0 Pods. That's your way back:
+
+```text
+$ kubectl rollout history deploy/app
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+
+$ kubectl rollout undo deploy/app
+deployment "app" successfully rolled out
+hello from app-8768fd4d8-zqnrb, version v1
+```
+
+Back on `8768fd4d8`, the v1 ReplicaSet, in seconds. The **readiness probe** matters here: the Deployment only continues when new Pods report ready. A broken version that never becomes ready stops the rollout halfway, with the old Pods still serving. [Part 29](/blog/infra-scaling-and-deploys) tunes this for zero downtime.
+
+---
+
+## Service: one name for changing Pods
+
+Pods come and go with new IPs. Clients need something stable. That's a **Service**:
+
+```text
+$ kubectl get svc app
+NAME   TYPE        CLUSTER-IP      PORT(S)
+app    ClusterIP   10.96.222.146   80/TCP
+
+$ kubectl get endpointslices -l kubernetes.io/service-name=app
+NAME        ENDPOINTS
+app-2vhdb   10.244.1.2,10.244.3.2,10.244.3.3
+```
+
+The Service has a fixed virtual IP (**ClusterIP**) and a DNS name, `app`. Kubernetes keeps a list of the current, **ready** Pods behind it (the **EndpointSlice**). From another Pod:
+
+```text
+$ kubectl run client --image=busybox; then wget http://app, four times
+hello from app-8768fd4d8-cr6x8, version v1
+hello from app-8768fd4d8-bwnxj, version v1
+hello from app-8768fd4d8-j9sg6, version v1
+hello from app-8768fd4d8-bwnxj, version v1
+```
+
+Spread across the Pods. *How* a virtual IP that no machine owns ends up at a Pod is the next part, and it's a nice trick.
+
+### Labels and selectors
+
+Here's the part that confuses people at first: the Service doesn't point at the Deployment. It points at a **label**:
+
+```mermaid
+flowchart LR
+  S["Service 'app'<br/>selector: app=app"] -.->|"matches"| P1["Pod<br/>labels: app=app"]
+  S -.-> P2["Pod<br/>labels: app=app"]
+  S -.-> P3["Pod<br/>labels: app=app"]
+  S -. "no match" .-> P4["Pod<br/>labels: app=worker"]
+  D["Deployment 'app'"] -->|"creates Pods with<br/>labels app=app"| P1
+```
+
+Any Pod with `app=app`, created by anything, gets traffic. That's flexible, and it's also the classic bug: **a typo in a label or selector**, and the Service has **no endpoints**, so every request fails. `kubectl get endpointslices` is the first check ([part 31](/blog/infra-debugging-production)).
+
+### Service types
+
+| Type | Reachable from | Use |
+|---|---|---|
+| **ClusterIP** (default) | inside the cluster only | service to service |
+| **NodePort** | every node's IP on a high port (30000–32767) | simple outside access, labs |
+| **LoadBalancer** | a cloud load balancer the cluster creates for you | on EKS: an NLB in front of the Service |
+| **ExternalName** | a DNS alias to something outside | pointing at a managed database's name |
+
+---
+
+## A few more you'll meet
+
+- **Namespace**: a folder for objects. `kube-system` holds the cluster's own parts; teams often get one each, or one per environment. Names only have to be unique inside a namespace.
+- **Job**: run Pods until a task completes successfully (a migration, a report).
+- **CronJob**: a Job on a schedule (`"0 2 * * *"`: 2 a.m. daily).
+- **DaemonSet**: one Pod on **every** node (log collectors, kube-proxy itself).
+- **StatefulSet**: like a Deployment, but each Pod has a stable name (`db-0`, `db-1`) and its own disk. For databases and similar ([part 24](/blog/infra-config-secrets-storage)).
+
+---
+
+## kubectl, the ten commands
+
+```bash
+kubectl apply -f app.yaml                 # make the cluster match the file
+kubectl get pods -o wide                  # list, with node and IP
+kubectl describe pod <name>               # details and recent events: start here when stuck
+kubectl logs <pod> [-f] [--previous]      # logs; --previous = the crashed container before this one
+kubectl exec -it <pod> -- sh              # a shell inside
+kubectl rollout status deploy/app         # wait for a rollout
+kubectl rollout undo deploy/app           # back to the previous version
+kubectl scale deploy/app --replicas=5
+kubectl port-forward svc/app 8080:80      # reach a Service from your laptop
+kubectl delete -f app.yaml
+```
+
+And before any of them: `kubectl config current-context`.
+
+---
+
+## Try it yourself
+
+The lab is `k8s/21-22/run.sh` in the series repository; it needs a kind cluster. By hand, save the YAML above (with `image: nginx` and port 80 if you don't have the app image) and:
+
+```bash
+kubectl apply -f app.yaml
+kubectl get deploy,rs,pods
+kubectl delete pod <one>          # watch it come back
+kubectl set image deploy/app app=nginx:alpine && kubectl rollout status deploy/app
+kubectl rollout undo deploy/app
+```
+
+---
+
+## Remember
+
+- **Pod**: containers sharing an IP, scheduled and dying together. Disposable; never point at its IP.
+- **Deployment** → **ReplicaSet** per version → Pods. Rolling update = new ReplicaSet up, old down. Undo = switch back.
+- **Service**: stable name + virtual IP + list of **ready** Pods.
+- **Labels and selectors** connect everything. Wrong label = no endpoints.
+- `kubectl describe` and `kubectl logs` first, when anything is stuck.
+
+Next: how that virtual IP actually reaches a Pod, and how traffic comes in from outside. [Kubernetes networking](/blog/infra-kubernetes-networking).

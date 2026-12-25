@@ -1,0 +1,247 @@
+---
+title: "Helm and GitOps: Packaging Apps and Deploying Them From Git"
+excerpt: "Copying YAML for every environment doesn't scale. Helm turns manifests into templates with values, installs them as versioned releases, and rolls back in one command. GitOps puts the desired state in Git and lets an agent in the cluster apply it. A real chart, installed, upgraded and rolled back."
+publishedAt: 2026-12-26T02:27:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "kubernetes", "helm", "gitops"]
+series: infra
+level: Kubernetes
+---
+
+You have the app's Deployment and Service. Now you need them in staging and production with different replica counts, images and settings. And you want to install Postgres, an Ingress controller and cert-manager, each of which is hundreds of lines of YAML written by someone else.
+
+Copying and editing YAML by hand stops working quickly. Two tools fix two halves of the problem.
+
+**The short version:** **Helm** is Kubernetes' package manager. A **chart** is a folder of YAML **templates** plus a `values.yaml` with defaults; `helm install` renders the templates with your values and applies them as a **release**, with a numbered **revision** for every upgrade and `helm rollback` to go back. Most third-party software (ingress controllers, databases, monitoring) is installed from public charts. **GitOps** is a way of deploying: the desired state of the cluster lives in a **Git repository**, and an agent **inside the cluster** (Argo CD or Flux) keeps the cluster matching it. Deploying means merging a pull request; rolling back means reverting a commit; and nothing outside the cluster needs production credentials.
+
+---
+
+## The problem Helm solves
+
+```mermaid
+flowchart LR
+  subgraph Before["Without Helm"]
+    Y1["deployment-staging.yaml"]
+    Y2["deployment-prod.yaml"]
+    Y3["service-staging.yaml"]
+    Y4["service-prod.yaml"]
+  end
+  subgraph After["With Helm"]
+    T["chart/templates/<br/>deployment.yaml, service.yaml"]
+    V1["values-staging.yaml<br/>replicas: 1"]
+    V2["values-prod.yaml<br/>replicas: 5"]
+  end
+  Before ~~~ After
+```
+
+Copies drift apart: someone fixes a probe in staging and forgets production. With a chart, there's **one** template and small files of differences.
+
+---
+
+## A chart
+
+The lab packages the series' app:
+
+```text
+chart/
+  Chart.yaml          # name, version
+  values.yaml         # defaults anyone can override
+  templates/
+    deployment.yaml   # the Deployment and Service, with placeholders
+```
+
+`values.yaml`:
+
+```yaml
+replicas: 2
+image:
+  repository: infra-app
+  tag: v1
+version: v1
+resources:
+  requests: { cpu: 50m, memory: 32Mi }
+  limits: { memory: 128Mi }
+```
+
+The template (part of it). `{{ … }}` are placeholders, filled from values and the release:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicas }}
+  template:
+    spec:
+      containers:
+        - name: app
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          env:
+            - { name: VERSION, value: {{ .Values.version | quote }} }
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+```
+
+`helm template` shows the result without installing anything:
+
+```text
+$ helm template shop chart --set replicas=3 | grep -E "replicas|image"
+  replicas: 3
+          image: "infra-app:v1"
+```
+
+```mermaid
+flowchart LR
+  T["templates/*.yaml"] --> R["helm: render"]
+  V["values.yaml<br/>+ -f values-prod.yaml<br/>+ --set replicas=3"] --> R
+  R --> M["plain Kubernetes YAML"]
+  M --> K["applied to the cluster<br/>as release 'shop', revision N"]
+```
+
+Values are layered: the chart's defaults, then your files (`-f values-prod.yaml`), then `--set` on the command line, last one wins.
+
+---
+
+## Releases, upgrades, rollbacks
+
+```text
+$ helm install shop chart
+STATUS: deployed
+REVISION: 1
+
+$ helm upgrade shop chart --set image.tag=v2 --set version=v2 --set replicas=3
+STATUS: deployed
+REVISION: 2
+hello from shop-6586655c44-8xsrm, version v2
+
+$ helm history shop
+REVISION  STATUS      CHART          DESCRIPTION
+1         superseded  lab-app-0.1.0  Install
+2         deployed    lab-app-0.1.0  Upgrade
+
+$ helm rollback shop 1
+Rollback was a success! Happy Helming!
+hello from shop-69fb547996-8hrmq, version v1
+```
+
+Where does Helm keep that history? In the cluster itself, as Secrets:
+
+```text
+$ kubectl get secret -l owner=helm
+NAME                         TYPE
+sh.helm.release.v1.shop.v1   helm.sh/release.v1
+sh.helm.release.v1.shop.v2   helm.sh/release.v1
+sh.helm.release.v1.shop.v3   helm.sh/release.v1
+```
+
+Notice revision **3**: a rollback doesn't delete history, it creates a new revision with the old content. You can always see what happened.
+
+Difference from `kubectl rollout undo` ([part 22](/blog/infra-pods-deployments-services)): that undoes **one Deployment**. `helm rollback` restores **everything in the release**: Deployment, Service, ConfigMaps, Ingress, together.
+
+---
+
+## Installing other people's software
+
+This is where Helm earns its place. The lab installed its Ingress controller in [part 23](/blog/infra-kubernetes-networking) with:
+
+```bash
+helm repo add traefik https://traefik.github.io/charts
+helm upgrade --install traefik traefik/traefik -n traefik --create-namespace \
+  --set service.spec.type=NodePort --set ports.web.nodePort=30080
+```
+
+One command, a few values, and a few hundred lines of correct YAML were applied. The same for cert-manager, Prometheus, Postgres operators, Argo CD. (And the lab's first attempt failed with *"additional properties 'type' not allowed"*: the chart's values had moved to `service.spec.type` in a newer version. Charts validate values against a schema. Read `helm show values <chart>` before guessing.)
+
+A few cautions:
+
+- **pin chart versions** (`--version 43.4.0`), or an upgrade can bring surprises;
+- read what a chart creates (`helm template`) before installing it in production;
+- Helm's templating is powerful and easy to overdo. Simple charts are kinder to the next person.
+
+An alternative, built into kubectl, is **Kustomize**: no templates, just a base YAML and small *patches* per environment (`kubectl apply -k overlays/prod`). Many teams use Helm for third-party software and Kustomize or plain YAML for their own.
+
+---
+
+## GitOps: Git as the source of truth
+
+So far, *someone* runs `helm upgrade` or `kubectl apply`: a person or a CI job with credentials to the cluster. **GitOps** turns that around.
+
+```mermaid
+flowchart LR
+  Dev["Developer"] -->|"pull request:<br/>image tag v2"| G["Config repository<br/>(desired state)"]
+  CI["App CI"] -->|"build image,<br/>open PR with new tag"| G
+  subgraph Cluster
+    A["Argo CD / Flux<br/>(agent in the cluster)"]
+    W["Workloads"]
+  end
+  A -->|"watch"| G
+  A -->|"apply the difference"| W
+  A -->|"report: synced / drifted"| UI["Dashboard"]
+```
+
+1. The cluster's desired state (YAML, Helm values, Kustomize overlays) lives in a Git repository.
+2. An agent **inside** the cluster watches that repository.
+3. When the repository changes, the agent applies the difference.
+4. When the cluster changes by hand (**drift**), the agent notices, shows it, and can undo it.
+
+That's the [desired-state loop from part 21](/blog/infra-why-kubernetes), one level up: Git is the desired state, the cluster is the reality, and the agent is the controller.
+
+What you gain:
+
+| | Push from CI (`helm upgrade` in a pipeline) | GitOps (pull) |
+|---|---|---|
+| who needs cluster credentials | the CI system | only the agent, inside the cluster |
+| what's running? | look at the cluster | look at Git |
+| how to deploy | run the pipeline | merge a pull request |
+| how to roll back | re-run an old pipeline | `git revert` |
+| drift | unnoticed | detected, optionally reverted |
+| audit trail | CI logs | Git history |
+
+The two big tools are **Argo CD** (with a dashboard showing each app as *Synced* or *OutOfSync*) and **Flux**. A typical flow: the app's CI builds and pushes an image tagged with the commit ([part 15](/blog/infra-ci-cd)), then updates the tag in the config repository, automatically for staging and by pull request for production.
+
+(The lab doesn't install Argo CD; it's a sizeable installation. The behaviour you'd see is the drift repair you watched Terraform do in [part 20](/blog/infra-terraform) and the ReplicaSet do in [part 21](/blog/infra-why-kubernetes).)
+
+---
+
+## Operators: controllers for your own things
+
+The last idea of this stage. Kubernetes lets you add **your own object types** (CustomResourceDefinitions) and **your own controllers** for them. Together, that's an **operator**:
+
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster              # not a built-in kind: added by the CloudNativePG operator
+metadata:
+  name: shop-db
+spec:
+  instances: 3
+  storage: { size: 20Gi }
+  backup: { … }
+```
+
+You declare *"a Postgres cluster with 3 instances and backups"*, and the operator's controller creates the StatefulSet, Services, replication, failover and backups, and keeps them right. Argo CD, cert-manager and Prometheus are all operators too. Same loop, new nouns.
+
+---
+
+## Try it yourself
+
+The lab, `k8s/27/run.sh`, renders, installs, upgrades and rolls back the chart. To make your own:
+
+```bash
+helm create mychart            # a full example chart to read
+helm template test ./mychart   # see what it renders
+helm install test ./mychart && helm list && helm history test
+helm uninstall test
+```
+
+---
+
+## Remember
+
+- **Helm chart** = templates + `values.yaml`. **Release** = an installed chart, with **revisions**.
+- `helm upgrade` makes a revision; `helm rollback` restores the **whole release**; history lives in Secrets.
+- Install third-party software from charts; **pin versions**; read `helm show values`.
+- **GitOps**: desired state in Git, an agent in the cluster applies it and catches drift. Deploy = merge; roll back = revert.
+- **Operators** = custom object types + their own controllers.
+
+That's the Kubernetes stage. The last stage is about living with it in production: [observability: logs, metrics and traces](/blog/infra-observability).

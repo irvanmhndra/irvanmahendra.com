@@ -1,0 +1,204 @@
+---
+title: "Why Kubernetes Exists: The Problem Before the Tool"
+excerpt: "Kubernetes is a machine for one idea: you write down what should be running, and loops keep reality matching it, forever. The problems that idea solves, the parts of a cluster in one picture, and when you shouldn't use it."
+publishedAt: 2026-12-26T02:21:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "kubernetes"]
+series: infra
+level: Kubernetes
+---
+
+Kubernetes has a reputation: powerful, everywhere, and baffling. People learn its commands by copying them, and its YAML by copying it, and never quite see why it's built the way it is.
+
+So before any YAML, let's look at the problem. If you understand the problem, every part of Kubernetes will look like an obvious answer to it.
+
+**The short version:** once you run many containers on many machines, you need something to decide **where** each container runs, **restart** or move it when it or its machine dies, give each group of copies **one stable address**, **roll out** new versions without downtime, and **scale** the number of copies. Kubernetes does all of that around one idea: **desired state**. You declare *"3 copies of this image, reachable as `app`"* and store it in the cluster. **Controllers** — small loops — compare that with reality, again and again, and fix any difference. A cluster has a **control plane** (the API server, etcd for storage, the scheduler, the controllers) and **nodes** (machines that run your containers, each with a **kubelet**). Everything else in Kubernetes is that idea applied to more things.
+
+---
+
+## From one machine to many
+
+Look back at what we've built:
+
+```mermaid
+flowchart LR
+  A["Part 11<br/>a server by hand"] --> B["Part 14<br/>Compose: one machine,<br/>restarts, names"] --> C["Many machines,<br/>many services:<br/>???"]
+```
+
+Compose solved a lot on **one** machine. But a real product grows:
+
+- 15 services, each with 2 to 20 copies;
+- 10 machines, of different sizes;
+- deploys several times a day;
+- machines that fail, get replaced and get upgraded.
+
+Now somebody has to answer, continuously:
+
+| Question | By hand, you'd… |
+|---|---|
+| Which machine has room for this container? | keep a spreadsheet |
+| A machine died: what was on it, and where does it go now? | wake up |
+| Copies move between machines: how do clients find them? | update the proxy config |
+| New version: how do I replace 20 copies without downtime? | write a careful script |
+| Traffic doubled: who starts more copies, where? | watch graphs |
+| Is what's running still what we intended? | hope |
+
+That job is called **orchestration**. ECS does it ([part 18](/blog/infra-ec2-ecs-fargate-lambda-eks)), and so does Kubernetes. Kubernetes came out of Google's experience running containers at huge scale, became open source in 2014, and is now run by every cloud and on bare metal.
+
+---
+
+## The big idea: desired state
+
+Here's the most important thing in this whole stage. Most tools you've used are **imperative**: you give commands.
+
+> start a container. start another. stop that one.
+
+Kubernetes is **declarative**, like Terraform ([part 20](/blog/infra-terraform)): you describe **what should be true**.
+
+> there should be 3 copies of `infra-app:v1`, labelled `app`, each with 128 MB of memory at most.
+
+You hand that description to the cluster, and it stays there. Then, forever, **control loops** do this:
+
+```mermaid
+flowchart LR
+  O["Observe:<br/>what's running now?"] --> D["Diff:<br/>compare with<br/>desired state"]
+  D --> A["Act:<br/>start, stop,<br/>move, update"]
+  A --> O
+```
+
+The lab shows it. After declaring 3 copies, it deletes one by hand:
+
+```text
+# delete one pod: the ReplicaSet makes a new one
+$ kubectl delete pod/app-8768fd4d8-bwnxj
+pod "app-8768fd4d8-bwnxj" deleted
+NAME                  READY   STATUS    AGE
+app-8768fd4d8-cr6x8   1/1     Running   11s
+app-8768fd4d8-j9sg6   1/1     Running   11s
+app-8768fd4d8-vmm2n   1/1     Running   1s
+```
+
+One second later, a new copy (`vmm2n`, age 1 s) exists. Nobody told Kubernetes to start it. A loop noticed *"desired 3, actual 2"* and fixed it.
+
+This changes how you think:
+
+- You don't *start* containers. You change the description, and the cluster moves towards it.
+- Failures aren't special. A dead machine is just another difference between desired and actual, fixed by the same loops.
+- You can always ask *"what should be running?"*: it's written down, in the cluster and, ideally, in Git.
+
+When something in Kubernetes seems strange, ask: **which loop is trying to make which description true?**
+
+---
+
+## A cluster in one picture
+
+```mermaid
+flowchart TB
+  U["You: kubectl apply -f app.yaml"] --> API
+  subgraph CP["Control plane (the brain)"]
+    API["API server<br/>the only front door"]
+    ETCD[("etcd<br/>desired + current state")]
+    SCH["Scheduler<br/>picks a node per Pod"]
+    CM["Controller manager<br/>the loops"]
+    API <--> ETCD
+    SCH <--> API
+    CM <--> API
+  end
+  API <--> K1
+  API <--> K2
+  subgraph N1["Node 1"]
+    K1["kubelet + kube-proxy"] --> P1["Pods"]
+  end
+  subgraph N2["Node 2"]
+    K2["kubelet + kube-proxy"] --> P2["Pods"]
+  end
+```
+
+**The control plane** decides; it usually runs on separate machines (on EKS, AWS runs it for you):
+
+- **API server**: everything goes through it: `kubectl`, the other parts, your CI. It checks who you are and whether you're allowed.
+- **etcd**: a small, reliable database that stores every object: what should exist and what does.
+- **scheduler**: when a new Pod has no node yet, picks one with room.
+- **controller manager**: runs the loops.
+
+**Nodes** do the work; they're normal Linux machines (EC2 instances, VMs, or containers in our lab):
+
+- **kubelet**: an agent that asks the API server *"which Pods should run on me?"* and makes it so, using containerd ([part 12](/blog/infra-containers-from-scratch)).
+- **kube-proxy**: sets up the networking that makes Services work ([part 23](/blog/infra-kubernetes-networking)).
+
+Notice that nobody talks to each other directly: everyone reads and writes through the API server. [Part 25](/blog/infra-control-plane) opens this up and breaks pieces of it on purpose.
+
+---
+
+## The lab cluster
+
+The rest of this stage uses a real cluster on a laptop, made with **kind** (Kubernetes in Docker): each "node" is a Docker container running a kubelet. One control plane and two workers:
+
+```text
+NAME                STATUS   ROLES           VERSION
+lab-control-plane   Ready    control-plane   v1.37.0
+lab-worker          Ready    <none>          v1.37.0
+lab-worker2         Ready    <none>          v1.37.0
+```
+
+It's the same Kubernetes as EKS or GKE, just small. And it has its own config file, so it can't be confused with a real cluster ([the safety rule from the introduction](/blog/infra-roadmap)).
+
+---
+
+## Objects you'll meet, by the question they answer
+
+Kubernetes has many object types. They're easier to remember by what they answer:
+
+| Question | Object | Part |
+|---|---|---|
+| What runs together? | **Pod** | [22](/blog/infra-pods-deployments-services) |
+| How many copies, which version, how to update? | **Deployment** (with ReplicaSets) | 22 |
+| How do others find the copies? | **Service** | 22, [23](/blog/infra-kubernetes-networking) |
+| How does traffic come in from outside? | **Ingress** / Gateway | 23 |
+| Where's the config, where are the secrets? | **ConfigMap**, **Secret** | [24](/blog/infra-config-secrets-storage) |
+| Where do files live that outlive a Pod? | **PersistentVolumeClaim** | 24 |
+| How do I run a database with stable names? | **StatefulSet** | 24 |
+| One copy on every node? | **DaemonSet** | 25 |
+| A task that finishes? On a schedule? | **Job**, **CronJob** | 22 |
+| How do I group and separate things? | **Namespace** | 22 |
+| Who may do what? | **RBAC** roles | [30](/blog/infra-security) |
+
+---
+
+## When not to use Kubernetes
+
+Kubernetes is a platform for building platforms. It pays off with many services, several teams, or a need to run the same way everywhere. It costs real effort: version upgrades every few months, networking, security settings, and add-ons for ingress, certificates, metrics and logs.
+
+For a small team with a few services, a simpler option is often better:
+
+- a VPS with [Compose](/blog/infra-docker-compose);
+- [ECS on Fargate](/blog/infra-ec2-ecs-fargate-lambda-eks), or Cloud Run;
+- a PaaS.
+
+Learning Kubernetes is still worth it: you'll meet it at work, and its ideas (desired state, reconciliation, labels, health probes) show up everywhere now.
+
+---
+
+## Try it yourself
+
+```bash
+kind create cluster --name lab --kubeconfig ./lab.kubeconfig
+export KUBECONFIG=$PWD/lab.kubeconfig
+kubectl get nodes
+kubectl create deployment hello --image=nginx --replicas=3
+kubectl get pods -w          # in another terminal: kubectl delete pod <one of them>
+```
+
+Watch a deleted Pod get replaced. That's the whole idea, live.
+
+---
+
+## Remember
+
+- Orchestration = deciding where containers run, keeping them alive, finding them, updating and scaling them.
+- Kubernetes is **declarative**: you store **desired state**; **control loops** make reality match, forever.
+- **Control plane**: API server, etcd, scheduler, controllers. **Nodes**: kubelet, kube-proxy, your Pods.
+- Everything goes through the **API server**.
+- Not always the right tool. Always worth understanding.
+
+Next: the three objects you'll use every day. [Pods, Deployments and Services](/blog/infra-pods-deployments-services).

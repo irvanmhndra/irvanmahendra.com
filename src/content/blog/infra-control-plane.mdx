@@ -1,0 +1,210 @@
+---
+title: "Inside the Control Plane: API Server, etcd, Scheduler and Controllers"
+excerpt: "What really happens between kubectl apply and a running container: objects in etcd, a chain of controllers each doing one small job, the scheduler picking a node, the kubelet doing the work. Then we stop the scheduler on a real cluster and watch Pods wait."
+publishedAt: 2026-12-26T02:25:00Z
+readingTime: 6
+tags: ["infrastructure", "devops", "learning", "kubernetes"]
+series: infra
+level: Kubernetes
+---
+
+When you type `kubectl apply -f app.yaml`, a few seconds later three containers are running on two machines. In between, a surprising number of separate programs each did one small thing, without ever talking to each other directly.
+
+Understanding that chain is what turns Kubernetes from a black box into something you can reason about. When a Pod is stuck, you'll know **which link** to look at.
+
+**The short version:** the **API server** is the only door: it authenticates, checks permissions, validates, and stores objects in **etcd**, a small, consistent key-value database. Everything else **watches** the API server for changes. The **controller manager** runs many controllers, each owning one kind of object: the Deployment controller creates ReplicaSets, the ReplicaSet controller creates Pods. The **scheduler** sees Pods with no node and assigns one. The **kubelet** on that node sees a Pod assigned to it and starts its containers. Nobody calls anyone: they all **read and write objects** through the API server. Stop one part, and only its link in the chain stops. The rest keeps working.
+
+---
+
+## The chain behind one apply
+
+```mermaid
+sequenceDiagram
+  participant U as kubectl
+  participant API as API server
+  participant E as etcd
+  participant DC as Deployment controller
+  participant RC as ReplicaSet controller
+  participant S as Scheduler
+  participant K as kubelet (node)
+  U->>API: create Deployment demo
+  API->>E: store it
+  DC-->>API: (watching) new Deployment!
+  DC->>API: create ReplicaSet demo-xxxx
+  RC-->>API: (watching) ReplicaSet wants 1 Pod, has 0
+  RC->>API: create Pod demo-xxxx-yyyyy (no node yet)
+  S-->>API: (watching) Pod without a node!
+  S->>API: bind Pod to lab-worker
+  K-->>API: (watching) a Pod for me!
+  K->>K: containerd: pull image, start container
+  K->>API: status: Running, Ready
+```
+
+The lab creates a Deployment called `demo` and prints the **events** the parts left behind. Here they are, sorted into the chain's order (they all happened within the same second, so the cluster's own sorting by timestamp can't order them):
+
+```text
+deployment-controller  Deployment/demo    ScalingReplicaSet  Scaled up replica set demo-… from 0 to 1
+replicaset-controller  ReplicaSet/demo-…  SuccessfulCreate   Created pod: demo-…
+default-scheduler      Pod/demo-…         Scheduled          Successfully assigned default/demo-… to lab-worker
+kubelet                Pod/demo-…         Pulled             image infra-app:v1 already on the node
+kubelet                Pod/demo-…         Created            Container created
+kubelet                Pod/demo-…         Started            Container started
+```
+
+Four different programs, six steps, each visible. `kubectl describe pod` shows the same events at its bottom, and that's why it's the first command to run when a Pod is stuck: the last event tells you which link stopped.
+
+---
+
+## The parts
+
+The control plane of the lab cluster, running as Pods in `kube-system`:
+
+```text
+$ kubectl get pods -n kube-system -o wide
+NAME                                       STATUS   NODE
+coredns-559f6c778d-xxxxx                   Running  lab-control-plane
+etcd-lab-control-plane                     Running  lab-control-plane
+kindnet-xxxxx                              Running  lab-worker
+kube-apiserver-lab-control-plane           Running  lab-control-plane
+kube-controller-manager-lab-control-plane  Running  lab-control-plane
+kube-proxy-xxxxx                           Running  lab-worker
+kube-scheduler-lab-control-plane           Running  lab-control-plane
+```
+
+(`kindnet` and `kube-proxy` run on every node; one of each is shown.)
+
+### API server: the only door
+
+```mermaid
+flowchart TB
+  R["Request: create Pod"] --> A["Authentication<br/>who are you?<br/>(certificate, token, IAM)"]
+  A --> Z["Authorization<br/>may you? (RBAC)"]
+  Z --> AD["Admission<br/>defaults, policies,<br/>may change or reject"]
+  AD --> V["Validation<br/>is the object correct?"]
+  V --> E[("etcd")]
+```
+
+Every request, from you, from controllers, from kubelets, passes these checks. It also offers **watch**: *"tell me whenever a Pod changes"*. That's how every other part learns about changes without polling.
+
+On EKS, the API server is the endpoint in your kubeconfig, and authentication goes through AWS IAM.
+
+### etcd: the memory
+
+etcd is a key-value database designed to never disagree with itself, even if machines fail: it uses a consensus algorithm (**Raft**) across 3 or 5 copies, and a write counts only when a majority has it. Every object lives under a key. Inside the lab's etcd:
+
+```text
+$ etcdctl get /registry --prefix --keys-only | grep app
+/registry/deployments/default/app
+/registry/endpointslices/default/app-29thx
+/registry/ingress/default/app
+/registry/pods/default/app-8768fd4d8-kfz4h
+/registry/pods/default/app-8768fd4d8-tzdk5
+/registry/pods/default/app-8768fd4d8-zqnrb
+/registry/replicasets/default/app-84d5489988
+/registry/replicasets/default/app-8768fd4d8
+```
+
+Everything from the last parts is there: the Deployment, both ReplicaSets (the empty one kept for rollback), the Pods, the Service's endpoints, the Ingress rule. **etcd is the cluster.** Lose it without a backup, and the cluster forgets everything, even though the containers keep running for a while. That's one big reason to let a provider run the control plane.
+
+### Controller manager: the loops
+
+One program running dozens of controllers. Each watches one kind of object and makes reality match it:
+
+| Controller | Watches | Makes sure |
+|---|---|---|
+| Deployment | Deployments | the right ReplicaSets exist, scaled for a rollout |
+| ReplicaSet | ReplicaSets | the right number of Pods exist |
+| Node | Nodes | dead nodes are noticed; their Pods get replaced elsewhere |
+| Job | Jobs | Pods run until the task succeeds |
+| EndpointSlice | Services, Pods | each Service lists its ready Pods |
+
+Each one is small, does one job, and never calls another. The Deployment controller doesn't create Pods; it creates a ReplicaSet and trusts the ReplicaSet controller to do the rest. That's what makes Kubernetes easy to extend: you can add your own controllers for your own object types (**operators**, [part 27](/blog/infra-helm-and-gitops)).
+
+### Scheduler: where should this Pod run?
+
+For each Pod without a node, the scheduler:
+
+```mermaid
+flowchart TB
+  P["Pod: needs 50m CPU, 32Mi"] --> F["1. Filter: which nodes CAN run it?<br/>enough unreserved resources,<br/>right zone for its disk, taints,<br/>node selectors"]
+  F --> SC["2. Score: which is BEST?<br/>spread copies apart,<br/>balance usage, prefer where<br/>the image already is"]
+  SC --> B["3. Bind: write the node name<br/>into the Pod"]
+```
+
+When no node passes the filter, the Pod stays **Pending** with an event like *"0/3 nodes are available: 3 Insufficient memory"*. That message is the scheduler explaining itself.
+
+### kubelet: the hands
+
+On every node, the kubelet watches for Pods bound to it, asks containerd to start them, runs their probes, restarts crashed containers, and reports status back. The control plane never starts a container itself; only kubelets do.
+
+---
+
+## Breaking it on purpose
+
+On kind, the control plane parts are **static Pods**: the kubelet on the control plane node starts them from files in `/etc/kubernetes/manifests`. Move a file away, and the kubelet stops that part. The lab removes the **scheduler**, then asks for two more Pods:
+
+```text
+# stop the scheduler
+$ kubectl scale deploy/demo --replicas=3; kubectl get pods -l app=demo
+NAME          STATUS   NODE
+demo-…-h87vx  Pending  <none>
+demo-…-lx282  Running  lab-worker
+demo-…-v649c  Pending  <none>
+```
+
+The Deployment controller and ReplicaSet controller did their jobs: the two new Pods **exist**. But nobody assigned them a node. They wait, `Pending`, `<none>`. The existing Pod keeps running; nothing else noticed.
+
+Put the scheduler back:
+
+```text
+# put it back
+NAME          STATUS   NODE
+demo-…-h87vx  Running  lab-worker2
+demo-…-lx282  Running  lab-worker
+demo-…-v649c  Running  lab-worker2
+```
+
+Within seconds, the waiting Pods were scheduled and started.
+
+```mermaid
+flowchart LR
+  A["Deployment ✓"] --> B["ReplicaSet ✓"] --> C["Pods created ✓"] --> D["Scheduler ✗<br/>Pods wait: Pending"] -.-> E["kubelet<br/>(nothing to do)"]
+```
+
+That's the design paying off: each part does one job, and a broken part stops only its own link. Running Pods keep serving traffic even if the **whole** control plane goes down for a while; you just can't change anything until it's back.
+
+---
+
+## What this means on EKS
+
+On EKS (and GKE, AKS), AWS runs the API server, etcd, scheduler and controller manager on machines you never see, across three zones, with backups. You see only the API endpoint. Your nodes run kubelet and kube-proxy, plus add-ons (the VPC CNI, CoreDNS). So:
+
+- you'll never SSH into an etcd node; when you see `Pending`, it's still the scheduler talking, through events;
+- the control plane has a version, and AWS supports each version for a limited time: **cluster upgrades** every year or so are your job (control plane first, then nodes, then add-ons);
+- the API server is reachable over the internet by default, protected by IAM; many teams restrict it to private access or allowed IPs.
+
+---
+
+## Try it yourself
+
+The lab, `k8s/25/run.sh`, runs on a kind cluster (don't try moving manifests on a real one). The commands that work everywhere:
+
+```bash
+kubectl get pods -n kube-system
+kubectl get events --sort-by=.metadata.creationTimestamp | tail -20
+kubectl describe pod <stuck pod>        # read the Events at the bottom
+kubectl get --raw /readyz?verbose        # the API server's own health checks
+```
+
+---
+
+## Remember
+
+- **API server**: the only door; authn, authz, admission, validation; offers **watch**.
+- **etcd**: stores every object; the cluster's memory. Back it up, or let a provider run it.
+- **Controllers**: small loops, one object kind each; Deployment → ReplicaSet → Pods.
+- **Scheduler**: filter, score, bind. *Pending* + its event message = scheduler's explanation.
+- **kubelet**: starts containers on its node, runs probes, reports status.
+- Nobody calls anyone: all coordination is objects through the API server. One broken part stops one link.
+
+Next: all the Kubernetes flavours, side by side. [k8s, k3s, EKS, kind, and friends](/blog/infra-k8s-k3s-eks-kind).
