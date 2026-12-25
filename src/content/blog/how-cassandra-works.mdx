@@ -1,0 +1,391 @@
+---
+title: "How Cassandra Works: No Leader, and a Table for Every Question"
+excerpt: "I deleted 100 rows, and every one of them came back. Cassandra has no leader, takes writes on any server, and lets the newest timestamp win. I measured what that gives you, and what it costs: lost updates, a clock that blocks all later writes, and a queue that stops working after 100,000 jobs."
+publishedAt: 2026-12-27T05:00:00Z
+readingTime: 11
+tags: ["databases", "cassandra", "distributed-systems", "data-modeling"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+I had three Cassandra servers, each with a copy of the same 100 rows. One of them was switched off. I deleted all 100 rows, the other two confirmed it, and a query returned nothing.
+
+Then the third server came back, and I asked again.
+
+**100 rows.** All of them were back, on all three servers.
+
+I had changed two settings to make that happen quickly, and we'll get to them. But it can happen in real life too, and it's how the design works, not a bug. It happens because Cassandra has no server that knows the truth. There are only copies, and a rule for which one is newer.
+
+**The short version:** in Cassandra, all servers are equal. Any of them can take a write, so there's no failover to wait for, and more servers mean more capacity. When copies differ, the value with the newest timestamp wins, for each column separately. A delete is a value too, and has to be kept until everybody has it. Data is laid out so that one query reads one place, which means that you design tables from your queries, often one table for each. It's great at a huge number of simple writes and reads. It's bad at questions you didn't plan for, at queues, and at anything of the kind "read, decide, write".
+
+I wrote the rule for merging versions as a small program in Go, and checked it against a real server. The code samples are simplified from it, with a tab per language, and all four versions agree on 300 random cases. The measurements are from Cassandra 5.0, three servers on my laptop.
+
+This is part 10 of a series on databases. My article on a [key-value store](/blog/designing-a-key-value-store) builds the machinery of such a system from scratch: the ring, the quorums, the repairs. This one is about what it means for you when you use it.
+
+---
+
+## Nobody is in charge
+
+With [a primary and followers](/blog/replication-and-failover), all writes go through one server. If it dies, somebody has to notice, and choose a new one. In Cassandra, there's nothing to choose.
+
+```mermaid
+flowchart LR
+  C["Client"] --> N["Any server:<br/>coordinator for<br/>this request"]
+  N --> A["Copy 1"]
+  N --> B["Copy 2"]
+  N --> D["Copy 3"]
+```
+
+The key of a row, hashed, says which servers have it, three of them in the usual setup. Whichever server you happen to ask passes the request on to them. *You* decide how many have to answer, for each query:
+
+| Level | One server down | Two servers down | Writes per second |
+|---|---|---|---|
+| `ONE` | works | works | 45,000 |
+| `QUORUM`, 2 of 3 | works | fails | 22,000 |
+| `ALL` | **fails** | fails | 21,000 |
+
+(All three servers share my laptop here, so take the speed as a comparison only.)
+
+`QUORUM` for both writing and reading is the usual choice. Two of three have the write, two of three are asked, so at least one of them knows. To see the difference, I made one server miss 1,000 updates and then read through it. At `ONE`, 176 of 500 answers were **old**. At `QUORUM`, none.
+
+Normally, the other servers keep a note for the one that's away, and hand it over later. I had turned that off for the test. The notes are only kept for three hours, though, so a longer absence looks just like mine.
+
+---
+
+## One question, one table
+
+This is the biggest change if you're used to SQL. Here are the messages of a chat:
+
+```sql
+CREATE TABLE messages (
+  channel int,
+  id      bigint,
+  author  int,
+  body    text,
+  PRIMARY KEY (channel, id)
+) WITH CLUSTERING ORDER BY (id DESC);
+```
+
+The primary key has two parts with very different jobs. The first, `channel`, is the **partition key**. It decides which servers have the row, and all rows with the same one are stored together. The second, `id`, is the order inside.
+
+```mermaid
+flowchart TB
+  subgraph P1["Partition: channel 7, on servers 1, 2, 3"]
+    direction LR
+    A1["id 902"] --- A2["id 877"] --- A3["id 850"] --- A4["…"]
+  end
+  subgraph P2["Partition: channel 8, on servers 2, 4, 5"]
+    direction LR
+    B1["id 911"] --- B2["id 640"] --- B3["…"]
+  end
+  P1 ~~~ P2
+```
+
+"The newest 50 of channel 7" means: go to the right server, read 50 rows in a row. With a million messages, it took **0.5 ms**, and it would take about the same with a billion.
+
+Now, all messages by one author:
+
+```text
+Cannot execute this query as it might involve data filtering and thus
+may have unpredictable performance.
+```
+
+It refuses. The author's messages are spread over all partitions, on all servers. You can insist, with `ALLOW FILTERING`, and it reads everything. That took 354 ms for 20 rows, on a small table. The way out is a second table with the same messages, whose partition key is the author. That took **0.45 ms**.
+
+Yes, that means writing everything twice. Space and writes are cheap here, and searching isn't. There are secondary indexes, and they've become much better, but a query without the partition key still has to ask many servers. They're a help on the side, not a replacement.
+
+So you begin with a list of the questions your application asks, and make a table for each. If a new question comes up in a year, you need a new table, and a job that fills it. That's the price, and it's a good reason to be sure that you need Cassandra.
+
+**Watch the size of a partition.** A channel that lives for ten years only ever grows, on the same three servers. The usual fix is to put time into the key, `PRIMARY KEY ((channel, month), id)`, so that each month is its own partition. Common advice is to stay under about 100 MB.
+
+---
+
+## The newest wins
+
+A write in Cassandra doesn't look at what's there. It goes into a log and into memory, and that's all. Later, memory is written to a file that never changes, as in any [LSM tree](/blog/b-trees-and-lsm-trees). An `UPDATE` is just another write, and so is an `INSERT` of a key that already exists.
+
+So several versions of a row exist: in several files on one server, and on several servers. Reading means merging them. Each **cell**, one column of one row, has the time it was written, and the newest counts:
+
+<CodeTabs>
+
+```go
+// Cell is one column's value. Deleted makes it a tombstone.
+type Cell struct {
+	Value   string
+	At      int64 // when it was written, in microseconds
+	Deleted bool
+}
+
+type Row map[string]Cell
+
+// wins says which of two versions of a cell counts.
+func wins(a, b Cell) bool {
+	if a.At != b.At {
+		return a.At > b.At
+	}
+	// The same time: any rule will do, if every server has the same one.
+	if a.Deleted != b.Deleted {
+		return a.Deleted
+	}
+	return a.Value > b.Value
+}
+
+// Merge combines what several files or servers know about a row.
+func Merge(versions ...Row) Row {
+	merged := Row{}
+	for _, row := range versions {
+		for column, cell := range row {
+			old, exists := merged[column]
+			if !exists || wins(cell, old) {
+				merged[column] = cell
+			}
+		}
+	}
+	return merged
+}
+```
+
+```ts
+/** One column's value. `deleted` makes it a tombstone. */
+interface Cell {
+  value: string;
+  at: number; // when it was written, in microseconds
+  deleted: boolean;
+}
+
+type Row = Map<string, Cell>;
+
+/** Which of two versions of a cell counts? */
+function wins(a: Cell, b: Cell): boolean {
+  if (a.at !== b.at) return a.at > b.at;
+  // The same time: any rule will do, if every server has the same one.
+  if (a.deleted !== b.deleted) return a.deleted;
+  return a.value > b.value;
+}
+
+/** Combines what several files or servers know about a row. */
+function merge(...versions: Row[]): Row {
+  const merged: Row = new Map();
+  for (const row of versions) {
+    for (const [column, cell] of row) {
+      const old = merged.get(column);
+      if (!old || wins(cell, old)) merged.set(column, cell);
+    }
+  }
+  return merged;
+}
+```
+
+```rust
+/// One column's value. `deleted` makes it a tombstone.
+///
+/// The order of the fields is the rule for which version counts: the later
+/// time, then a delete, then the greater value. For the same time, any
+/// rule will do, if every server has the same one.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Cell {
+    at: i64, // when it was written, in microseconds
+    deleted: bool,
+    value: String,
+}
+
+type Row = HashMap<String, Cell>;
+
+/// Combines what several files or servers know about a row.
+fn merge(versions: &[Row]) -> Row {
+    let mut merged = Row::new();
+    for (column, cell) in versions.iter().flatten() {
+        match merged.get(column) {
+            Some(old) if old >= cell => {}
+            _ => {
+                merged.insert(column.clone(), cell.clone());
+            }
+        }
+    }
+    merged
+}
+```
+
+```ruby
+# One column's value. `deleted` makes it a tombstone, and `at` is when it
+# was written, in microseconds.
+Cell = Data.define(:value, :at, :deleted) do
+  # Which version counts: the later time, then a delete, then the greater
+  # value. For the same time, any rule will do, if every server has the
+  # same one.
+  def rank = [ at, deleted ? 1 : 0, value ]
+end
+
+# Combines what several files or servers know about a row. A row is a hash
+# of column => cell.
+def merge(*versions)
+  versions.reduce({}) do |merged, row|
+    merged.merge(row) { |_, a, b| (a.rank <=> b.rank) > 0 ? a : b }
+  end
+end
+```
+
+</CodeTabs>
+
+It's a small function with a very useful property. The order doesn't matter, and neither does merging the same thing twice. Whatever arrives late, twice, or in the wrong order, all servers end up with the same row. That's what makes it possible to do without a leader.
+
+It's also per column. One client changed a user's name, another one the email. Both changes survived. In a database that [stores the whole document](/blog/how-mongodb-works), writing it back would have lost one.
+
+---
+
+## What the rule doesn't know
+
+"The newest wins" isn't the same as "the right one wins".
+
+**Two clients, one value.** Sixteen clients added one to a number, 1,600 times in all. Each read it, added one, and wrote it back, at `QUORUM`. The result was **136**. Every write was accepted. Most were simply overwritten by another one, a moment later.
+
+**A wrong clock.** The times come from computers, and computers can be wrong. I wrote a value with a time one hour ahead, as a server with a bad clock would. Then I updated the row: no error. I deleted it: no error. The old value was still there. For the next hour, *every* change to it is confirmed and has no effect. Keep the clocks in sync, on the machines that run the application as well, because many drivers set the time there.
+
+If you need to be sure, there are two ways:
+
+| 1,600 additions by 16 clients | Result | Time |
+|---|---|---|
+| read, add, write | 136 | 0.8 s |
+| a `counter` column, `n = n + 1` | 1,600 | 0.4 s |
+| `UPDATE … IF n = 41` | **1,622** | 4.9 s |
+
+The last one is a *lightweight transaction*. The servers first agree, with a protocol called Paxos, that the condition holds, and then write. It's Cassandra's version of "only if nobody was faster". One alone took 1.4 ms, compared to 0.33 ms for a plain update.
+
+But 1,622? With 16 clients fighting over one row, 85 of the tries ended in a timeout. My program treated that as "it didn't work" and tried again. For 22 of them, it *had* worked. **A timeout isn't a no. It's "I don't know".** That's true for every database, but here you'll see it more often. After a timeout, read first and then decide, or write something that can be written twice without harm.
+
+---
+
+## Deleting is writing
+
+If the newest version wins, a delete can't just remove something. A server that missed it would still have the old value, and nothing newer would contradict it. So a delete writes a **tombstone**: "nothing here, as of 14:03".
+
+Those have to be read, too. A classic mistake is to build a queue on this: add jobs at the end, take the first one, delete it. I looked for the next job, with more and more finished ones in front of it:
+
+| Finished jobs before it | Finding the next one |
+|---|---|
+| 0 | 0.5 ms |
+| 1,000 | 1.3 ms |
+| 10,000 | 12.5 ms |
+| 99,000 | 76 ms |
+| 101,000 | **error: too many tombstones** |
+
+The queue has one job in it, and it stops working. Cassandra gives up at 100,000 to protect itself. The same happens in less obvious places: rows that expire (an expired value becomes a tombstone), or writing `null` into columns you don't need.
+
+So when may a tombstone go? When all servers have seen the delete. No server knows that. So there's a waiting period instead, `gc_grace_seconds`, 10 days by default. After that, the next compaction removes it:
+
+<CodeTabs>
+
+```go
+// Purge forgets deletes that are older than the grace period. It's safe
+// only if every server has seen them by now.
+func Purge(row Row, now, grace int64) Row {
+	kept := Row{}
+	for column, cell := range row {
+		if !cell.Deleted || cell.At >= now-grace {
+			kept[column] = cell
+		}
+	}
+	return kept
+}
+```
+
+```ts
+/**
+ * Forgets deletes that are older than the grace period. It's safe only if
+ * every server has seen them by now.
+ */
+function purge(row: Row, now: number, grace: number): Row {
+  return new Map(
+    [...row].filter(([, cell]) => !cell.deleted || cell.at >= now - grace),
+  );
+}
+```
+
+```rust
+/// Forgets deletes that are older than the grace period. It's safe only if
+/// every server has seen them by now.
+fn purge(mut row: Row, now: i64, grace: i64) -> Row {
+    row.retain(|_, cell| !cell.deleted || cell.at >= now - grace);
+    row
+}
+```
+
+```ruby
+# Forgets deletes that are older than the grace period. It's safe only if
+# every server has seen them by now.
+def purge(row, now, grace)
+  row.reject { |_, cell| cell.deleted && cell.at < now - grace }
+end
+```
+
+</CodeTabs>
+
+And now the 100 rows from the beginning make sense:
+
+```mermaid
+sequenceDiagram
+  participant AB as Servers 1 and 2
+  participant C as Server 3
+  Note over AB,C: all have the row
+  Note over C: switched off
+  AB->>AB: delete: tombstone
+  AB->>AB: grace period over: tombstone gone
+  Note over C: back, still has the row
+  AB->>C: what do you have?
+  C-->>AB: this row
+  Note over AB,C: nobody contradicts it:<br/>the row is back
+```
+
+I had set the period to 0 to avoid waiting for ten days, and turned off the notes for absent servers, as if it had been away for longer than three hours. With the default period, in the same test, nothing came back.
+
+The lesson for real life: a server that has been away for longer than the grace period must not simply come back. Wipe it, and let it copy the data from the others. And run `nodetool repair` regularly, more often than every ten days. It compares the copies and makes them equal, so that every server gets every tombstone in time. Many people learn about it from the first row that returns.
+
+---
+
+## How safe is a write?
+
+By default, the log is synced to disk every **ten seconds**, not on each write. Coming from the article on [write-ahead logs](/blog/write-ahead-log), that sounds alarming. The idea is that a write is on two or three servers, and they won't all lose power within the same ten seconds.
+
+That holds if they're in different racks, or better, different data centres. If all three run on one machine in a cupboard, it doesn't. You can turn on a sync per write, and pay for it.
+
+Several data centres are where this design is at its best, by the way. Each has its copies, takes writes itself, and passes them on. With `LOCAL_QUORUM`, a client waits only for the servers close by.
+
+---
+
+## When is it a good choice?
+
+| It fits | It doesn't |
+|---|---|
+| more writes than one server can take | everything fits on one server |
+| known questions, each by a key: messages, events, sensor data, activity feeds | new questions every week, reports |
+| it must accept writes, always, in several regions | stock, balances, bookings |
+| data that expires in whole blocks of time | queues, and rows that are deleted all the time |
+
+And the honest one: somebody has to run it. Repairs, compactions, adding servers, watching partitions. For most products, a single Postgres with a replica goes much further than people think. Cassandra is for the day when you *know* that it won't be enough.
+
+---
+
+## Common questions
+
+**Are there joins?** No. You do them when writing, by storing what belongs together in one table.
+
+**Are there transactions?** Changes within one partition can be sent as a batch and take effect together. A `LOGGED BATCH` over several partitions will be finished at some point, but others can see it half done. Transactions over many partitions are being built for a later version.
+
+**What's the difference to ScyllaDB?** It's a rewrite of the same design in C++, and speaks the same language. What this article says about modelling, timestamps and tombstones holds there as well.
+
+**How do I delete old data, then?** Give the rows an expiry when you write them, and use the time window compaction. Then a whole file expires at once and is thrown away, and nobody has to read through the tombstones.
+
+**Can I use it as a cache?** You can, but it's built for keeping data. For a cache, [Redis](/blog/how-redis-works) is simpler and faster.
+
+---
+
+## Looking back
+
+Most databases protect you from other people's writes. Cassandra doesn't try to. It accepts what you send and promises one thing: in the end, all copies will be the same. Whether that's what you *meant* is your business.
+
+What you get for that is remarkable. There's no leader to lose. A server can disappear in the middle of the day, and nobody notices.
+
+What you give up is the comfort of asking anything at any time. The questions have to be known beforehand, a number can't be changed safely without extra work, and even "delete" becomes something that you have to think about. If your data is a stream of facts that happened, that's an easy trade. If it's a balance, it isn't.
+
+Next in the series: ClickHouse, which turns the table on its side.
