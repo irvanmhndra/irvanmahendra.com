@@ -11,6 +11,11 @@ export const SERIES = {
     description:
       'How databases work inside, built small and measured: storage engines, the write-ahead log, MVCC, the query planner, replication, and then Postgres, MongoDB, Redis, Elasticsearch, Cassandra and ClickHouse one by one.',
   },
+  dsa: {
+    title: 'Data Structures & Algorithms',
+    description:
+      'The classic patterns for beginners, one family per part: each solved in four languages, every step traced from a real run, and the fast version measured against the obvious one.',
+  },
 } as const
 
 export type SeriesKey = keyof typeof SERIES
