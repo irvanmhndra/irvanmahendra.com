@@ -2,7 +2,7 @@
 title: "NAT, Firewalls, Proxies and Load Balancers: The Boxes in the Middle"
 excerpt: "Between a user and your app sit machines that rewrite addresses, drop packets, and spread traffic. Built for real with containers: a router doing NAT, a firewall that rejects versus one that drops, and nginx balancing three copies of an app when one dies."
 publishedAt: 2026-12-26T02:09:00Z
-readingTime: 7
+readingTime: 8
 tags: ["infrastructure", "devops", "learning", "networking"]
 series: infra
 level: Networking
@@ -40,6 +40,8 @@ Requests come **in** through the firewall and load balancer. When the app calls 
 From [part 5](/blog/infra-ip-addresses-and-subnets): private addresses like `10.x` never travel on the internet. So how does a machine at `10.20.1.5` download anything?
 
 A router in between **rewrites** the source address on the way out, and remembers it did, so it can rewrite the reply on the way back.
+
+![NAT as the front desk of an office: letters from private rooms leave with the desk’s address, the desk notes the sender in a notebook, and a stranger asking for a private room is refused](/blog/infra/nat-front-desk.svg)
 
 The lab builds exactly that: a client on a private network `10.20.1.0/24`, a server on another network `10.20.2.0/24`, and a router container on both. The server records the address each connection comes from:
 
@@ -144,7 +146,11 @@ A reverse proxy is the natural place to do things once, for every app behind it:
 
 ## Load balancers
 
-A **load balancer** is a reverse proxy with several copies of the app behind it. The lab puts nginx in front of three tiny web servers, each answering with its own name:
+A **load balancer** is a reverse proxy with several copies of the app behind it.
+
+![A load balancer as the host at a restaurant door: requests queue at the host, who sends them in turn to the open counters app1 and app3 and skips app2, which is closed](/blog/infra/load-balancer-host.svg)
+
+The lab puts nginx in front of three tiny web servers, each answering with its own name:
 
 ```nginx
 upstream app {

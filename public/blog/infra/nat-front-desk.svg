@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 476" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">NAT is the front desk of an office</title>
+<desc id="d">Private rooms send letters through a front desk, the NAT router. The desk replaces the sender address with its own and notes the pair in a notebook. A stranger who asks for a private room is refused, because the notebook has no entry.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="476" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">NAT is the front desk of an office</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">outgoing letters get the desk’s address, and the desk remembers who sent them</text>
+<rect x="40" y="110" width="330" height="300" rx="8" fill="#e8dcc8" stroke="#1f2937" stroke-width="2.5"/>
+<text x="205" y="138" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">Inside: private rooms</text>
+<rect x="60" y="155" width="150" height="66" rx="6" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="135" y="195" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">room 10.20.1.5</text>
+<rect x="60" y="237" width="150" height="66" rx="6" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="135" y="277" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">room 10.20.1.6</text>
+<rect x="60" y="319" width="150" height="66" rx="6" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="135" y="359" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">room 10.20.1.7</text>
+<g opacity="1"><path d="M423 248 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/><circle cx="440" cy="198" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<rect x="385" y="245" width="140" height="60" rx="4" fill="#a47551" stroke="#1f2937" stroke-width="2"/>
+<text x="455" y="281" font-size="18" font-weight="700" fill="#fff" text-anchor="middle">Front desk</text>
+<text x="455" y="328" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">the NAT router</text>
+<path d="M215 185 C300 185 320 215 392 225" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="238" y="148" width="120" height="30" rx="3" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="298" y="168" font-size="14" font-weight="600" fill="#1f2937" text-anchor="middle">from: 10.20.1.5</text>
+<path d="M485 215 H770" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="545" y="160" width="168" height="34" rx="3" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="629" y="182" font-size="15" font-weight="700" fill="#e76f51" text-anchor="middle">from: 10.20.2.254</text>
+<rect x="780" y="170" width="180" height="90" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="870" y="208" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">Server outside</text>
+<text x="870" y="232" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">sees only the desk</text>
+<rect x="545" y="232" width="205" height="92" rx="4" fill="#fff8e1" stroke="#1f2937" stroke-width="2"/>
+<text x="647" y="256" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">The desk’s notebook</text>
+<text x="647" y="281" font-size="15" font-weight="400" fill="#1f2937" text-anchor="middle">32985 → 10.20.1.5</text>
+<text x="647" y="303" font-size="15" font-weight="400" fill="#1f2937" text-anchor="middle">port 39433</text>
+<g opacity="1"><path d="M853 373 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="870" cy="323" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<path d="M845 355 H545" fill="none" stroke="#e76f51" stroke-width="3" stroke-linecap="round" stroke-dasharray="7 6"/>
+<text x="530" y="365" font-size="26" font-weight="700" fill="#e76f51" text-anchor="middle">✕</text>
+<text x="690" y="378" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">“A parcel for 10.20.1.5?”</text>
+<text x="690" y="399" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">Not in the notebook: refused.</text>
+<text x="870" y="398" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">a stranger</text>
+<text x="500" y="448" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Replies find their way back through the notebook. Nobody outside can start a conversation.</text>
+</svg>

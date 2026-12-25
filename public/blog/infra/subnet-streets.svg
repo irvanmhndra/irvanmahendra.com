@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Subnets are streets, addresses are houses</title>
+<desc id="d">A town stands for the VPC. A public street, 10.0.1.0/24, has a road to the gate and the internet. A private street, 10.0.11.0/24, has houses with the same numbers but no road to the gate.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="520" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Subnets are streets, addresses are houses</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">the first part says which street, the last part says which house</text>
+<rect x="40" y="110" width="920" height="350" rx="10" fill="#e3ead9" stroke="#1f2937" stroke-width="2.5"/>
+<text x="60" y="138" font-size="17" font-weight="700" fill="#1f2937" text-anchor="start">The town: VPC 10.0.0.0/16</text>
+<rect x="290" y="232" width="480" height="38" rx="4" fill="#cbd0d6" stroke="#1f2937" stroke-width="2"/>
+<path d="M305 251 H755" stroke="#fff" stroke-width="3" stroke-dasharray="16 12"/>
+<rect x="320" y="184" width="56" height="40" rx="6" fill="#fff" stroke="#1f2937" stroke-width="2"/><path d="M314 186 L348 160 L382 186 z" fill="#e76f51" stroke="#1f2937" stroke-width="2" stroke-linejoin="round"/><text x="348" y="211" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">.10</text>
+<rect x="470" y="184" width="56" height="40" rx="6" fill="#fff" stroke="#1f2937" stroke-width="2"/><path d="M464 186 L498 160 L532 186 z" fill="#e76f51" stroke="#1f2937" stroke-width="2" stroke-linejoin="round"/><text x="498" y="211" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">.25</text>
+<rect x="620" y="184" width="56" height="40" rx="6" fill="#fff" stroke="#1f2937" stroke-width="2"/><path d="M614 186 L648 160 L682 186 z" fill="#e76f51" stroke="#1f2937" stroke-width="2" stroke-linejoin="round"/><text x="648" y="211" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">.40</text>
+<rect x="62" y="222" width="206" height="56" rx="6" fill="#1f2937" stroke="#1f2937" stroke-width="2"/>
+<text x="165" y="246" font-size="18" font-weight="700" fill="#fff" text-anchor="middle">10.0.1.0/24</text>
+<text x="165" y="267" font-size="15" font-weight="400" fill="#e5e7eb" text-anchor="middle">public street</text>
+<rect x="290" y="380" width="480" height="38" rx="4" fill="#cbd0d6" stroke="#1f2937" stroke-width="2"/>
+<path d="M305 399 H755" stroke="#fff" stroke-width="3" stroke-dasharray="16 12"/>
+<rect x="320" y="332" width="56" height="40" rx="6" fill="#fff" stroke="#1f2937" stroke-width="2"/><path d="M314 334 L348 308 L382 334 z" fill="#457b9d" stroke="#1f2937" stroke-width="2" stroke-linejoin="round"/><text x="348" y="359" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">.10</text>
+<rect x="470" y="332" width="56" height="40" rx="6" fill="#fff" stroke="#1f2937" stroke-width="2"/><path d="M464 334 L498 308 L532 334 z" fill="#457b9d" stroke="#1f2937" stroke-width="2" stroke-linejoin="round"/><text x="498" y="359" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">.25</text>
+<rect x="620" y="332" width="56" height="40" rx="6" fill="#fff" stroke="#1f2937" stroke-width="2"/><path d="M614 334 L648 308 L682 334 z" fill="#457b9d" stroke="#1f2937" stroke-width="2" stroke-linejoin="round"/><text x="648" y="359" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">.40</text>
+<rect x="62" y="370" width="206" height="56" rx="6" fill="#1f2937" stroke="#1f2937" stroke-width="2"/>
+<text x="165" y="394" font-size="18" font-weight="700" fill="#fff" text-anchor="middle">10.0.11.0/24</text>
+<text x="165" y="415" font-size="15" font-weight="400" fill="#e5e7eb" text-anchor="middle">private street</text>
+<rect x="850" y="222" width="34" height="58" rx="6" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<rect x="910" y="222" width="34" height="58" rx="6" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<path d="M775 251 H842" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<text x="897" y="304" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">the gate</text>
+<text x="897" y="325" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">to the internet</text>
+<path d="M775 399 H835" fill="none" stroke="#e76f51" stroke-width="3" stroke-linecap="round" stroke-dasharray="6 6"/>
+<text x="846" y="407" font-size="24" font-weight="700" fill="#e76f51" text-anchor="middle">✕</text>
+<text x="866" y="396" font-size="14" font-weight="700" fill="#1f2937" text-anchor="start">no road</text>
+<text x="866" y="414" font-size="14" font-weight="400" fill="#1f2937" text-anchor="start">to the gate</text>
+<text x="500" y="492" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">10.0.1.25 = street 10.0.1, house 25.  Same street: walk over.  Another street: ask the router.</text>
+</svg>

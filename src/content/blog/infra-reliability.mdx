@@ -168,6 +168,8 @@ flowchart LR
 
 ### 3. Backpressure: say no early
 
+![Two kitchens that do 200 jobs a second: without a limit on the line the newest job waits about 8 seconds, with a full sign 1,554 jobs are turned away and the rest wait at most 250 ms](/blog/infra/backpressure-queue.svg)
+
 Jobs arrive at 1,000 a second for 2 seconds; the worker can do 200 a second:
 
 ```text

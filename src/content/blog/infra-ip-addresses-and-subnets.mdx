@@ -90,6 +90,10 @@ And `0.0.0.0/0` appears in every firewall rule and route table: it means *every 
 
 ## Splitting a network into subnets
 
+Think of a town. The network part of an address is the street, the host part is the house number, and a subnet is one street:
+
+![A town as a VPC: the public street 10.0.1.0/24 has a road to the gate and the internet, while the private street 10.0.11.0/24 has houses with the same numbers but no road to the gate](/blog/infra/subnet-streets.svg)
+
 A cloud VPC is usually a /16, split into /24 subnets:
 
 ```text

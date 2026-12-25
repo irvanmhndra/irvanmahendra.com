@@ -98,6 +98,10 @@ Nobody has the whole tree. Each level only knows who's in charge of the level be
 
 ## Walking the tree, for real
 
+A walk down the tree is a series of questions, each answered with *"ask them"* until somebody knows:
+
+![A resolver asks three desks in turn: the root knows who runs .com, .com knows that Cloudflare looks after example.com, and the name server gives the address 172.66.147.243](/blog/infra/dns-directions.svg)
+
 `dig +trace` asks every level itself, starting at the root. The real output, trimmed to one line per level:
 
 ```text

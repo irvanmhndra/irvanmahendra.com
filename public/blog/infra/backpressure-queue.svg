@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 476" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Backpressure is a “full” sign at the door</title>
+<desc id="d">Two kitchens with the same speed. One lets everybody into an endless line and the newest waits about 8 seconds. The other has a full sign, turns 1,554 away and serves the rest within 250 milliseconds.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="476" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Backpressure is a “full” sign at the door</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">1,000 jobs a second arrive for 2 seconds; the kitchen can do 200 a second</text>
+<rect x="40" y="110" width="445" height="300" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="64" y="142" font-size="19" font-weight="700" fill="#e76f51" text-anchor="start">No limit on the line</text>
+<rect x="64" y="175" width="96" height="72" rx="4" fill="#a47551" stroke="#1f2937" stroke-width="2"/>
+<text x="112" y="207" font-size="17" font-weight="700" fill="#fff" text-anchor="middle">Kitchen</text>
+<text x="112" y="230" font-size="14" font-weight="400" fill="#fff" text-anchor="middle">200 jobs/s</text>
+<rect x="515" y="110" width="445" height="300" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="539" y="142" font-size="19" font-weight="700" fill="#2a9d8f" text-anchor="start">A limit on the line</text>
+<rect x="539" y="175" width="96" height="72" rx="4" fill="#a47551" stroke="#1f2937" stroke-width="2"/>
+<text x="587" y="207" font-size="17" font-weight="700" fill="#fff" text-anchor="middle">Kitchen</text>
+<text x="587" y="230" font-size="14" font-weight="400" fill="#fff" text-anchor="middle">200 jobs/s</text>
+<g opacity="1"><path d="M175 218 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="192" cy="168" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M211 218 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/><circle cx="228" cy="168" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M247 218 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/><circle cx="264" cy="168" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M283 218 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="300" cy="168" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M319 218 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="336" cy="168" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M355 218 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/><circle cx="372" cy="168" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M391 218 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/><circle cx="408" cy="168" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M427 218 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="444" cy="168" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="0.75"><path d="M175 290 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/><circle cx="192" cy="240" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="0.75"><path d="M211 290 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/><circle cx="228" cy="240" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="0.75"><path d="M247 290 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="264" cy="240" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="0.75"><path d="M283 290 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="300" cy="240" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="0.75"><path d="M319 290 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/><circle cx="336" cy="240" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="0.75"><path d="M355 290 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/><circle cx="372" cy="240" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="0.75"><path d="M391 290 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="408" cy="240" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="0.75"><path d="M427 290 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="444" cy="240" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="262" y="338" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">2,000 let in, 0 turned away</text>
+<text x="262" y="364" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">the newest one waits about 8 seconds,</text>
+<text x="262" y="384" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">and longer while the rush lasts</text>
+<g opacity="1"><path d="M650 238 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="667" cy="188" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M688 238 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/><circle cx="705" cy="188" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M726 238 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/><circle cx="743" cy="188" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M764 238 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="781" cy="188" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<path d="M812 165 V250" fill="none" stroke="#1f2937" stroke-width="4" stroke-linecap="round"/>
+<rect x="826" y="168" width="118" height="64" rx="4" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="885" y="195" font-size="19" font-weight="700" fill="#1f2937" text-anchor="middle">FULL</text>
+<text x="885" y="217" font-size="14" font-weight="400" fill="#1f2937" text-anchor="middle">try again later</text>
+<g opacity="0.6"><path d="M853 304 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="870" cy="254" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<path d="M895 280 H940" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<text x="737" y="338" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">446 let in, 1,554 turned away</text>
+<text x="737" y="364" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">whoever got in waited 250 ms at most</text>
+<text x="737" y="384" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">(the queue limit is 50)</text>
+<text x="500" y="448" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Saying “no” early is kinder than saying “yes” and serving everyone too late.</text>
+</svg>

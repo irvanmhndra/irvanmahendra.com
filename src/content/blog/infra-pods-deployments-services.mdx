@@ -2,7 +2,7 @@
 title: "Pods, Deployments and Services: The Three Objects You Use Every Day"
 excerpt: "A Pod runs containers, a Deployment keeps the right number of the right version, a Service gives them one stable name. Labels tie them together. Applied, scaled, updated and rolled back on a real cluster, with the YAML explained line by line."
 publishedAt: 2026-12-26T02:22:00Z
-readingTime: 7
+readingTime: 8
 tags: ["infrastructure", "devops", "learning", "kubernetes"]
 series: infra
 level: Kubernetes
@@ -149,6 +149,10 @@ hello from app-84d5489988-qmjgp, version v2
 ```
 
 A new template means a new hash, so a **new ReplicaSet** (`84d5489988`). The Deployment grew the new one and shrank the old one step by step, never dropping below the number of ready Pods it's allowed to:
+
+![A rolling update as a shift change in five frames: three v1 workers, a v2 worker starting, one v1 leaving once v2 is ready, the same again, and finally three v2 workers](/blog/infra/rolling-update-shift.svg)
+
+The same thing as the Deployment sees it:
 
 ```mermaid
 sequenceDiagram
