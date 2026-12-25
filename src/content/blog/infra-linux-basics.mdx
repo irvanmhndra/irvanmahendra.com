@@ -21,13 +21,13 @@ These aren't Kubernetes problems or Docker problems. They're **Linux**, and they
 ```mermaid
 flowchart TB
   subgraph User space
-    A["nginx"]
+    A@{ icon: "si:nginx", form: "square", label: "nginx" }
     B["your app"]
-    C["postgres"]
-    D["bash, where you type"]
+    C@{ icon: "si:postgresql", form: "square", label: "postgres" }
+    D@{ icon: "si:gnubash", form: "square", label: "bash, where you type" }
   end
   subgraph Kernel space
-    K["Linux kernel:<br/>processes, memory, files,<br/>network, permissions"]
+    K@{ icon: "si:linux", form: "square", label: "Linux kernel:<br/>processes, memory, files,<br/>network, permissions" }
   end
   A --> K
   B --> K

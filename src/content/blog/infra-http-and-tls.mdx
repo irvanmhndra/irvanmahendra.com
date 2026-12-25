@@ -57,7 +57,7 @@ One machine, one IP address, many websites. How does the server know which one y
 
 ```mermaid
 flowchart LR
-  C1["Host: shop.example.id"] --> N["nginx on 203.0.113.10"]
+  C1["Host: shop.example.id"] --> N@{ icon: "si:nginx", form: "square", label: "nginx on 203.0.113.10" }
   C2["Host: blog.example.id"] --> N
   N --> A["shop app"]
   N --> B["blog app"]

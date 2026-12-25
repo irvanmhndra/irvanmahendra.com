@@ -155,9 +155,9 @@ From [part 24](/blog/infra-config-secrets-storage): a Kubernetes Secret is base6
 
 ```mermaid
 flowchart LR
-  S[("Secrets store<br/>AWS Secrets Manager,<br/>Vault")] -->|"External Secrets<br/>Operator syncs"| K["Kubernetes Secret<br/>(encrypted at rest in etcd)"]
+  S@{ icon: "si:vault", form: "square", label: "Secrets store<br/>Vault, AWS Secrets Manager" } -->|"External Secrets<br/>Operator syncs"| K@{ icon: "si:kubernetes", form: "square", label: "Kubernetes Secret<br/>(encrypted at rest in etcd)" }
   K -->|"only this app's<br/>ServiceAccount reads it"| P["Pod"]
-  G["Git"] -.-x|"never real values"| K
+  G@{ icon: "si:git", form: "square", label: "Git" } -.-x|"never real values"| K
 ```
 
 - Real values live in a **secrets store**; the cluster gets copies, or the app fetches them.

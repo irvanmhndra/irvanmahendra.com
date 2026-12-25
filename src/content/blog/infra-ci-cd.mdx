@@ -20,8 +20,8 @@ Deploying by hand ([part 11](/blog/infra-a-real-linux-server)) has one big weakn
 
 ```mermaid
 flowchart TB
-  P["git push"] --> T["Test<br/>lint, unit,<br/>integration"]
-  T --> B["Build image<br/>tag: commit"]
+  P@{ icon: "si:git", form: "square", label: "git push" } --> T["Test<br/>lint, unit,<br/>integration"]
+  T --> B@{ icon: "si:docker", form: "square", label: "Build image<br/>tag: commit" }
   B --> R["Push to<br/>registry"]
   R --> D["Deploy"]
   D --> S{"Smoke test<br/>passes?"}
@@ -184,10 +184,10 @@ Keep it under about ten minutes, or people stop waiting for it. Use the build ca
 ```mermaid
 flowchart TB
   subgraph Push
-    CI1["CI"] -->|"deploys with<br/>prod credentials"| P1["Production"]
+    CI1@{ icon: "si:githubactions", form: "square", label: "CI" } -->|"deploys with<br/>prod credentials"| P1["Production"]
   end
   subgraph Pull["Pull (GitOps)"]
-    CI2["CI"] -->|"commits new tag"| G["Config repo"]
+    CI2@{ icon: "si:githubactions", form: "square", label: "CI" } -->|"commits new tag"| G@{ icon: "si:github", form: "square", label: "Config repo" }
     A["Agent in production"] -->|"watches"| G
     A --> P2["Production"]
   end

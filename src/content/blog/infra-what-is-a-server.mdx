@@ -40,9 +40,9 @@ An IP address finds the **machine**. But one machine runs many server programs. 
 flowchart LR
   I["Data for<br/>203.0.113.10"] --> K["Kernel of<br/>203.0.113.10"]
   K -->|"port 22"| S["sshd"]
-  K -->|"port 443"| N["nginx"]
-  K -->|"port 5432"| P["postgres"]
-  K -->|"port 6379"| R["redis"]
+  K -->|"port 443"| N@{ icon: "si:nginx", form: "square", label: "nginx" }
+  K -->|"port 5432"| P@{ icon: "si:postgresql", form: "square", label: "postgres" }
+  K -->|"port 6379"| R@{ icon: "si:redis", form: "square", label: "redis" }
 ```
 
 Think of a building: the IP address is the street address, the port is the apartment number.

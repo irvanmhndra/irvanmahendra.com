@@ -70,11 +70,11 @@ What it describes:
 
 ```mermaid
 flowchart TB
-  U["Your browser<br/>localhost:8406"] -->|"published port"| P["proxy (nginx)"]
+  U["Your browser<br/>localhost:8406"] -->|"published port"| P@{ icon: "si:nginx", form: "square", label: "proxy (nginx)" }
   subgraph net["Network lab14_default (private)"]
     P --> A1["app copy 1"]
     P --> A2["app copy 2"]
-    A1 -->|"db:5432"| D[("db: postgres")]
+    A1 -->|"db:5432"| D@{ icon: "si:postgresql", form: "square", label: "db: postgres" }
     A2 --> D
   end
   D --- V[("volume pgdata")]

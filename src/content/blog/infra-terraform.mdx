@@ -125,11 +125,11 @@ Terraform noticed that reality no longer matched the files, and put back exactly
 
 ```mermaid
 flowchart LR
-  F["Your files<br/>(what should exist)"] --> P["terraform plan"]
+  F["Your files<br/>(what should exist)"] --> P@{ icon: "si:terraform", form: "square", label: "terraform plan" }
   S["State<br/>(what Terraform made)"] --> P
   R["Reality<br/>(asked from the API)"] --> P
   P --> D["Difference:<br/>+ add, ~ change, - destroy"]
-  D --> A["terraform apply"]
+  D --> A@{ icon: "si:terraform", form: "square", label: "terraform apply" }
   A --> R
   A --> S
 ```

@@ -169,10 +169,10 @@ So far, *someone* runs `helm upgrade` or `kubectl apply`: a person or a CI job w
 
 ```mermaid
 flowchart LR
-  Dev["Developer"] -->|"pull request:<br/>image tag v2"| G["Config repository<br/>(desired state)"]
+  Dev["Developer"] -->|"pull request:<br/>image tag v2"| G@{ icon: "si:github", form: "square", label: "Config repository<br/>(desired state)" }
   CI["App CI"] -->|"build image,<br/>open PR with new tag"| G
   subgraph Cluster
-    A["Argo CD / Flux<br/>(agent in the cluster)"]
+    A@{ icon: "si:argo", form: "square", label: "Argo CD / Flux<br/>(agent in the cluster)" }
     W["Workloads"]
   end
   A -->|"watch"| G

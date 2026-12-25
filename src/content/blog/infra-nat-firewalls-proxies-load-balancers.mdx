@@ -125,7 +125,7 @@ flowchart LR
 ```mermaid
 flowchart LR
   subgraph "Reverse proxy (for servers)"
-    U["Internet"] --> RP["nginx"] --> A["Your app"]
+    U["Internet"] --> RP@{ icon: "si:nginx", form: "square", label: "nginx" } --> A["Your app"]
   end
 ```
 

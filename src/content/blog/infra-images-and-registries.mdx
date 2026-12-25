@@ -139,10 +139,10 @@ A **registry** is a server that stores images. You **push** to it after building
 
 ```mermaid
 flowchart LR
-  CI["CI: docker build"] -->|"push"| R["Registry<br/>Docker Hub, GHCR,<br/>AWS ECR, …"]
+  CI@{ icon: "si:docker", form: "square", label: "CI: docker build" } -->|"push"| R["Registry<br/>Docker Hub, GHCR,<br/>AWS ECR, …"]
   R -->|"pull"| S1["Server 1"]
   R -->|"pull"| S2["Server 2"]
-  R -->|"pull"| K["Kubernetes nodes"]
+  R -->|"pull"| K@{ icon: "si:kubernetes", form: "square", label: "Kubernetes nodes" }
 ```
 
 An image's full name says where it lives:

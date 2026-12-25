@@ -18,6 +18,10 @@ The truth is simpler. Let's build a container by hand, without Docker, in a few 
 
 ## VM versus container
 
+![A Linux machine as an apartment building: each container is an apartment with closed curtains (PID namespace), a nameplate (UTS), a mailbox (network namespace), its own furniture (mount namespace) and an electricity meter with a breaker (cgroups), all standing on one shared foundation, the kernel](/blog/infra/container-apartment.svg)
+
+The same idea, as layers:
+
 ```mermaid
 flowchart TB
   subgraph VMs["Virtual machines"]
@@ -179,7 +183,7 @@ CPU limits behave differently: going over doesn't kill, it **slows down**. The k
 
 ```mermaid
 flowchart TB
-  D["docker run / kubectl apply"] --> CD["containerd<br/>manages images and containers"]
+  D@{ icon: "si:docker", form: "square", label: "docker run / kubectl apply" } --> CD@{ icon: "si:containerd", form: "square", label: "containerd<br/>manages images and containers" }
   CD --> RC["runc<br/>creates namespaces and cgroups,<br/>starts the process"]
   RC --> K["Linux kernel"]
 ```

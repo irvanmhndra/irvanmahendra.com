@@ -60,10 +60,10 @@ flowchart LR
   subgraph Node
     P1["Pod: stdout"] --> F["/var/log/pods/…<br/>on the node"]
     P2["Pod: stdout"] --> F
-    A["Log agent (DaemonSet)<br/>Fluent Bit, Vector,<br/>Promtail, CloudWatch agent"] -->|"reads"| F
+    A@{ icon: "si:fluentbit", form: "square", label: "Log agent (DaemonSet)<br/>Fluent Bit, Vector, …" } -->|"reads"| F
   end
-  A --> S[("Log store<br/>Loki, Elasticsearch,<br/>CloudWatch Logs")]
-  S --> UI["Search UI<br/>Grafana, Kibana"]
+  A --> S@{ icon: "si:elasticsearch", form: "square", label: "Log store<br/>Elasticsearch, Loki, …" }
+  S --> UI@{ icon: "si:kibana", form: "square", label: "Search UI<br/>Kibana, Grafana" }
 ```
 
 A **DaemonSet** ([part 22](/blog/infra-pods-deployments-services)) runs one agent per node, reads every Pod's log file, adds labels (namespace, Pod, app) and sends them on.
@@ -108,11 +108,11 @@ The main metric types:
 
 ```mermaid
 flowchart LR
-  P["Prometheus"] -->|"every 15–30 s:<br/>GET /metrics"| A1["app Pods"]
+  P@{ icon: "si:prometheus", form: "square", label: "Prometheus" } -->|"every 15–30 s:<br/>GET /metrics"| A1["app Pods"]
   P -->|"GET /metrics"| N["node exporter<br/>(CPU, disk, network)"]
   P -->|"GET /metrics"| K["kube-state-metrics<br/>(Deployments, Pods,<br/>restarts)"]
   P --> DB[("time-series storage")]
-  DB --> G["Grafana dashboards"]
+  DB --> G@{ icon: "si:grafana", form: "square", label: "Grafana dashboards" }
   DB --> AM["Alertmanager → Slack,<br/>PagerDuty, phone"]
 ```
 

@@ -18,11 +18,11 @@ k8s, k3s, k0s, EKS, GKE, AKS, kind, minikube, k3d, MicroK8s, OpenShift, Rancher.
 
 ```mermaid
 flowchart TB
-  API["The Kubernetes API<br/>Pods, Deployments, Services…<br/>kubectl, Helm, your YAML"]
+  API@{ icon: "si:kubernetes", form: "square", label: "The Kubernetes API<br/>Pods, Deployments, Services…<br/>kubectl, Helm, your YAML" }
   API --- U["Upstream Kubernetes<br/>(kubeadm)"]
-  API --- K3["k3s / k0s"]
+  API --- K3@{ icon: "si:k3s", form: "square", label: "k3s / k0s" }
   API --- M["EKS / GKE / AKS"]
-  API --- L["kind / minikube / k3d"]
+  API --- L@{ icon: "si:docker", form: "square", label: "kind / minikube / k3d" }
   API --- O["OpenShift"]
 ```
 
@@ -110,7 +110,7 @@ flowchart LR
     a6["kube-proxy"]
   end
   subgraph K3S["k3s node"]
-    b1["k3s server<br/>(all of them, one binary,<br/>SQLite instead of etcd)"]
+    b1@{ icon: "si:k3s", form: "square", label: "k3s server<br/>(all of them, one binary,<br/>SQLite instead of etcd)" }
   end
   K8S ~~~ K3S
 ```
@@ -156,12 +156,12 @@ The same pattern holds for GKE and AKS: upstream Kubernetes, managed brain, clou
 
 ```mermaid
 flowchart TB
-  Q{"What's it for?"} -->|"production on a cloud"| M["That cloud's managed<br/>Kubernetes: EKS / GKE / AKS"]
+  Q{"What's it for?"} -->|"production on a cloud"| M@{ icon: "si:kubernetes", form: "square", label: "That cloud's managed<br/>Kubernetes: EKS / GKE / AKS" }
   Q -->|"production on your own servers"| Q2{"How big?"}
-  Q2 -->|"a few small machines,<br/>edge, homelab"| K3["k3s (or k0s)"]
+  Q2 -->|"a few small machines,<br/>edge, homelab"| K3@{ icon: "si:k3s", form: "square", label: "k3s (or k0s)" }
   Q2 -->|"large, with a platform team"| UP["kubeadm, or a distribution<br/>like OpenShift / RKE2"]
   Q -->|"tests, CI, learning"| L["kind, or k3d"]
-  Q -->|"local development"| L2["kind, minikube, or the one<br/>built into Docker Desktop / OrbStack"]
+  Q -->|"local development"| L2@{ icon: "si:docker", form: "square", label: "kind, minikube, or the one<br/>built into Docker Desktop / OrbStack" }
 ```
 
 And the thing that makes all of this easier: because the API is the same, you can **learn and test on kind**, then deploy to **EKS** with the same manifests. The differences you'll meet are at the edges: the Ingress controller, the StorageClass names, how identities work.

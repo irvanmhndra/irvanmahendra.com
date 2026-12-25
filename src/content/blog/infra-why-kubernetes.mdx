@@ -92,6 +92,10 @@ When something in Kubernetes seems strange, ask: **which loop is trying to make 
 
 ## A cluster in one picture
 
+First as a story, then as the real parts:
+
+![Kubernetes as a restaurant kitchen: you order at the front desk (API server), the order goes on the board (etcd), the floor manager (controllers) compares the board with the counter, the head chef (scheduler) picks a station, and each station's cook (kubelet) makes the dishes (Pods)](/blog/infra/k8s-restaurant.svg)
+
 ```mermaid
 flowchart TB
   U["You: kubectl apply -f app.yaml"] --> API

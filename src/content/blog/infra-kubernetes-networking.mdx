@@ -218,7 +218,7 @@ Infra people describe traffic by direction, as if the cluster were drawn on a ma
 
 ```mermaid
 flowchart TB
-  I["Internet, users, partners"] <-->|"north-south:<br/>in and out of the cluster"| GW["Entry point<br/>load balancer + Ingress / Gateway<br/>or an API gateway (Kong, …)"]
+  I["Internet, users, partners"] <-->|"north-south:<br/>in and out of the cluster"| GW@{ icon: "si:kong", form: "square", label: "Entry point: Ingress / Gateway<br/>or an API gateway (Kong, …)" }
   GW --> A
   subgraph Cluster
     A["orders"] <-->|"east-west:<br/>service to service"| B["payments"]

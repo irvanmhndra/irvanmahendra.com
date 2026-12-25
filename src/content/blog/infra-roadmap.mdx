@@ -68,6 +68,41 @@ flowchart TB
 
 Read it in order if you can. Each part only uses words from the parts before it.
 
+The tools you'll meet along the way, by stage:
+
+```mermaid
+flowchart LR
+  subgraph S1["The machine"]
+    l1@{ icon: "si:linux", form: "square", label: "Linux" }
+    l2@{ icon: "si:gnubash", form: "square", label: "bash" }
+  end
+  subgraph S3["Running apps"]
+    r1@{ icon: "si:nginx", form: "square", label: "nginx" }
+    r2@{ icon: "si:docker", form: "square", label: "Docker" }
+    r3@{ icon: "si:postgresql", form: "square", label: "Postgres" }
+    r4@{ icon: "si:githubactions", form: "square", label: "GitHub Actions" }
+  end
+  subgraph S4["The cloud"]
+    c1@{ icon: "si:terraform", form: "square", label: "Terraform" }
+    c2@{ icon: "si:cloudflare", form: "square", label: "Cloudflare" }
+  end
+  subgraph S5["Kubernetes"]
+    k1@{ icon: "si:kubernetes", form: "square", label: "Kubernetes" }
+    k2@{ icon: "si:k3s", form: "square", label: "k3s" }
+    k3@{ icon: "si:helm", form: "square", label: "Helm" }
+    k4@{ icon: "si:argo", form: "square", label: "Argo CD" }
+    k5@{ icon: "si:traefikproxy", form: "square", label: "Traefik" }
+  end
+  subgraph S6["Operating it"]
+    o1@{ icon: "si:prometheus", form: "square", label: "Prometheus" }
+    o2@{ icon: "si:grafana", form: "square", label: "Grafana" }
+    o3@{ icon: "si:opentelemetry", form: "square", label: "OpenTelemetry" }
+    o4@{ icon: "si:istio", form: "square", label: "Istio" }
+    o5@{ icon: "si:linkerd", form: "square", label: "Linkerd" }
+  end
+  S1 ~~~ S3 ~~~ S4 ~~~ S5 ~~~ S6
+```
+
 ---
 
 ## The confusing names, in one table

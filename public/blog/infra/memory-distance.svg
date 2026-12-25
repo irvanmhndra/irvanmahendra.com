@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">How far away is the data?</title>
+  <desc id="d">If reading from the CPU cache took one second, memory would be a short walk across the room, a safe disk write a trip of months to a warehouse, and a request to another continent a journey of years.</desc>
+  <rect width="960" height="470" rx="18" fill="#f7f3ea"/>
+  <text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937">If reading the CPU cache took 1 second…</text>
+  <text x="40" y="80" font-size="15" fill="#6b7280">the same trips, at human speed</text>
+
+  <!-- road -->
+  <path d="M40 360 H920" stroke="#d6cfc0" stroke-width="10" stroke-linecap="round"/>
+  <path d="M40 360 H920" stroke="#f7f3ea" stroke-width="2" stroke-dasharray="14 14"/>
+
+  <!-- 1 desk / cache -->
+  <g transform="translate(60 150)">
+    <rect x="0" y="120" width="150" height="12" rx="4" fill="#8d6e4f"/>
+    <rect x="10" y="132" width="10" height="70" fill="#8d6e4f"/>
+    <rect x="130" y="132" width="10" height="70" fill="#8d6e4f"/>
+    <rect x="30" y="96" width="62" height="24" rx="3" fill="#fff" stroke="#1f2937" stroke-width="2" transform="rotate(-6 61 108)"/>
+    <path d="M40 104 h40 M40 112 h30" stroke="#9ca3af" stroke-width="2" transform="rotate(-6 61 108)"/>
+    <circle cx="118" cy="82" r="16" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+    <rect x="104" y="96" width="28" height="24" rx="6" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/>
+    <text x="75" y="236" text-anchor="middle" font-size="16" font-weight="700" fill="#1f2937">CPU cache</text>
+    <text x="75" y="256" text-anchor="middle" font-size="14" fill="#4b5563">a note on your desk</text>
+    <rect x="35" y="-18" width="80" height="30" rx="15" fill="#2a9d8f"/>
+    <text x="75" y="3" text-anchor="middle" font-size="15" font-weight="700" fill="#fff">1 second</text>
+  </g>
+
+  <!-- 2 bookshelf / memory -->
+  <g transform="translate(270 150)">
+    <rect x="20" y="40" width="110" height="162" rx="4" fill="#a47551" stroke="#1f2937" stroke-width="2"/>
+    <path d="M20 92 h110 M20 146 h110" stroke="#1f2937" stroke-width="2"/>
+    <g stroke="#1f2937" stroke-width="1.5">
+      <rect x="30" y="56" width="12" height="36" fill="#e76f51"/><rect x="44" y="60" width="10" height="32" fill="#457b9d"/><rect x="56" y="54" width="14" height="38" fill="#e9c46a"/><rect x="72" y="58" width="10" height="34" fill="#2a9d8f"/><rect x="96" y="62" width="12" height="30" fill="#e76f51"/>
+      <rect x="30" y="110" width="14" height="36" fill="#457b9d"/><rect x="46" y="114" width="10" height="32" fill="#2a9d8f"/><rect x="70" y="108" width="12" height="38" fill="#e76f51"/><rect x="84" y="112" width="14" height="34" fill="#e9c46a"/>
+      <rect x="34" y="164" width="12" height="38" fill="#e9c46a"/><rect x="48" y="168" width="14" height="34" fill="#e76f51"/><rect x="64" y="162" width="10" height="40" fill="#457b9d"/><rect x="96" y="166" width="12" height="36" fill="#2a9d8f"/>
+    </g>
+    <text x="75" y="236" text-anchor="middle" font-size="16" font-weight="700" fill="#1f2937">Memory (RAM)</text>
+    <text x="75" y="256" text-anchor="middle" font-size="14" fill="#4b5563">a shelf across the room</text>
+    <rect x="20" y="-18" width="110" height="30" rx="15" fill="#457b9d"/>
+    <text x="75" y="3" text-anchor="middle" font-size="15" font-weight="700" fill="#fff">1.5 minutes</text>
+  </g>
+
+  <!-- 3 warehouse / disk -->
+  <g transform="translate(480 150)">
+    <path d="M10 90 L85 50 L160 90 V202 H10 Z" fill="#cbd5e1" stroke="#1f2937" stroke-width="2"/>
+    <rect x="55" y="130" width="60" height="72" fill="#94a3b8" stroke="#1f2937" stroke-width="2"/>
+    <path d="M55 148 h60 M55 166 h60 M55 184 h60" stroke="#1f2937" stroke-width="1.5"/>
+    <rect x="24" y="104" width="22" height="16" fill="#fff" stroke="#1f2937" stroke-width="1.5"/>
+    <rect x="124" y="104" width="22" height="16" fill="#fff" stroke="#1f2937" stroke-width="1.5"/>
+    <text x="85" y="84" text-anchor="middle" font-size="12" font-weight="700" fill="#1f2937">DISK</text>
+    <text x="85" y="236" text-anchor="middle" font-size="16" font-weight="700" fill="#1f2937">Safe disk write</text>
+    <text x="85" y="256" text-anchor="middle" font-size="14" fill="#4b5563">a warehouse in another town</text>
+    <rect x="25" y="-18" width="120" height="30" rx="15" fill="#e9c46a"/>
+    <text x="85" y="3" text-anchor="middle" font-size="15" font-weight="700" fill="#1f2937">1–4 months</text>
+  </g>
+
+  <!-- 4 ocean / internet -->
+  <g transform="translate(700 150)">
+    <path d="M0 170 q25 -14 50 0 t50 0 t50 0 t50 0 V202 H0 Z" fill="#7fb3d5"/>
+    <path d="M0 184 q25 -12 50 0 t50 0 t50 0 t50 0" fill="none" stroke="#f7f3ea" stroke-width="2"/>
+    <path d="M60 140 h80 l-14 26 h-52 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/>
+    <rect x="80" y="114" width="40" height="26" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+    <rect x="96" y="96" width="8" height="18" fill="#1f2937"/>
+    <circle cx="160" cy="70" r="18" fill="#e9c46a"/>
+    <path d="M10 120 q10 -8 20 0 M30 104 q8 -6 16 0" stroke="#1f2937" stroke-width="2" fill="none"/>
+    <text x="100" y="236" text-anchor="middle" font-size="16" font-weight="700" fill="#1f2937">Another continent</text>
+    <text x="100" y="256" text-anchor="middle" font-size="14" fill="#4b5563">a voyage across the sea</text>
+    <rect x="50" y="-18" width="100" height="30" rx="15" fill="#e76f51"/>
+    <text x="100" y="3" text-anchor="middle" font-size="15" font-weight="700" fill="#fff">6 years</text>
+  </g>
+
+  <text x="480" y="446" text-anchor="middle" font-size="14" fill="#6b7280">Real times: cache ~1 ns · memory ~100 ns · fsync ~3–10 ms · a request to the US ~200 ms</text>
+</svg>

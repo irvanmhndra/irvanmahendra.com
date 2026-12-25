@@ -20,7 +20,7 @@ So let's deploy an app to a fresh Linux server the old way, once, and watch wher
 
 ```mermaid
 flowchart TB
-  U["Internet"] -->|":443"| N["nginx<br/>TLS, proxy"]
+  U["Internet"] -->|":443"| N@{ icon: "si:nginx", form: "square", label: "nginx<br/>TLS, proxy" }
   subgraph Server["One Linux server (VPS)"]
     N -->|"127.0.0.1:8080"| A["Your app<br/>runs as user 'app'"]
     A --> DB[("Database<br/>maybe on the same machine")]
