@@ -2,7 +2,7 @@
 title: "Kubernetes Networking: How a Request Finds a Pod"
 excerpt: "Every Pod gets its own IP, a Service IP belongs to no machine at all, and the cluster has its own DNS. Pod networks, the iptables rules kube-proxy writes, CoreDNS, NodePort, LoadBalancer and Ingress, all read straight off a real cluster."
 publishedAt: 2026-12-26T02:23:00Z
-readingTime: 9
+readingTime: 11
 tags: ["infrastructure", "devops", "learning", "kubernetes", "networking"]
 series: infra
 level: Kubernetes
@@ -238,6 +238,33 @@ Different tools sit on each axis:
 | Who usually owns it | platform or edge team | each team, with platform rules |
 
 An **API gateway** like Kong is an Ingress controller with more edge features: plugins for API keys, JWT checks, rate limiting, request transformation, per-consumer quotas. In Kubernetes it runs as Pods behind a load balancer, reads Ingress or Gateway API objects (plus its own), and is the north-south door. When a team discusses "Kong or a mesh?", the honest answer is usually that they solve different directions: Kong for traffic coming **in**, a mesh for traffic **between** services. Some products (Kong among them) offer both.
+
+### More words of the same kind
+
+Discussions about traffic use a handful of these direction words, and they're easy to mix up:
+
+```mermaid
+flowchart TB
+  U["Client"] -->|"ingress / inbound"| P["Proxy<br/>(Kong, Ingress)"]
+  P -->|"proxy's upstream"| A["orders"]
+  A -->|"calls: payments is<br/>orders' upstream"| B["payments"]
+  A -->|"egress / outbound"| X["Outside API"]
+```
+
+| Word | Means | Example |
+|---|---|---|
+| **north-south** | traffic crossing the edge of the cluster or data center | a user calling your API |
+| **east-west** | traffic between services inside | `orders` calling `payments` |
+| **ingress** / **inbound** | traffic **coming in** to something (a cluster, a Pod, a subnet) | an Ingress object; an inbound security group rule ([part 17](/blog/infra-vpc)) |
+| **egress** / **outbound** | traffic **going out** of something | your app calling a payment provider; a NAT gateway handles egress from private subnets |
+| **upstream** | the service **you send requests to** (closer to the data) | for Kong or nginx, your app is "the upstream"; a "502 from upstream" means the app failed |
+| **downstream** | the side **sending requests to you** (closer to the user) | for `payments`, `orders` is downstream; a `payments` outage hurts everything downstream of it |
+| **edge** | the boundary where outside traffic enters | the CDN, load balancer and API gateway are "at the edge" |
+| **data plane** | the parts that **carry** the traffic | kube-proxy rules, the proxies of a mesh, the Kong Pods serving requests |
+| **control plane** | the parts that **decide and configure** | the Kubernetes API server ([part 25](/blog/infra-control-plane)), the mesh's controller, Kong's admin side |
+| **hop** | one step between two machines or proxies | browser → LB → ingress → Pod is three hops |
+
+Two traps: **ingress** in "an inbound rule" just means "incoming", while a Kubernetes **Ingress** is a specific object; and **upstream** is relative: the same service is upstream for its callers and downstream of what it calls. When in doubt, ask "upstream of what?"
 
 ---
 
