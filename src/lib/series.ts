@@ -16,6 +16,11 @@ export const SERIES = {
     description:
       'The classic patterns for beginners, one family per part: each solved in four languages, every step traced from a real run, and the fast version measured against the obvious one.',
   },
+  english: {
+    title: 'English: From Beginner to Scholarship',
+    description:
+      'A complete path for Indonesian speakers, from the first sentence to IELTS, scholarship essays and the interview. Written in simple English, with Indonesian where it helps, and exercises with answers in every part.',
+  },
 } as const
 
 export type SeriesKey = keyof typeof SERIES
