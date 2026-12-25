@@ -1,0 +1,426 @@
+---
+title: "How ClickHouse Works: Turning the Table on Its Side"
+excerpt: "The same 100 million rows: ClickHouse counts them in 38 ms, Postgres needs 8 seconds. Then I changed 20 rows, and it was the other way round. Why storing columns instead of rows gives you both, measured: sizes, sparse indexes, parts, merges and updates."
+publishedAt: 2026-12-27T07:00:00Z
+readingTime: 11
+tags: ["databases", "clickhouse", "analytics", "performance"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+I loaded the same 100 million page views into Postgres and into ClickHouse, and asked both how many of them had failed with status 500.
+
+Postgres took **8 seconds**. ClickHouse took **38 milliseconds**.
+
+Then I changed the status of 20 rows. Postgres took 0.2 milliseconds. ClickHouse took **1.7 seconds**.
+
+Neither of them is badly built. They store the same table in two different directions, and each direction makes one kind of work cheap and the other kind expensive.
+
+**The short version:** ClickHouse stores each column on its own, sorted by a key you choose, and compressed. A query reads only the columns it names, and only the blocks of rows the key allows, so it reads a small part of what a row store would. Then it uses every core. That makes it superb at reading and counting millions of rows. The price: every insert creates a new set of files that have to be merged later, changing rows rewrites files, and finding one row by something other than the key means reading a whole column.
+
+I wrote the main ideas as a small program in Go: a sparse index, and the encodings that make sorted columns small. The code samples are simplified from it, with a tab per language, and all four versions agree on 300 random cases. The measurements are from ClickHouse 26.12 and Postgres 18, on my laptop with 8 cores.
+
+This is part 11 of a series on databases. The first part, on [B-trees and LSM trees](/blog/b-trees-and-lsm-trees), explains the files that are written once and merged later. ClickHouse is built on that idea.
+
+---
+
+## Rows or columns
+
+A row store such as [Postgres](/blog/how-postgres-works) keeps all values of a row together on a page. That's perfect for "give me order 1234": one page, everything there. It's wasteful for "average time of all page views": to get one number out of each row, it has to read the whole row.
+
+A column store turns this around. Each column is a file of its own.
+
+```mermaid
+flowchart TB
+  subgraph R["Row store: one page"]
+    R1["10:00 · site 42 · /blog/7 · ID · 200"]
+    R2["10:00 · site 42 · /shop/3 · US · 500"]
+    R3["10:01 · site 42 · /docs/1 · ID · 200"]
+    R1 ~~~ R2 ~~~ R3
+  end
+  subgraph C["Column store: one file per column"]
+    C1["ts: 10:00 10:00 10:01 …"]
+    C2["site_id: 42 42 42 …"]
+    C3["status: 200 500 200 …"]
+    C1 ~~~ C2 ~~~ C3
+  end
+```
+
+My table has eight columns: time, site, user, path, country, device, duration and status. Here's what the queries had to read:
+
+| Query | ClickHouse reads | ClickHouse | Postgres |
+|---|---|---|---|
+| count where status = 500 | 191 MB | 38 ms | 8.0 s |
+| views and average time by country | 477 MB | 102 ms | 7.9 s |
+| top 10 paths | 1.2 GB | 364 ms | 8.3 s |
+
+Postgres has to go through all 8 GB of the table each time. Allowing it seven workers instead of two didn't change anything. ClickHouse reads two of eight columns for the second query, and they're compressed on disk, so even less comes from the disk.
+
+On one core, ClickHouse took 211 ms for the first query instead of 38. So the speed comes from both: reading less, and using all cores. It also works on whole blocks of values at a time instead of one row at a time, which suits modern processors well.
+
+---
+
+## Sorted, then squeezed
+
+When you create a table, you choose its sort order:
+
+```sql
+CREATE TABLE events (
+  ts          DateTime,
+  site_id     UInt32,
+  user_id     UInt64,
+  path        String,
+  country     LowCardinality(String),
+  device      LowCardinality(String),
+  duration_ms UInt32,
+  status      UInt16
+) ENGINE = MergeTree
+ORDER BY (site_id, ts);
+```
+
+The rows are stored in that order, and every column follows it. That matters a lot for compression, because similar values end up next to each other. I made a second copy of the table with the rows in random order:
+
+| Column | Sorted | Random order | Without compression |
+|---|---|---|---|
+| `site_id` | **270 KB** | 111 MB | 381 MB |
+| `ts` | 138 MB | 298 MB | 381 MB |
+| `path` | 263 MB | 263 MB | 1.6 GB |
+| `user_id` | 763 MB | 763 MB | 763 MB |
+| whole table | 1.36 GB | 1.63 GB | 3.9 GB |
+
+The site column shrinks to almost nothing: sorted, it's a thousand long stretches of the same number. The simplest way to store such a column is as runs:
+
+<CodeTabs>
+
+```go
+// Run is a value and how often it repeats.
+type Run struct {
+	Value int64
+	Count int
+}
+
+// Runs stores a column as runs of equal values. Unsorted, almost every
+// row starts a new run. Sorted, there is one run per distinct value.
+func Runs(column []int64) []Run {
+	runs := []Run{}
+	for _, v := range column {
+		n := len(runs)
+		if n > 0 && runs[n-1].Value == v {
+			runs[n-1].Count++
+		} else {
+			runs = append(runs, Run{Value: v, Count: 1})
+		}
+	}
+	return runs
+}
+```
+
+```ts
+interface Run {
+  value: number;
+  count: number;
+}
+
+/** A column as runs of equal values. Sorted, it needs few. */
+function runs(column: number[]): Run[] {
+  const out: Run[] = [];
+  for (const value of column) {
+    const last = out[out.length - 1];
+    if (last && last.value === value) last.count++;
+    else out.push({ value, count: 1 });
+  }
+  return out;
+}
+```
+
+```rust
+/// A value and how often it repeats.
+#[derive(Debug, PartialEq)]
+struct Run {
+    value: i64,
+    count: usize,
+}
+
+/// A column as runs of equal values. Sorted, it needs few.
+fn runs(column: &[i64]) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for &value in column {
+        match out.last_mut() {
+            Some(run) if run.value == value => run.count += 1,
+            _ => out.push(Run { value, count: 1 }),
+        }
+    }
+    out
+}
+```
+
+```ruby
+Run = Struct.new(:value, :count)
+
+# A column as runs of equal values. Sorted, it needs few.
+def runs(column)
+  column.chunk_while { |a, b| a == b }.map { |c| Run.new(c.first, c.size) }
+end
+```
+
+</CodeTabs>
+
+The real compression is more general, but it's the same idea. The time column benefits too: within a site, the times grow slowly, and small differences need few bytes. User ids, which are random hashes here, don't compress at all. Random data never does. `LowCardinality` stores each country as a small number pointing into a list of names.
+
+The same rows take 8.1 GB in Postgres, plus 5.9 GB for two indexes I added later.
+
+---
+
+## An index with one entry per 8,192 rows
+
+A B-tree index has an entry for every row. ClickHouse's primary index has one entry for every **granule**, a block of 8,192 rows. For each granule, it stores the key of its first row:
+
+```mermaid
+flowchart LR
+  I["Index in memory:<br/>12,209 entries, 95 KB"] --> G1
+  I --> G2
+  I --> G3
+  G1["Granule 0<br/>starts at site 1, Sep 1 00:00"]
+  G2["Granule 1<br/>starts at site 1, Sep 1 01:46"]
+  G3["… granule 12,207<br/>starts at site 1000, Nov 29 08:35"]
+```
+
+Because the rows are sorted, a search for a range of keys only needs the granules whose range can overlap it:
+
+<CodeTabs>
+
+```go
+// Marks keeps the first key of every granule. The keys are sorted,
+// because the table is stored in its ORDER BY order.
+func Marks(keys []int64, size int) []int64 {
+	marks := []int64{}
+	for i := 0; i < len(keys); i += size {
+		marks = append(marks, keys[i])
+	}
+	return marks
+}
+
+// Granules says which granules can hold keys from lo to hi.
+// None can when first > last.
+func Granules(marks []int64, lo, hi int64) (first, last int) {
+	// A granule ends where the next one starts, so the granule before
+	// the first mark >= lo may still hold lo.
+	first, _ = slices.BinarySearch(marks, lo)
+	first = max(first-1, 0)
+	// The last granule that starts at or before hi.
+	last, _ = slices.BinarySearch(marks, hi+1)
+	return first, last - 1
+}
+```
+
+```ts
+/** First index whose mark is >= key (marks.length if none). */
+function lowerBound(marks: number[], key: number): number {
+  let lo = 0;
+  let hi = marks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (marks[mid] < key) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** The first key of every granule. The keys are sorted. */
+function marksOf(keys: number[], size: number): number[] {
+  const marks: number[] = [];
+  for (let i = 0; i < keys.length; i += size) marks.push(keys[i]);
+  return marks;
+}
+
+/** Which granules can hold keys from lo to hi? None if first > last. */
+function granules(marks: number[], lo: number, hi: number) {
+  // The granule before the first mark >= lo may still hold lo.
+  const first = Math.max(lowerBound(marks, lo) - 1, 0);
+  // The last granule that starts at or before hi.
+  const last = lowerBound(marks, hi + 1) - 1;
+  return { first, last };
+}
+```
+
+```rust
+/// The first key of every granule. The keys are sorted, because the
+/// table is stored in its ORDER BY order.
+fn marks(keys: &[i64], size: usize) -> Vec<i64> {
+    keys.iter().step_by(size).copied().collect()
+}
+
+/// Which granules can hold keys from lo to hi? None if first > last.
+fn granules(marks: &[i64], lo: i64, hi: i64) -> (isize, isize) {
+    // The granule before the first mark >= lo may still hold lo.
+    let first = marks.partition_point(|&m| m < lo).saturating_sub(1);
+    // The last granule that starts at or before hi.
+    let last = marks.partition_point(|&m| m <= hi) as isize - 1;
+    (first as isize, last)
+}
+```
+
+```ruby
+# The first key of every granule. The keys are sorted, because the
+# table is stored in its ORDER BY order.
+def marks(keys, size)
+  keys.each_slice(size).map(&:first)
+end
+
+# Which granules can hold keys from lo to hi? None if first > last.
+def granules(marks, lo, hi)
+  # The granule before the first mark >= lo may still hold lo.
+  first = (marks.bsearch_index { |m| m >= lo } || marks.size) - 1
+  # The last granule that starts at or before hi.
+  last = (marks.bsearch_index { |m| m > hi } || marks.size) - 1
+  [[first, 0].max, last]
+end
+```
+
+</CodeTabs>
+
+The careful part is the granule *before* the first match: a granule runs until the next one starts, so it may end with the key you're looking for. Getting that wrong would silently skip rows, which is why my tests compare the result with reading everything.
+
+For 100 million rows, the index has 12,209 entries and fits in 95 KB of memory. That's the trick: an index small enough to stay in memory for any table size. Each column file has a matching list of marks, saying where each granule starts in it.
+
+What that buys:
+
+| Query | Granules read | ClickHouse | Postgres, with an index |
+|---|---|---|---|
+| one site, one hour | 1 of 12,208 | 1 ms | 0.06 ms |
+| one site, per day for 90 days | 35 | 3 ms | 193 ms |
+| one hour, all sites | 2,005 | 41 ms | |
+| one user (not in the key) | all | 36 ms | 0.09 ms |
+
+Look at the first row. ClickHouse reads at least a whole granule, 8,192 rows, to find the 111 that match. A B-tree goes straight to them. For single rows, the row store wins.
+
+The third row shows that the order of the key matters. `ts` comes second, so it only helps within each site. With `ORDER BY (site_id, ts)`, a filter on the site is cheap, and a filter on time alone has to check thousands of granules.
+
+The fourth row is the extreme case: the user isn't in the key, so ClickHouse reads all 100 million user ids. 36 ms is fast for that, but it's still a full scan. Running the same query again took 2 ms, because ClickHouse remembers which granules matched a condition. There are also optional *skip indexes*, which keep a small summary of each block of granules.
+
+So you choose the sort key from your most common filters, usually with the columns that have few distinct values first. Like the tables in [Cassandra](/blog/how-cassandra-works), the layout follows the questions.
+
+---
+
+## Every insert is a part
+
+ClickHouse never changes a file it has written. Each insert sorts its rows and writes them as a new **part**: a folder with a file per column, its marks and its index. In the background, parts are merged into bigger ones, just like in an [LSM tree](/blog/b-trees-and-lsm-trees).
+
+```mermaid
+flowchart LR
+  A["Insert of 1 row"] --> P1["Part"]
+  B["Insert of 1 row"] --> P2["Part"]
+  C["Insert of 100,000 rows"] --> P3["Part"]
+  P1 --> M["Merge in the background"]
+  P2 --> M
+  P3 --> M
+  M --> P4["One bigger part"]
+```
+
+This is fine for big inserts and terrible for small ones. I inserted 1,000 rows, one at a time: that wrote **1,000 parts**, which the merges reduced to five. Each tiny part costs files, a merge, and an entry to check on every query.
+
+When the merges can't keep up, ClickHouse defends itself. I stopped the merges and kept inserting. After 1,000 parts, each insert was held back on purpose, 130 ms instead of 65, and 446 ms at 1,750 parts. At 3,000 parts, the default limit, inserts fail. I lowered the limit to see the message:
+
+```text
+DB::Exception: Too many parts
+```
+
+So the rule is: **insert in batches**, thousands of rows at once. Inserting 1,000 rows in one go wrote one part, and took no longer than a single row.
+
+If your application can't batch, the server can. In version 26.12, `async_insert` is on by default: inserts are collected for a moment and written together. That has a visible cost: a single insert from one client took 64 ms instead of 1.5 ms, because it waited for company that never came, and still wrote one part each. With 16 clients inserting at once, 1,000 rows became 120 parts instead of 1,000. Many setups put a queue such as [Kafka](/blog/designing-kafka) in front instead, and insert from it in large blocks.
+
+---
+
+## Changing the past is expensive
+
+Files that never change make updates awkward. Here's the same change of 20 rows, found by user id:
+
+| Change | Time |
+|---|---|
+| Postgres `UPDATE` with an index | 0.2 to 0.7 ms |
+| ClickHouse `ALTER TABLE … UPDATE` | 1.7 s |
+| ClickHouse `DELETE` | 0.8 s |
+| ClickHouse `UPDATE` with patch parts | 0.11 to 0.15 s |
+
+`ALTER TABLE … UPDATE` is a *mutation*: it writes a new copy of the `status` column for every part that might contain those rows, here all 100 million values. The other columns are linked, not copied. `DELETE` writes a hidden column that marks rows as gone. The newer `UPDATE`, which needs a table setting, writes only the changed values as a small patch part. That's much faster to write, but every read of that column has to apply the patches until the next merge: counting by status took 190 ms instead of 45.
+
+Duplicates work differently from what a row store teaches you, too. In a plain `MergeTree`, the sort key isn't unique. I inserted the same key twice, forced a merge, and still had two rows. If you want "the latest version wins", there's `ReplacingMergeTree`:
+
+```sql
+CREATE TABLE users (id UInt64, name String, version UInt64)
+ENGINE = ReplacingMergeTree(version) ORDER BY id;
+
+INSERT INTO users VALUES (1, 'Ana', 1);
+INSERT INTO users VALUES (1, 'Ana Putri', 2);
+
+SELECT count() FROM users;        -- 2
+SELECT count() FROM users FINAL;  -- 1: 'Ana Putri'
+```
+
+The old version disappears when the two parts are *merged*, and you don't know when that is. Until then, a query sees both, unless it adds `FINAL`, which merges while reading and costs time, or picks the newest with `argMax(name, version)`. The common pattern is to treat data as a log of facts that you add to, and correct with new rows instead of changing old ones.
+
+---
+
+## Counting ahead
+
+Dashboards ask the same questions over and over. A *materialized view* in ClickHouse is a trigger on inserts: whatever is inserted into `events` also goes through a query, and the result lands in a second table.
+
+```sql
+CREATE TABLE daily (
+  site_id UInt32, day Date, views UInt64, total_ms UInt64
+) ENGINE = SummingMergeTree ORDER BY (site_id, day);
+
+CREATE MATERIALIZED VIEW daily_mv TO daily AS
+SELECT site_id, toDate(ts) AS day,
+       count() AS views, sum(duration_ms) AS total_ms
+FROM events GROUP BY site_id, day;
+```
+
+```mermaid
+flowchart LR
+  I["INSERT into events"] --> E["events:<br/>100 million rows"]
+  I --> V["daily_mv:<br/>count per site and day"]
+  V --> D["daily:<br/>90,000 rows"]
+```
+
+`SummingMergeTree` adds up rows with the same key when it merges, so the table stays small. Each insert adds rows to it, and queries add up what hasn't been merged yet with `sum()`. The 10 busiest sites came from 90,000 rows instead of 100 million: 1 ms instead of 14. With a year of data and many more sites, the gap grows.
+
+Two catches. The view only sees rows inserted after it was created, so old data has to be copied in once by hand. And if you change the view later, the old results don't change with it.
+
+---
+
+## When is it a good choice?
+
+| It fits | It doesn't |
+|---|---|
+| events, logs, metrics, clicks: added, rarely changed | orders, accounts, stock: changed all the time |
+| questions over millions of rows: counts, sums, top N | "give me row 1234" as the main use |
+| inserts in batches, or through a queue | many small inserts with nobody to batch them |
+| wide tables that you filter and group | many joined tables and transactions |
+
+The usual setup is both: Postgres for the application's own data, and ClickHouse next to it for what happened. That's also what I'd look at for the [click counts of an ad system](/blog/designing-an-ad-click-aggregator) or the search side of a [logging service](/blog/designing-a-logging-service).
+
+---
+
+## Common questions
+
+**Can Postgres do this too?** Up to a point. With the right index, it answered the filtered questions faster than ClickHouse did. Without one, it reads the whole table. There are extensions that add column storage to Postgres, and many teams start there. When the questions are about all rows, not a few, a real column store is in a different league.
+
+**Does it have joins?** Yes. A join usually builds a table of one side in memory, so it works best when one side is small. Many schemas avoid joins altogether by storing a few more columns in the big table.
+
+**Does it have transactions?** A new part appears completely or not at all. But there are no transactions over several statements like in Postgres, which is one more reason it's a second database, not the only one.
+
+**Why is `uniq` different from `count(DISTINCT …)`?** ClickHouse's `uniq` gives an estimate, which is much cheaper. I used `uniqExact` for the comparisons, which counts exactly.
+
+**ClickHouse or Elasticsearch for logs?** [Elasticsearch](/blog/how-elasticsearch-works) is built to find words. ClickHouse is built to count, and it stores the same logs in much less space. If people mostly filter by fields and count, ClickHouse. If they search the text, Elasticsearch.
+
+---
+
+## Looking back
+
+A table is a grid, and someone has to decide whether to store it row by row or column by column. A row store bets that you'll want whole rows, one at a time, and change them often. A column store bets that you'll want a few columns of very many rows, and leave them alone.
+
+Everything else follows from that bet. Sorting and compression work because a column holds one kind of value. A tiny index works because rows are read in blocks anyway. Files that never change make writing in bulk fast, and make changing one row slow.
+
+That's the last database in this series. Across eleven parts, the same few ideas came back again and again: files that are written once and merged later, logs that make a crash survivable, copies that disagree, and indexes that trade space for time. Each database is a different choice among them, made for the questions it expects.
