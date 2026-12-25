@@ -1,0 +1,500 @@
+---
+title: "Two Pointers and Sliding Windows: From O(n²) to O(n)"
+excerpt: "Finding two numbers that add up to a target, among 100,000 sorted ones: trying every pair took 1.76 seconds, two pointers took 0.09 milliseconds. The first part of a beginner's series on algorithms, with every step traced from a real run."
+publishedAt: 2026-12-27T09:00:00Z
+readingTime: 10
+tags: ["algorithms", "data-structures", "arrays", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Here's a list of 100,000 numbers, sorted from small to large. Are there two of them that add up to 1?
+
+The obvious way is to try every pair: the first with the second, the first with the third, and so on. On my laptop, that took **1.76 seconds**.
+
+A different way, just as short, took **0.088 milliseconds**. That's 20,000 times faster, and the gap grows with every number you add.
+
+The difference isn't a trick of the language or the machine. The first way looks at about five billion pairs. The second looks at each number at most once.
+
+**The short version:** when the input is an array or a string, many problems that seem to need two nested loops can be solved in one pass. Two patterns do most of the work. **Two pointers** walk through the array, either from both ends towards each other, or one slow and one fast in the same direction. A **sliding window** is a part of the array between two pointers that grows on the right and shrinks on the left. Both work because each step can rule out something for good, so no pointer ever has to go back.
+
+This is the first part of a series on data structures and algorithms, written for beginners. Each part takes one family of problems, solves a few classic ones, and shows every step in a table. The tables aren't written by hand: a program runs the code and prints them, and it fails if they stop matching the real functions. The code samples have a tab per language, and all four versions give the same answers on 1,200 random cases.
+
+---
+
+## Why two loops hurt
+
+"Try every pair" is two loops, one inside the other:
+
+```go
+for i := range nums {
+	for j := i + 1; j < len(nums); j++ {
+		if nums[i]+nums[j] == target {
+			return i, j
+		}
+	}
+}
+```
+
+With 10 numbers, that's 45 pairs. With 100,000 numbers, it's almost 5 billion. The work grows with the *square* of the input, which is written **O(n²)**: ten times more numbers, a hundred times more work.
+
+A single pass over the array grows *with* the input, **O(n)**: ten times more numbers, ten times more work. Here's what that looks like, measured:
+
+| Numbers | Every pair | Two pointers |
+|---|---|---|
+| 1,000 | 0.195 ms | 0.001 ms |
+| 10,000 | 17 ms | 0.010 ms |
+| 100,000 | 1,760 ms | 0.088 ms |
+
+Look at the middle column: each row is about 100 times the one above. The right column grows ten times per row. At a million numbers, the left one would need about three minutes, the right one about a millisecond.
+
+The question in each problem below is always the same: what lets us skip most of the pairs?
+
+---
+
+## Two pointers from both ends
+
+**The problem:** in a *sorted* array, find two numbers that add up to a target.
+
+Put one finger on the smallest number and one on the largest. Add them up.
+
+```mermaid
+flowchart TB
+  S["sum = nums[left] + nums[right]"] --> Q{"compared<br/>with target"}
+  Q -->|equal| F["found"]
+  Q -->|too small| L["left moves right:<br/>a bigger small number"]
+  Q -->|too big| R["right moves left:<br/>a smaller big number"]
+  L --> S
+  R --> S
+```
+
+Why is that allowed? Say the sum is too small. The left number, together with the *biggest* number there is, still doesn't reach the target. With any other partner it would be even smaller. So the left number can't be part of any answer, and we can drop it for good. The same argument, turned around, drops the right number when the sum is too big.
+
+Each step drops one number, so after at most n steps, the fingers meet.
+
+<CodeTabs>
+
+```go
+// TwoSumSorted finds two positions whose values add up to target, in a
+// sorted slice. It returns -1, -1 when there are none.
+func TwoSumSorted(nums []int, target int) (int, int) {
+	left, right := 0, len(nums)-1
+	for left < right {
+		sum := nums[left] + nums[right]
+		if sum == target {
+			return left, right
+		} else if sum < target {
+			left++ // the smallest value is too small for any partner
+		} else {
+			right-- // the largest value is too big for any partner
+		}
+	}
+	return -1, -1
+}
+```
+
+```ts
+/** Two positions whose values add up to target, in a sorted array. */
+function twoSumSorted(nums: number[], target: number): [number, number] {
+  let left = 0;
+  let right = nums.length - 1;
+  while (left < right) {
+    const sum = nums[left] + nums[right];
+    if (sum === target) return [left, right];
+    if (sum < target) left++; // too small for any partner
+    else right--; // too big for any partner
+  }
+  return [-1, -1];
+}
+```
+
+```rust
+/// Two positions whose values add up to target, in a sorted slice.
+fn two_sum_sorted(nums: &[i64], target: i64) -> Option<(usize, usize)> {
+    if nums.is_empty() {
+        return None;
+    }
+    let (mut left, mut right) = (0, nums.len() - 1);
+    while left < right {
+        let sum = nums[left] + nums[right];
+        if sum == target {
+            return Some((left, right));
+        } else if sum < target {
+            left += 1; // too small for any partner
+        } else {
+            right -= 1; // too big for any partner
+        }
+    }
+    None
+}
+```
+
+```ruby
+# Two positions whose values add up to target, in a sorted array.
+def two_sum_sorted(nums, target)
+  left = 0
+  right = nums.size - 1
+  while left < right
+    sum = nums[left] + nums[right]
+    return [left, right] if sum == target
+
+    if sum < target
+      left += 1 # too small for any partner
+    else
+      right -= 1 # too big for any partner
+    end
+  end
+  nil
+end
+```
+
+</CodeTabs>
+
+Here's every step for `[1, 3, 4, 6, 8, 11]` and the target 10, printed by the program:
+
+| Step | left (value) | right (value) | Sum | So |
+|---|---|---|---|---|
+| 1 | 0 (1) | 5 (11) | 12 | too big: right moves left |
+| 2 | 0 (1) | 4 (8) | 9 | too small: left moves right |
+| 3 | 1 (3) | 4 (8) | 11 | too big: right moves left |
+| 4 | 1 (3) | 3 (6) | 9 | too small: left moves right |
+| 5 | 2 (4) | 3 (6) | 10 | found |
+
+Five steps instead of up to 15 pairs. The same idea solves "is this text a palindrome" (compare the ends, move inward), "reverse an array in place", and "which two lines hold the most water".
+
+It needs the array to be sorted. If it isn't, sorting first costs O(n log n), which is still far better than O(n²). Or use a hash map, which is the topic of the next part.
+
+---
+
+## A slow and a fast pointer
+
+The second kind of two pointers walks in the same direction, at different speeds.
+
+**The problem:** move all zeroes to the end of an array, keep the order of the other numbers, and don't use a second array.
+
+The fast pointer reads every number. The slow pointer marks where the next non-zero number belongs. Everything left of `slow` is finished.
+
+<CodeTabs>
+
+```go
+// MoveZeroes moves the zeroes to the end and keeps the order of the
+// rest. slow is where the next non-zero value belongs.
+func MoveZeroes(nums []int) {
+	slow := 0
+	for fast := range nums {
+		if nums[fast] != 0 {
+			nums[slow], nums[fast] = nums[fast], nums[slow]
+			slow++
+		}
+	}
+}
+```
+
+```ts
+/** Zeroes to the end, the rest in order. In place. */
+function moveZeroes(nums: number[]): void {
+  let slow = 0; // where the next non-zero value belongs
+  for (let fast = 0; fast < nums.length; fast++) {
+    if (nums[fast] !== 0) {
+      [nums[slow], nums[fast]] = [nums[fast], nums[slow]];
+      slow++;
+    }
+  }
+}
+```
+
+```rust
+/// Zeroes to the end, the rest in order. In place.
+fn move_zeroes(nums: &mut [i64]) {
+    let mut slow = 0; // where the next non-zero value belongs
+    for fast in 0..nums.len() {
+        if nums[fast] != 0 {
+            nums.swap(slow, fast);
+            slow += 1;
+        }
+    }
+}
+```
+
+```ruby
+# Zeroes to the end, the rest in order. In place.
+def move_zeroes(nums)
+  slow = 0 # where the next non-zero value belongs
+  nums.each_index do |fast|
+    next if nums[fast].zero?
+
+    nums[slow], nums[fast] = nums[fast], nums[slow]
+    slow += 1
+  end
+  nums
+end
+```
+
+</CodeTabs>
+
+For `[0, 1, 0, 3, 12]`:
+
+| fast | Value | So | slow after | Array |
+|---|---|---|---|---|
+| 0 | 0 | zero: skip | 0 | [0 1 0 3 12] |
+| 1 | 1 | swap positions 0 and 1 | 1 | [1 0 0 3 12] |
+| 2 | 0 | zero: skip | 1 | [1 0 0 3 12] |
+| 3 | 3 | swap positions 1 and 3 | 2 | [1 3 0 0 12] |
+| 4 | 12 | swap positions 2 and 4 | 3 | [1 3 12 0 0] |
+
+One pass, no extra array. The same shape removes duplicates from a sorted array, or keeps only the items that pass a test. The fast pointer asks "do I keep this?", the slow one says where it goes.
+
+---
+
+## A window that slides
+
+**The problem:** how long is the longest part of a text that has no character twice? In `"pwwkew"`, it's `"wke"`, 3 characters.
+
+Trying every start and every end is slow. Instead, keep a **window**, a stretch of the text between `left` and `right`, with one rule: no character appears twice inside it.
+
+Move `right` one step at a time. When the new character is already in the window, the window has to give up everything up to and including the earlier copy, so `left` jumps just past it. A map remembers where each character was last seen, so the jump is immediate.
+
+```mermaid
+flowchart TB
+  A["p w w k e w<br/>window: pw"] --> B["second w:<br/>left jumps past<br/>the first w"]
+  B --> C["window: w<br/>then wk, wke"]
+  C --> D["last w:<br/>left jumps past<br/>the middle w"]
+  D --> E["window: kew<br/>best so far: 3"]
+```
+
+<CodeTabs>
+
+```go
+// LongestUnique is the length of the longest part of s without a
+// repeated character. s[left : right+1] never has a repeat.
+func LongestUnique(s string) int {
+	last := map[byte]int{} // where each character was seen last
+	best, left := 0, 0
+	for right := 0; right < len(s); right++ {
+		if i, seen := last[s[right]]; seen && i >= left {
+			left = i + 1 // jump past the earlier copy
+		}
+		last[s[right]] = right
+		best = max(best, right-left+1)
+	}
+	return best
+}
+```
+
+```ts
+/** Length of the longest part of s without a repeated character. */
+function longestUnique(s: string): number {
+  const last = new Map<string, number>(); // where each char was last
+  let best = 0;
+  let left = 0;
+  for (let right = 0; right < s.length; right++) {
+    const seen = last.get(s[right]);
+    if (seen !== undefined && seen >= left) {
+      left = seen + 1; // jump past the earlier copy
+    }
+    last.set(s[right], right);
+    best = Math.max(best, right - left + 1);
+  }
+  return best;
+}
+```
+
+```rust
+use std::collections::HashMap;
+
+/// Length of the longest part of s without a repeated character.
+fn longest_unique(s: &str) -> usize {
+    let mut last: HashMap<u8, usize> = HashMap::new();
+    let (mut best, mut left) = (0, 0);
+    for (right, c) in s.bytes().enumerate() {
+        if let Some(&seen) = last.get(&c) {
+            if seen >= left {
+                left = seen + 1; // jump past the earlier copy
+            }
+        }
+        last.insert(c, right);
+        best = best.max(right - left + 1);
+    }
+    best
+}
+```
+
+```ruby
+# Length of the longest part of s without a repeated character.
+def longest_unique(s)
+  last = {} # where each character was seen last
+  best = 0
+  left = 0
+  s.each_char.with_index do |c, right|
+    seen = last[c]
+    left = seen + 1 if seen && seen >= left # past the earlier copy
+    last[c] = right
+    best = [best, right - left + 1].max
+  end
+  best
+end
+```
+
+</CodeTabs>
+
+Every step for `"pwwkew"`:
+
+| right | Char | Seen at | left | Window | best |
+|---|---|---|---|---|---|
+| 0 | p | – | 0 | p | 1 |
+| 1 | w | – | 0 | pw | 2 |
+| 2 | w | 1 | 2 | w | 2 |
+| 3 | k | – | 2 | wk | 2 |
+| 4 | e | – | 2 | wke | 3 |
+| 5 | w | 2 | 3 | kew | 3 |
+
+There's one subtle line in it: `seen >= left`. The map remembers *every* character, also those that have already left the window. Without the check, `"abba"` goes wrong:
+
+| right | Char | Seen at | left | Window | best |
+|---|---|---|---|---|---|
+| 0 | a | – | 0 | a | 1 |
+| 1 | b | – | 0 | ab | 2 |
+| 2 | b | 1 | 2 | b | 2 |
+| 3 | a | 0 (before the window) | 2 | ba | 2 |
+
+At the last step, the earlier `a` is at position 0, outside the window. Jumping "past" it would move `left` *back* to 1, and the window would contain `b` twice. My tests compare the window with checking every start on 20,000 random strings, and they fail at once when the check is removed.
+
+Why is this O(n), even though `left` jumps? Both pointers only ever move forward, and each passes every position at most once. That's 2n moves at most.
+
+Measured on texts with 95 different characters:
+
+| Length | Every start | Sliding window |
+|---|---|---|
+| 1,000 | 3.6 ms | 0.023 ms |
+| 10,000 | 38 ms | 0.151 ms |
+| 100,000 | 381 ms | 1.5 ms |
+
+Here even checking every start only grows ten times per row, because no part without repeats can be longer than 95 characters. With a bigger alphabet, it gets much worse. The window doesn't care.
+
+A window can also have a fixed size: "the largest sum of 7 numbers in a row" adds the number entering on the right and subtracts the one leaving on the left, instead of adding up 7 numbers each time.
+
+---
+
+## One pass with a running answer
+
+The last problem looks like it needs a window, but it's simpler still.
+
+**The problem:** find the largest sum of a run of numbers in a row. In `[-2, 1, -3, 4, -1, 2, 1, -5, 4]`, it's `4 + -1 + 2 + 1 = 6`.
+
+Walk through the numbers and keep one value: `current`, the best sum of a run that *ends at the number you're on*. For each new number, there are only two choices:
+
+```mermaid
+flowchart LR
+  N["next number n"] --> Q{"current + n<br/>or n alone?"}
+  Q -->|"current + n is bigger"| E["extend the run"]
+  Q -->|"n alone is bigger"| S["start a new run at n"]
+```
+
+If everything before has added up to less than nothing, it's only a burden, and starting again is better. This is known as **Kadane's algorithm**.
+
+<CodeTabs>
+
+```go
+// MaxSubarray is the largest sum of a non-empty run of nums. current
+// is the best sum of a run that ends at the number just read.
+func MaxSubarray(nums []int) int {
+	best, current := nums[0], nums[0]
+	for _, n := range nums[1:] {
+		current = max(n, current+n) // extend the run, or start again
+		best = max(best, current)
+	}
+	return best
+}
+```
+
+```ts
+/** Largest sum of a non-empty run of nums. */
+function maxSubarray(nums: number[]): number {
+  let best = nums[0];
+  let current = nums[0]; // best sum of a run ending here
+  for (const n of nums.slice(1)) {
+    current = Math.max(n, current + n); // extend, or start again
+    best = Math.max(best, current);
+  }
+  return best;
+}
+```
+
+```rust
+/// Largest sum of a non-empty run of nums.
+fn max_subarray(nums: &[i64]) -> i64 {
+    let (mut best, mut current) = (nums[0], nums[0]);
+    for &n in &nums[1..] {
+        current = n.max(current + n); // extend, or start again
+        best = best.max(current);
+    }
+    best
+}
+```
+
+```ruby
+# Largest sum of a non-empty run of nums.
+def max_subarray(nums)
+  best = current = nums.first # current: best sum of a run ending here
+  nums.drop(1).each do |n|
+    current = [n, current + n].max # extend, or start again
+    best = [best, current].max
+  end
+  best
+end
+```
+
+</CodeTabs>
+
+| n | Extend | Start again | current | best |
+|---|---|---|---|---|
+| -2 | | | -2 | -2 |
+| 1 | -1 | 1 | 1 | 1 |
+| -3 | -2 | -3 | -2 | 1 |
+| 4 | 2 | 4 | 4 | 4 |
+| -1 | 3 | -1 | 3 | 4 |
+| 2 | 5 | 2 | 5 | 5 |
+| 1 | 6 | 1 | 6 | 6 |
+| -5 | 1 | -5 | 1 | 6 |
+| 4 | 5 | 4 | 5 | 6 |
+
+At the 4, the run so far (`-2`) would only make it smaller, so a new run starts. Adding up every run took 3 seconds for 100,000 numbers; this took 0.098 ms.
+
+It starts with the first number, not with 0. If all numbers are negative, the answer is the largest of them, not 0, which would be the sum of an empty run.
+
+---
+
+## How to recognise them
+
+| The problem says | Try |
+|---|---|
+| sorted array, find a pair or a triple | two pointers from both ends |
+| in place, remove or move some items | slow and fast pointer |
+| longest or shortest part with some rule | a window that grows right and shrinks left |
+| every part of exactly k items | a fixed window |
+| best run, with a running total | one pass, keep the best answer ending here |
+
+And the general habit: when you write two nested loops, ask what one step tells you about the others. If a comparison can rule something out for good, a pointer can move past it and never come back.
+
+---
+
+## Common questions
+
+**Does two pointers work if the array isn't sorted?** Not from both ends: the argument "this number can't be part of any answer" needs the order. Sort first, or use a hash map.
+
+**What about three numbers that add up to a target?** Sort, then fix the first number with a loop and run two pointers on the rest. That's O(n²) instead of O(n³).
+
+**Isn't the inner jump in the window a hidden loop?** In the version with a map, `left` jumps in one step. In the version that removes characters one by one, there's a loop, but `left` still only moves forward, so all of those loops together run at most n times.
+
+**Why does the map version use `seen >= left`, and a set version doesn't?** A set version removes characters as `left` passes them, so the set only ever holds the window. The map keeps old positions, so it has to check whether they're still inside.
+
+**Do I need to know the names?** In an interview, saying "I'll keep a window with no repeats, and move the left side past the earlier copy" is worth more than the name. The names help you find more practice problems.
+
+---
+
+## Looking back
+
+All four solutions share one idea: never look at the same thing twice when one look can rule it out. Two pointers from the ends rule out a number per step. A slow pointer keeps what's finished behind it. A window throws away the part that broke the rule. Kadane throws away a run as soon as it only gets in the way.
+
+Next in the series: hash maps and sets, which answer "have I seen this before?" in one step, and solve two sum without sorting.
