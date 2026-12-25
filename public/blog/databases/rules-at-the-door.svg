@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 512" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Four ways in, one door</title>
+<desc id="d">The app, an import script, a new service and a colleague at the console all write to the database, each with different checks. A constraint stands at the one door they all pass.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="512" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Four ways in, one door</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">why the rule belongs in the database</text>
+<rect x="40" y="112" width="300" height="64" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<g opacity="1"><path d="M61 172 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="78" cy="122" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="110" y="141" font-size="17" font-weight="700" fill="#1f2937" text-anchor="start">The app</text>
+<text x="110" y="162" font-size="14" font-weight="400" fill="#6b7280" text-anchor="start">checks the email</text>
+<path d="M345 144 C430 144 440 270 512 270" fill="none" stroke="#6b7280" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="40" y="194" width="300" height="64" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<g opacity="1"><path d="M61 254 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/><circle cx="78" cy="204" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="110" y="223" font-size="17" font-weight="700" fill="#1f2937" text-anchor="start">An import script</text>
+<text x="110" y="244" font-size="14" font-weight="400" fill="#6b7280" text-anchor="start">checks a little</text>
+<path d="M345 226 C430 226 440 270 512 270" fill="none" stroke="#6b7280" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="40" y="276" width="300" height="64" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<g opacity="1"><path d="M61 336 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/><circle cx="78" cy="286" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="110" y="305" font-size="17" font-weight="700" fill="#1f2937" text-anchor="start">The new service</text>
+<text x="110" y="326" font-size="14" font-weight="400" fill="#6b7280" text-anchor="start">checks differently</text>
+<path d="M345 308 C430 308 440 270 512 270" fill="none" stroke="#6b7280" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="40" y="358" width="300" height="64" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<g opacity="1"><path d="M61 418 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="78" cy="368" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="110" y="387" font-size="17" font-weight="700" fill="#1f2937" text-anchor="start">A colleague, by hand</text>
+<text x="110" y="408" font-size="14" font-weight="400" fill="#e76f51" text-anchor="start">checks nothing</text>
+<path d="M345 390 C430 390 440 270 512 270" fill="none" stroke="#6b7280" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<path d="M530 180 h110 v180 h-110 z" fill="#a47551" stroke="#1f2937" stroke-width="3"/>
+<circle cx="622" cy="272" r="6" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<rect x="520" y="128" width="130" height="38" rx="5" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/>
+<text x="585" y="153" font-size="16" font-weight="700" fill="#fff" text-anchor="middle">constraint</text>
+<text x="585" y="388" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">the only door</text>
+<text x="585" y="409" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">they all use</text>
+<path d="M650 270 H718" fill="none" stroke="#2a9d8f" stroke-width="3.5" stroke-linecap="round" marker-end="url(#a)"/>
+<path d="M730 190 v160 q0 26 105 26 q105 0 105 -26 v-160" fill="#cfe3ef" stroke="#1f2937" stroke-width="2.5"/><ellipse cx="835" cy="190" rx="105" ry="26" fill="#e3eff6" stroke="#1f2937" stroke-width="2.5"/>
+<text x="835" y="270" font-size="19" font-weight="700" fill="#1f2937" text-anchor="middle">the data</text>
+<text x="835" y="296" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">every row keeps the rule</text>
+<text x="500" y="484" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">A check in the code guards one way in. A constraint guards the data.</text>
+</svg>

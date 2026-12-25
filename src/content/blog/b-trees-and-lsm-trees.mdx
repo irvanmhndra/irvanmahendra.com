@@ -15,7 +15,7 @@ The first is the **B-tree**: Postgres, MySQL's InnoDB, SQLite, Oracle, SQL Serve
 
 Everyone who has done some system design knows the slogan: B-trees are good at reads, LSM trees are good at writes. I wanted to know what that means in numbers, and why. So I built a small version of each, in Go, behind the same interface, and ran the same work on both. Then I checked the B-tree's numbers against Postgres.
 
-This is the first part of a series about how databases work inside. The parts after this one build on it: the write-ahead log, MVCC, the query planner, replication, and then one article per database, Postgres, MongoDB, Redis, Elasticsearch, Cassandra and ClickHouse, explained with these pieces.
+This is the first part of a series about how databases work inside. The parts after this one build on it: the write-ahead log, MVCC, the query planner, replication, and then one article per database, Postgres, MongoDB, Redis, Elasticsearch, Cassandra and ClickHouse, explained with these pieces. Three more are about using them well: schema design, migrations and sharding.
 
 **The short version:** a B-tree keeps keys sorted in pages and finds any key in three or four page reads. It changes a page in place, so one small row can cost a whole page write, and random inserts leave pages about 70% full. An LSM tree buffers writes in memory, writes them out once as sorted files, and merges those files in the background. That writes several times less for random inserts, but a read may have to look in several files, which bloom filters mostly fix, and a range scan has to merge them all. Neither is better. They spend the same three things, write work, read work and disk space, in different proportions.
 

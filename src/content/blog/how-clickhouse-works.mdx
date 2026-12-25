@@ -423,4 +423,8 @@ A table is a grid, and someone has to decide whether to store it row by row or c
 
 Everything else follows from that bet. Sorting and compression work because a column holds one kind of value. A tiny index works because rows are read in blocks anyway. Files that never change make writing in bulk fast, and make changing one row slow.
 
-That's the last database in this series. Across eleven parts, the same few ideas came back again and again: files that are written once and merged later, logs that make a crash survivable, copies that disagree, and indexes that trade space for time. Each database is a different choice among them, made for the questions it expects.
+That's the last database in this series. Across the parts so far, the same few ideas came back again and again: files that are written once and merged later, logs that make a crash survivable, copies that disagree, and indexes that trade space for time. Each database is a different choice among them, made for the questions it expects.
+
+The last three parts are about using them well, starting with the tables themselves.
+
+**Next:** [Schema design](/blog/schema-design)

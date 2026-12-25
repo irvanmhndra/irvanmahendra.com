@@ -1,0 +1,390 @@
+---
+title: "Partitioning and Sharding: When One Table Is Too Big"
+excerpt: "Deleting one month took 2.2 seconds and gave no space back. Dropping it as a partition took 10 milliseconds. Then I split an application over several databases, lost 6,200 in a transfer that crashed halfway, and moved a busy customer to another server with a pause of 2.4 milliseconds."
+publishedAt: 2026-12-27T13:00:00Z
+readingTime: 10
+tags: ["databases", "partitioning", "sharding", "scaling"]
+series: databases
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A table with 6 million events, one year of them. January has to go. I deleted it, half a million rows: 1.5 seconds, plus 0.7 for the cleaning up afterwards. The table was 1,031 MB before, and 1,031 MB after.
+
+Then I did the same with a table that was split by month. **10 milliseconds**, and the space was free.
+
+That's *partitioning*: one table, many pieces, one server. *Sharding* goes a step further and puts the pieces on different servers. The words get mixed up a lot, and the difference is enormous. The first is a feature that you switch on. The second changes your application.
+
+**The short version:** partition a table when you throw away old data, or when nearly every query names the same column, usually a date. Don't expect ordinary lookups to get faster. Shard only when one server really can't hold the data or the writes, because you give up joins, transactions and unique rules across servers. If you do, choose a key that keeps together what's used together, and put a fixed number of slots between your data and your servers, so you can move things later.
+
+This is the last part of a series on databases, after [schema design](/blog/schema-design) and [migrations](/blog/zero-downtime-migrations). The measurements are from Postgres 18 on my laptop, and the "servers" are separate databases on it, so real networks aren't part of the numbers.
+
+---
+
+## Partitions: one table in pieces
+
+```sql
+create table events (
+  id         bigint not null,
+  company_id int not null,
+  created_at timestamptz not null,
+  payload    text not null,
+  primary key (id, created_at)
+) partition by range (created_at);
+
+create table events_2025_01 partition of events
+  for values from ('2025-01-01') to ('2025-02-01');
+```
+
+You still read and write `events`. Postgres sends each row to its piece, and each piece is an ordinary table with its own indexes.
+
+```mermaid
+flowchart TB
+  Q["select … where created_at<br/>is in June"] --> E["events"]
+  E -.->|"not needed"| A["January<br/>to May"]
+  E ==> J["June"]
+  E -.->|"not needed"| Z["July to<br/>December"]
+```
+
+Leaving out the pieces that can't contain anything is called **pruning**. Does it make queries faster?
+
+| Query, 6 million rows | One table | 12 partitions |
+|---|---|---|
+| one company, one day | 0.06 ms | 0.06 ms |
+| one event by id, without a date | 0.07 ms | 0.10 ms |
+| search through everything in June | 40 ms | 22 ms |
+| **remove January** | **2,194 ms** | **10 ms** |
+
+The first line disappoints many people. With an index, finding a few rows was already fast, and [a B-tree hardly cares](/blog/b-trees-and-lsm-trees) whether there are 6 million rows or half a million.
+
+The second line is the price. The query doesn't mention the date, so Postgres has to look into all 12 indexes. With 12 it's harmless. With 1,000 partitions it isn't.
+
+The last line is the reason to do it. `delete` marks every row, one by one, and [the space is only free to be used again](/blog/mvcc-and-isolation-levels), it doesn't go back to the disk. `drop table events_2025_01` removes a file.
+
+### Two surprises
+
+**The new year has no partition.** I created twelve, and the first event of January 2026 fails:
+
+```text
+ERROR: no partition of relation "events" found for row
+```
+
+Create them ahead, automatically, with a job or an extension such as `pg_partman`. And have something that warns you when next month's is missing.
+
+**A unique rule must contain the partition key.**
+
+```text
+ERROR: unique constraint on partitioned table must include
+       all partitioning columns
+```
+
+Every piece has its own index, and no index looks over all of them. So *"this id is unique"* can't be promised, only *"this id is unique within its month"*. Remember this one, it comes back with sharding.
+
+---
+
+## Before you shard
+
+Sharding is the answer to *"one server isn't enough"*. Is it really not enough?
+
+```mermaid
+flowchart TB
+  A{"What is<br/>too much?"}
+  A -->|"slow queries"| B["Indexes, fewer queries,<br/>a cache"]
+  A -->|"too many reads"| C["Replicas"]
+  A -->|"old data"| D["Partitions, an archive,<br/>another kind of database"]
+  A -->|"writes, or size"| E["A bigger machine"]
+  E -->|"already the biggest"| F["Shard"]
+```
+
+A single good server today has many dozens of cores, terabytes of memory and very fast disks. A lot of companies whose names you know ran on one main database for years. Everything on the way to the bottom of this diagram is cheaper than the bottom: [finding the slow query](/blog/query-planner-and-indexes), [replicas](/blog/replication-and-failover), [ClickHouse for the events](/blog/how-clickhouse-works).
+
+One more step that's often forgotten: move *one* big, independent thing into its own database, such as the logs or the notifications. That's a split too, and a much simpler one.
+
+---
+
+## The key decides everything
+
+You split by one column, the **shard key**. Everything with the same key lives together on one server.
+
+For an application whose customers are companies, `company_id` is the natural choice. A company's orders, products and staff are on one server. Their joins still work, and so do their transactions. Nearly every request belongs to one company.
+
+| Key | Together | Trouble |
+|---|---|---|
+| `company_id` | everything about a customer | a giant customer |
+| `user_id` | everything of a person | anything between two people |
+| `order_id` | one order | "all orders of Sari" asks every server |
+| date | today's data | *all* writes go to one server: today's |
+
+Then how do you get from a key to a server? The obvious way is `hash(company) % servers`. It spreads well, and it has a problem on the day you add a server: with 5 instead of 4, **80% of the companies** would have to move.
+
+The usual trick is a step in between. Hash into a fixed number of **slots**, more than you'll ever have servers, and keep a small table that says which server has which slot.
+
+```mermaid
+flowchart LR
+  C["company-1"] -->|"hash"| S["slot 886<br/>of 1,024"] -->|"table"| D["server 3"]
+```
+
+The hash never changes. To add a server, give it some slots from each of the others:
+
+<CodeTabs>
+
+```go
+// Slots is fixed for ever. Servers come and go, slots only move.
+const Slots = 1024
+
+// SlotFor turns a company's id into a slot, always the same one.
+func SlotFor(company string) int { return int(Hash(company) % Slots) }
+
+// Hash is FNV-1a: the same text gives the same number in every language.
+func Hash(company string) uint32 {
+    hash := uint32(2166136261)
+    for _, b := range []byte(company) {
+        hash ^= uint32(b)
+        hash *= 16777619
+    }
+    return hash
+}
+
+// AddServer gives a new server its fair share of slots and touches no others.
+func AddServer(owner []int, server int) []int {
+    next := append([]int{}, owner...)
+    share := Slots / (server + 1)
+    count := make([]int, server+1)
+    for _, s := range next {
+        count[s]++
+    }
+    for slot, s := range next {
+        if count[server] < share && count[s] > share {
+            next[slot] = server
+            count[s]--
+            count[server]++
+        }
+    }
+    return next
+}
+```
+
+```ts
+// Slots are fixed for ever. Servers come and go, slots only move.
+const SLOTS = 1024;
+
+// slotFor turns a company's id into a slot, always the same one (FNV-1a).
+function slotFor(company: string): number {
+  let hash = 2166136261;
+  for (const byte of new TextEncoder().encode(company)) {
+    hash = Math.imul(hash ^ byte, 16777619) >>> 0;
+  }
+  return hash % SLOTS;
+}
+
+// addServer gives a new server its fair share and touches no other slots.
+function addServer(owner: number[], server: number): number[] {
+  const next = [...owner];
+  const share = Math.floor(SLOTS / (server + 1));
+  const count = new Array(server + 1).fill(0);
+  for (const s of next) count[s]++;
+  next.forEach((s, slot) => {
+    if (count[server] < share && count[s] > share) {
+      next[slot] = server;
+      count[s]--;
+      count[server]++;
+    }
+  });
+  return next;
+}
+```
+
+```rust
+/// Fixed for ever. Servers come and go, slots only move.
+const SLOTS: usize = 1024;
+
+/// Turns a company's id into a slot, always the same one (FNV-1a).
+fn slot_for(company: &str) -> usize {
+    let mut hash: u32 = 2166136261;
+    for byte in company.bytes() {
+        hash = (hash ^ byte as u32).wrapping_mul(16777619);
+    }
+    hash as usize % SLOTS
+}
+
+/// Gives a new server its fair share and touches no other slots.
+fn add_server(owner: &[usize], server: usize) -> Vec<usize> {
+    let mut next = owner.to_vec();
+    let share = SLOTS / (server + 1);
+    let mut count = vec![0; server + 1];
+    for &s in owner {
+        count[s] += 1;
+    }
+    for s in next.iter_mut() {
+        if count[server] < share && count[*s] > share {
+            count[*s] -= 1;
+            count[server] += 1;
+            *s = server;
+        }
+    }
+    next
+}
+```
+
+```ruby
+# Fixed for ever. Servers come and go, slots only move.
+SLOTS = 1024
+
+# Turns a company's id into a slot, always the same one (FNV-1a).
+def slot_for(company)
+  company.each_byte.reduce(2166136261) do |hash, byte|
+    ((hash ^ byte) * 16777619) & 0xffffffff
+  end % SLOTS
+end
+
+# Gives a new server its fair share and touches no other slots.
+def add_server(owner, server)
+  share = SLOTS / (server + 1)
+  count = Array.new(server + 1, 0)
+  owner.each { |s| count[s] += 1 }
+  owner.map do |s|
+    next s unless count[server] < share && count[s] > share
+    count[s] -= 1
+    count[server] += 1
+    server
+  end
+end
+```
+
+</CodeTabs>
+
+All four versions put `company-1` into slot 886, and move exactly 204 slots of 1,024 to the new server. That's 20% of the companies, the least that's possible: the fifth server's fair share. No slot moves between the old ones.
+
+[Redis Cluster](/blog/how-redis-works) works this way, with 16,384 slots. A [consistent hash ring](/blog/designing-a-key-value-store) reaches the same goal without a table. With a table you can do one thing that a ring can't: decide.
+
+### The giant
+
+And you'll want to decide. I gave 10,000 companies a million orders, with sizes as they often are in real life: a few huge ones and very many small ones.
+
+| Server | Companies | Orders |
+|---|---|---|
+| 1 | 2,499 | 174,437 |
+| 2 | 2,501 | **379,474** |
+| 3 | 2,501 | 255,390 |
+| 4 | 2,499 | 190,699 |
+
+The companies are spread perfectly, and server 2 does twice the work of server 1. One single company has 208,876 orders. No hash function can fix that, since it's one key.
+
+With a table, you move other slots away from that server, or give the giant a server of its own. That's often what the giant wants anyway, and pays for.
+
+---
+
+## What you lose
+
+### Questions that ask everybody
+
+*"The best customers of all companies"* has to ask every server and wait for the **slowest**. Say each server answers quickly, but is slow once in a hundred times. A small simulation:
+
+| Servers asked | Requests that are slow |
+|---|---|
+| 1 | 1% |
+| 4 | 4% |
+| 16 | 15% |
+| 64 | 47% |
+
+A rare problem on one server becomes a normal one for the user. So keep these questions out of the way of users: copy the data to one database for reports, and ask there.
+
+### Transactions
+
+Budi has an account on server 1, Sari on server 2. Move 100 from one to the other. In one database that's one transaction. Here it's two, and the program can die in between. I made that happen in about 5% of 1,000 transfers:
+
+| | Missing at the end | |
+|---|---|---|
+| update here, then update there | **6,200** | 62 people very angry |
+| message in the same transaction | **0** | although 55 arrived twice |
+
+The second version is the [outbox](/blog/backend-background-jobs). Server 1 takes the money and writes down *"send 100 to Sari, transfer 17"* in the same transaction. A worker delivers it, as often as it takes. Server 2 remembers the numbers it has seen, so the second delivery does nothing.
+
+```mermaid
+sequenceDiagram
+  participant A as Server 1
+  participant W as Worker
+  participant B as Server 2
+  Note over A: one transaction:<br/>−100, note "transfer 17"
+  W->>A: anything to send?
+  W->>B: +100, transfer 17
+  Note over B: one transaction:<br/>+100, "17 is done"
+  W--xA: dies before crossing it off
+  W->>B: +100, transfer 17, again
+  Note over B: 17 is done, ignore
+  W->>A: cross off 17
+```
+
+For a short time, the money is in neither account. That's the difference: it's not lost, but it's on its way, and your application has to be able to say so.
+
+There's also *two-phase commit*, where all servers first promise and then do. It's stricter, but if the coordinator dies after the promise, the rows stay locked until it's back.
+
+### And the rest
+
+- **Unique** across all servers, such as an email address for the login: needs its own small table on one server, which also answers *"which server has this person?"*
+- **Foreign keys** only within a server. Small tables that everybody needs, such as countries, are copied to all of them.
+- **Ids** from a counter would repeat. Use [ids that can be made anywhere](/blog/designing-a-unique-id-generator).
+- **Migrations** run once per server, and one of them will fail. For a while you have two schemas, so [old and new must both fit](/blog/zero-downtime-migrations).
+
+---
+
+## Moving a customer who doesn't stop
+
+Server 2 is too full, and a company has to move, 200,000 orders, while it keeps ordering. Copy everything, then switch?
+
+![Moving house while the shop stays open. Boxes are carried over in several rounds, each smaller than the last. Only for the last box is the door closed, for 2.4 milliseconds, then the sign points to the new address.](/blog/databases/moving-the-shop.svg)
+
+| | Longest wait for an order | Orders lost |
+|---|---|---|
+| copy, then switch | 4.1 ms | **1,406** |
+| copy in rounds, short pause, last copy, switch | 2.8 ms | **0** |
+
+The first one loses everything that was ordered *while* it was copying. The second one copies again what's new, and again, until little is left. Then it holds the company's orders for a moment, copies the rest and changes the table. The pause was **2.4 ms**, because the last box was small.
+
+My orders are only ever added. If rows are also changed and deleted, "copy what's new" isn't enough, and you follow [the database's own log](/blog/write-ahead-log) of changes instead, which Postgres calls *logical replication*. The idea stays the same: copy, catch up, a short pause, switch.
+
+Keep the old copy for some days. And practise the move *before* the server is full, because when it's full, it's also too slow to copy from.
+
+---
+
+## You don't have to build it
+
+| | |
+|---|---|
+| **Citus** | an extension that shards Postgres tables, by a key you choose |
+| **Vitess** | the same idea for MySQL, made at YouTube |
+| **MongoDB**, **Cassandra** | [built in](/blog/how-mongodb-works), and the key is [just as important](/blog/how-cassandra-works) |
+| **CockroachDB**, **Spanner**, **YugabyteDB** | look like one SQL database, split and move by themselves, with transactions across servers |
+| **in your application** | a table of slots, one connection pool per server |
+
+The databases that hide the sharding take the work off you, but not the distance. A transaction across servers is possible there, and it still waits for the network.
+
+---
+
+## Try it yourself
+
+1. Find your biggest table: `select relname, pg_size_pretty(pg_total_relation_size(oid)) from pg_class where relkind='r' order by pg_total_relation_size(oid) desc limit 5;`
+2. How much of it is older than a year? Does anybody read it?
+3. Suppose you had to shard tomorrow, by customer. Which queries don't have the customer's id in them? That list is the true price of sharding, and you can make it shorter today.
+
+---
+
+## Common questions
+
+**From how many rows should I partition?** There's no magic number. A table with 100 million rows and good indexes is fine. Partition because you want to *drop* data, or because maintenance such as `vacuum` takes too long on one piece.
+
+**Can I turn an existing table into a partitioned one?** Not with one command. Create the partitioned table next to it, and move the data in batches, as in the [previous part](/blog/zero-downtime-migrations). Or attach the old table as one big first partition.
+
+**Shard by company, or one database per company?** One database each separates best and is easy to move. But 10,000 databases mean 10,000 migrations. Slots put many small ones together and still let you give a big one its own place.
+
+**Should I prepare for sharding from the start?** Not the servers. But put `company_id` in every table from the start. It costs nothing, and without it, this article is a rewrite.
+
+---
+
+## Looking back
+
+A split makes one thing easy, and everything that crosses it hard. Split by month, and dropping a month is free, but an id is no longer unique by itself. Split by company, and each company is as fast as if it were alone, but nothing joins two of them for free.
+
+So the question is never *how many pieces?* It's *along which line?* The right line is the one that your queries rarely cross.
+
+That's also the end of this series. It began with [how a single row gets to the disk](/blog/b-trees-and-lsm-trees), and ends with rows that are spread over many machines. The ideas in between stayed the same: write it down before you do it, keep the old version until nobody needs it, and know which copy is the truth.

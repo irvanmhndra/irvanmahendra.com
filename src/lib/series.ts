@@ -9,7 +9,7 @@ export const SERIES = {
   databases: {
     title: 'Databases',
     description:
-      'How databases work inside, built small and measured: storage engines, the write-ahead log, MVCC, the query planner, replication, and then Postgres, MongoDB, Redis, Elasticsearch, Cassandra and ClickHouse one by one.',
+      'How databases work inside, built small and measured: storage engines, the write-ahead log, MVCC, the query planner, replication, and then Postgres, MongoDB, Redis, Elasticsearch, Cassandra and ClickHouse one by one. Then how to use them well: schema design, migrations without downtime, and sharding.',
   },
   dsa: {
     title: 'Data Structures & Algorithms',

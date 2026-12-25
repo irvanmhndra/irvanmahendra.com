@@ -1,0 +1,295 @@
+---
+title: "Schema Design: Let the Database Say No"
+excerpt: "200 email addresses, registered by 8 requests at once each. The check in the code let 1,593 accounts through. One line in the schema let through 200. How to choose tables, types and constraints, what each rule costs, and when to break the rules on purpose."
+publishedAt: 2026-12-27T09:00:00Z
+readingTime: 11
+tags: ["databases", "schema-design", "postgres", "constraints"]
+series: databases
+---
+
+A registration form checks whether an email address is taken, and if it's free, it creates the account. I sent the same address 8 times at the same moment, for 200 addresses. The table should have 200 rows. It had **1,593**.
+
+The check was correct. It just ran 8 times before the first account existed.
+
+Then I added one line to the schema, a unique index, and ran it again with the same code: 200 rows, and 1,394 polite refusals.
+
+**The short version:** store every fact in one place, so it can't disagree with itself. Give every column the narrowest type that fits, so nonsense can't get in. Write the rules that must always hold as constraints, because the database is the only place that every program passes through. Copy data on purpose, never by accident. Code gets rewritten every few years, and the data outlives all of it.
+
+The first eleven parts of this series were about how databases work. The last three are about using them well: designing the tables, [changing them while people use them](/blog/zero-downtime-migrations), and [splitting them when they get too big](/blog/partitioning-and-sharding). The measurements are from Postgres 18 on my laptop.
+
+---
+
+## One fact, one place
+
+Most data starts as a sheet:
+
+| order | customer | phone | product | price | qty |
+|---|---|---|---|---|---|
+| 1 | Sari | 0811 | Coffee | 25,000 | 2 |
+| 1 | Sari | 0811 | Cake | 30,000 | 1 |
+| 2 | Budi | 0822 | Coffee | 25,000 | 1 |
+| 3 | Sari | 0811 | Tea | 15,000 | 1 |
+
+It's easy to read, and it goes wrong in three ways:
+
+- **Changing.** Sari has a new number, and someone corrects it on order 3. Now Sari has two phone numbers, and nobody knows which one is right.
+- **Deleting.** Budi cancels order 2, and the row is deleted. Budi is gone too. The only trace of the customer was on the order.
+- **Adding.** A new product can't be stored until somebody buys it.
+
+All three have one cause: a row describes several things at once. The cure is to ask of every column *"what is this a fact about?"* A phone number is a fact about a customer. A quantity is a fact about one line of one order.
+
+```mermaid
+erDiagram
+  customers ||--o{ orders : places
+  orders ||--|{ order_items : contains
+  products ||--o{ order_items : "appears in"
+  customers {
+    bigint id
+    text name
+    text phone
+  }
+  orders {
+    bigint id
+    bigint customer_id
+    timestamptz ordered_at
+  }
+  order_items {
+    bigint order_id
+    bigint product_id
+    int qty
+    numeric unit_price
+  }
+  products {
+    bigint id
+    text name
+    numeric price
+  }
+```
+
+That's **normalisation**, and this question gets you most of the way without learning the numbered normal forms.
+
+The lines between the tables come in three kinds:
+
+| Relation | Example | How |
+|---|---|---|
+| one to many | a customer has many orders | `customer_id` on the *many* side |
+| many to many | orders and products | a table in between, with its own columns |
+| one to one | a user and their settings | same primary key in both, or simply one table |
+
+### The price is there twice
+
+Look again: `products.price` and `order_items.unit_price`. Isn't that the same fact in two places?
+
+No. One is *what coffee costs today*. The other is *what this customer paid*. When the price goes up tomorrow, the first must change and the second must not. An invoice that changes its total because somebody edited a product is a real and embarrassing bug.
+
+So before you remove a duplicate, ask: **if one changes, must the other change too?** If yes, keep one. If no, they are two facts that happen to look alike today.
+
+---
+
+## Types are the first rule
+
+A type decides what can't be stored at all. That's worth more than any validation you'll write.
+
+| Data | Use | Why not the other |
+|---|---|---|
+| money | `numeric(12,2)`, or whole cents in a `bigint` | `float8`: 0.1 added a million times is 100000.00000133288 |
+| a moment | `timestamptz` | `timestamp` doesn't say *whose* 23:30 it is |
+| a day, such as a birthday | `date` | text accepts 31 February |
+| a number you calculate with | `int`, `bigint` | text sorts 10, 100, 25, 9 |
+| a phone number, a postcode | `text` | a number loses the zero in front |
+| one of a few states | `text` with a `check`, or an enum | free text collects "paid", "Paid" and "PAID" |
+
+`timestamptz` deserves a sentence, because the name misleads. It doesn't store a time zone. It stores the exact moment, and shows it in the zone of whoever asks:
+
+```text
+the same moment, session in Asia/Jakarta  2026-03-01 23:30:00+07
+the same moment, session in UTC           2026-03-01 16:30:00+00
+```
+
+That also means the *day* of an order depends on who's asking. A daily report has to say which zone its days are in.
+
+In Postgres, `text` and `varchar(255)` are stored the same way and are equally fast. Set a length only if there's a real limit, not out of habit.
+
+---
+
+## Constraints: rules that hold for everybody
+
+Your application has validations. But is it the only thing that writes to the database?
+
+![Four ways into the database: the app, an import script, a colleague at the console and the new service. Each has its own check or none at all. A constraint stands at the only door they all pass through.](/blog/databases/rules-at-the-door.svg)
+
+And even if there's only one program, it runs many requests at once. That was the 1,593 accounts:
+
+```mermaid
+sequenceDiagram
+  participant A as Request A
+  participant D as Database
+  participant B as Request B
+  A->>D: is sari@ taken?
+  B->>D: is sari@ taken?
+  D-->>A: no
+  D-->>B: no
+  A->>D: insert sari@
+  B->>D: insert sari@
+  Note over D: two accounts, or with a<br/>unique index: one, and one error
+```
+
+These are the tools:
+
+```sql
+create table order_items (
+  order_id   bigint not null references orders,
+  product_id bigint not null references products,
+  qty        int not null check (qty > 0),
+  unit_price numeric(12,2) not null check (unit_price >= 0),
+  primary key (order_id, product_id)
+);
+
+-- Sari@example.com and sari@example.com are one person.
+create unique index on users (lower(email));
+
+-- Many old subscriptions, but at most one that's active.
+create unique index on subscriptions (customer_id) where status = 'active';
+```
+
+The last one is a **partial unique index**, and it's the answer to a surprising number of *"only one … at a time"* rules.
+
+### No two bookings at the same time
+
+Some rules compare a row with other rows. 20 people want the same room, at times that overlap:
+
+| | Booked | Refused by the database |
+|---|---|---|
+| check in the code first | **8** | 0 |
+| exclusion constraint | **1** | 19 |
+
+```sql
+create extension btree_gist;
+
+alter table bookings add constraint no_overlap
+  exclude using gist (room_id with =, during with &&);
+```
+
+Read it as: *no two rows where the room is equal and the times overlap*. `during` is a range column, `tstzrange`. Few people know that this exists, and many have written complicated locking code instead.
+
+Keep the check in your code as well. It gives a friendly message before the form is sent. The constraint is for the moment when the check was wrong. Your code then has to catch the error and turn it into *"this address is already registered"* instead of a 500.
+
+### What it costs
+
+I inserted 500,000 order lines, and added the rules one after the other:
+
+| Rules | Time | Per row |
+|---|---|---|
+| none | 0.54 s | 1.1 µs |
+| + `not null`, `check` | 0.54 s | 1.1 µs |
+| + primary key | 0.99 s | 2.0 µs |
+| + two foreign keys | 3.56 s | 7.1 µs |
+
+`not null` and `check` are free. Keys need an index, and foreign keys look up the other table for every row. That sounds like a lot, until you compare 7 µs with the time that one request spends on the network. For loading billions of rows it matters. For an application it doesn't.
+
+One thing Postgres doesn't do for you: a foreign key does *not* create an index on the column that points. Without one, deleting a customer reads the whole orders table to see if anything still refers to it.
+
+---
+
+## Make nonsense impossible
+
+Here's a table that has grown over time:
+
+```sql
+is_paid boolean, is_shipped boolean, is_cancelled boolean
+```
+
+Three booleans make eight combinations. How many of them make sense? An order that's shipped and cancelled, perhaps not. But the table allows it, so one day it will be in there, and every report will count it differently.
+
+```sql
+status text not null
+  check (status in ('new', 'paid', 'shipped', 'cancelled')),
+shipped_at timestamptz,
+check (status <> 'shipped' or shipped_at is not null)
+```
+
+One column, four states, and the last line says: *shipped means that there's a shipping date.* If you can describe a state in your table that can't exist in the real world, try to change the table.
+
+The same goes for `null`. It means *"we don't know"*, and it's contagious: `null = null` isn't true. Allow it only where not knowing is a normal answer.
+
+---
+
+## When every product is different
+
+A shirt has a size. A laptop has memory. A coffee has a roast. Do you add a column for each?
+
+There are three designs. I stored 300,000 products with 6 attributes in each, and asked for red ones in size L under 50:
+
+| Design | Looks like | Time | Size |
+|---|---|---|---|
+| **columns** | `color`, `size`, `price` | 0.09 ms | 29 MB |
+| **`jsonb`** | `{"color": "red", "size": "L"}` | 6 ms | 56 MB |
+| **one row per attribute** | `(1, 'color', 'red')` | 235 ms | 150 MB |
+
+The third design is called **EAV**, *entity, attribute, value*, and it's the one people invent by themselves. It feels flexible. But every condition is another join, every value is text, and nothing stops a row that says `colour` instead of `color`. The database happily took mine.
+
+A good rule: **columns for what you filter, join or calculate with. One `jsonb` column for the rest**, the things you only show. If you find yourself filtering on something in there, it wants to be a column.
+
+---
+
+## Copying on purpose
+
+Normalised tables mean joins and sums. Sometimes a stored result is worth it, for example `orders.total` next to the lines:
+
+| | Added up from the lines | Stored total |
+|---|---|---|
+| one order | 0.10 ms | 0.09 ms |
+| sum of 100,000 orders | 27 ms | 8 ms |
+
+For one order it gains nothing. For all of them it's three times faster, and in return you have a new way to be wrong: I changed one quantity, "forgot" the total, and the database had nothing to complain about.
+
+So first ask whether you need it. If you do:
+
+1. Change both in **one transaction**, in one place in the code, or with a trigger.
+2. Know which one is the truth, so that you can always calculate the copy again.
+3. Compare them now and then. A query that counts the differences costs nothing at night.
+
+---
+
+## Small decisions you'll meet every time
+
+- **`bigint` for ids**, not `int`. An `int` ends at 2.1 billion, and [changing it later](/blog/zero-downtime-migrations) is a project. If ids have to be made outside the database, use UUID version 7. [Random ones scatter the inserts](/blog/how-postgres-works).
+- **An id without meaning.** Email addresses and tax numbers look like good keys, until one changes and hundreds of rows refer to it. Make them `unique`, and let the key be a number.
+- **`company_id` in every table** if several customers share the database, and in the foreign keys too. That's in the article on [access control](/blog/backend-access-control).
+- **`created_at` and `updated_at`** everywhere. You'll need them on the first day something goes wrong.
+- **Deleting.** A `deleted_at` column is popular, and then every query has to remember it, and so does every unique index. Often a status such as `archived` says better what happened. Or really delete, and keep a history table.
+- **A reference to "either an order or a product"**, with `target_type` and `target_id`, can't have a foreign key. Two columns that may be null, and a check that exactly one is set, can.
+
+---
+
+## Try it yourself
+
+Take a table that you know well and ask of it:
+
+1. Which column is a fact about something else?
+2. Which combination of values would be nonsense, and what stops it?
+3. Which rule exists only in the application? Search the data for rows that break it. There are nearly always some.
+
+The third is the most instructive. A constraint can't be added while the data violates it, so the attempt tells you the truth about your data.
+
+---
+
+## Common questions
+
+**Isn't business logic in the database bad?** Long procedures are hard to test and to deploy, that's true. A constraint isn't logic. It's a description of what the data *is*.
+
+**Do I need constraints if I use an ORM?** Yes. An ORM's uniqueness check is the "check in the code" from the beginning of this article: first a `select`, then an `insert`.
+
+**Aren't foreign keys too slow for big systems?** Some very large systems do without them, mostly because their data is [spread over several servers](/blog/partitioning-and-sharding), where a foreign key can't reach. They pay with background jobs that look for orphans. Start with them. Removing one takes a millisecond.
+
+**Isn't a document database simpler?** The questions are the same: [what belongs together, and what is a fact of its own](/blog/how-mongodb-works). Only the answer to *"who checks it?"* changes.
+
+---
+
+## Looking back
+
+A schema is a set of promises. *Every order has a customer. An address belongs to one account. A room has one guest.* Written in the code, they are intentions, and they hold until two requests arrive together or somebody runs a script. Written in the schema, they are facts, and all the code that reads the data may rely on them.
+
+The price is that a promise is harder to change than an intention. In my lab, turning an `int` into a `bigint` stopped a busy table for six seconds. How to do that, and most other changes, without anybody noticing is the next part.
+
+**Next:** [Changing a table while people use it](/blog/zero-downtime-migrations)

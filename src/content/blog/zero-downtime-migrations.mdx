@@ -1,0 +1,258 @@
+---
+title: "Zero-Downtime Migrations: Changing a Table While People Use It"
+excerpt: "Adding a column took one millisecond and nobody noticed. Adding a column with a different default took 9.6 seconds, and nobody could read the table. I changed the schema of a busy table in every common way and measured the longest wait: locks, the lock queue, backfills, renames."
+publishedAt: 2026-12-27T11:00:00Z
+readingTime: 10
+tags: ["databases", "migrations", "postgres", "locks"]
+series: databases
+---
+
+These two lines look almost the same:
+
+```sql
+alter table orders add status text not null default 'new';
+alter table orders add ref uuid default gen_random_uuid();
+```
+
+I ran both on a table with 3 million rows, while eight workers kept reading and writing it. The first took **3 milliseconds**. The second took **9.6 seconds**, and during that time nobody could read a single order.
+
+On a laptop with an empty database, both feel instant. That's why this kind of mistake is usually found in production.
+
+**The short version:** most schema changes need a lock on the whole table, but only for a moment. They become dangerous when they do slow work while holding it, or when they have to *wait* for it, because everybody else then waits behind them. So: split a change into a quick part and a slow part that doesn't block, set a `lock_timeout`, fill in data in small batches, and never rename or remove anything that running code still uses.
+
+This is part 13 of a series on databases, after [schema design](/blog/schema-design). The measurements are from Postgres 18 on my laptop.
+
+---
+
+## What the traffic notices
+
+The setup: an orders table with 3 million rows, 369 MB. Four workers read random orders and four update them, all the time. Meanwhile I change the table and record the longest time that any read and any write had to wait.
+
+| Change | Took | Longest read | Longest write |
+|---|---|---|---|
+| add a column | 1 ms | 1 ms | 3 ms |
+| add a column, default `'new'` | 3 ms | 3 ms | 3 ms |
+| add a column, default `gen_random_uuid()` | 9,602 ms | **9,589 ms** | **9,598 ms** |
+| change `id` from `int` to `bigint` | 6,196 ms | **6,170 ms** | **6,171 ms** |
+| drop a column | 1 ms | 1 ms | 2 ms |
+| `create index` | 2,276 ms | 57 ms | **2,279 ms** |
+| `set not null` | 241 ms | **240 ms** | **240 ms** |
+| add a foreign key | 401 ms | 1 ms | **400 ms** |
+
+My table is small. The slow ones grow with the number of rows: with 300 million instead of 3 million, 9.6 seconds become something like a quarter of an hour.
+
+There are three groups in there:
+
+```mermaid
+flowchart TB
+  Q{"What does it<br/>have to do?"}
+  Q -->|"write a note in<br/>the catalog"| A["A moment,<br/>whatever the size"]
+  Q -->|"read every row<br/>to check or index it"| B["Slow. Blocks writes,<br/>sometimes reads"]
+  Q -->|"write every<br/>row again"| C["Slowest.<br/>Blocks everything"]
+```
+
+**A note in the catalog.** Postgres doesn't touch the rows when you add a column with a fixed default. It writes down *"rows that don't have this column yet: 'new'"*. Dropping a column only hides it.
+
+**Rewriting.** A random UUID is different for every row, so there's no note to write. A `bigint` is wider than an `int`, so every row has to be written again. All that happens under the strictest lock, which even stops reading.
+
+**Reading.** An index or a check needs to see every row, and nothing may change meanwhile.
+
+---
+
+## The safe version of each
+
+For the slow ones there's nearly always a way in two steps: a quick one that takes the lock, and a slow one that doesn't block.
+
+| Instead of | Do this | Longest wait |
+|---|---|---|
+| `create index` | `create index concurrently` | 2,279 → 38 ms |
+| `set not null` | a `check` that's `not valid`, validate it, then `set not null` | 240 → 3 ms |
+| add a foreign key | add it `not valid`, then validate it | 400 → 1 ms |
+| a column with a changing default | add it empty, set the default, fill in the old rows | see below |
+| change a type | a new column next to the old one | see below |
+
+```sql
+-- From now on, new rows are checked. Old ones aren't yet.
+alter table orders add constraint has_customer
+  check (customer_id is not null) not valid;
+
+-- Checks the old rows. Reads and writes continue.
+alter table orders validate constraint has_customer;
+
+-- Postgres sees the proof and doesn't look again.
+alter table orders alter customer_id set not null;
+alter table orders drop constraint has_customer;
+```
+
+Since version 18, Postgres also accepts `not valid` for `not null` directly, which saves the detour.
+
+Three things to know about `create index concurrently`:
+
+- It takes longer. Here it was 3.5 seconds instead of 2.3, because it reads the table twice.
+- It can't run inside a transaction, so most migration tools need a setting for it.
+- If it fails, it leaves an *invalid* index behind that costs time on every write and helps nobody. Drop it and try again.
+
+---
+
+## The queue behind an instant change
+
+Now the trap that surprises people who know everything above.
+
+Adding a column takes a millisecond. But it needs the table for itself for that millisecond, so it has to wait until everybody else is done. Somebody is running a report that takes three seconds. What happens to all the others?
+
+![A narrow bridge: a slow lorry, the report, is on it. The alter table waits behind it because it needs the bridge for itself. All the small cars, ordinary reads that would have fitted next to the lorry, now wait behind the alter table.](/blog/databases/lock-queue.svg)
+
+The reads could have run next to the report. They did so until a moment ago. But Postgres serves the queue in order, and a waiting `alter table` stands in front of them.
+
+```mermaid
+sequenceDiagram
+  participant R as Report
+  participant T as orders
+  participant M as Migration
+  participant U as Users
+  R->>T: a long select
+  M->>T: alter table: wait
+  U->>T: select: wait behind it
+  Note over U: 2.5 seconds, for everybody
+  R-->>T: done
+  M->>T: 1 ms
+  U->>T: go on
+```
+
+I measured it: the longest read waited **2,503 ms** for a change that takes one. With a report of ten minutes, it would have been ten minutes. And the report doesn't have to be a report. A console where somebody typed `begin` and went to lunch does the same.
+
+The cure is to give up quickly and try again:
+
+```sql
+set lock_timeout = '50ms';
+alter table orders add c text;
+-- ERROR: canceling statement due to lock timeout
+-- wait a little, try again
+```
+
+The migration then needed 9 tries, and finished at the same time as before. But the longest wait for a user was **125 ms** instead of 2.5 seconds. Every try holds up the queue for 50 ms at most, and between the tries everybody gets through.
+
+If you take one thing from this article, take this: **set a `lock_timeout` in every migration.** Many tools let you do it once, for all of them.
+
+---
+
+## Filling in the old rows
+
+A new column is empty for all the existing rows, and you want to calculate its value. One `update` does it:
+
+```sql
+update orders set amount_cents = amount * 100;
+```
+
+| | Took | Longest write | The table grew |
+|---|---|---|---|
+| one update | 21.8 s | **21.7 s** | 379 → 795 MB |
+| batches of 5,000 rows | 25.7 s | **0.3 s** | 397 → 485 MB |
+
+An `update` locks each row it changes until the transaction *ends*. A customer whose order was changed in the first second waits for the twentieth. And because [an update writes a new version of the row](/blog/mvcc-and-isolation-levels), the table doubles.
+
+In batches, each transaction is short:
+
+```sql
+update orders set amount_cents = amount * 100
+where id >= $1 and id < $1 + 5000
+  and amount_cents is null;
+```
+
+Go through the ids in steps, commit after each one, and rest for a moment. The last condition makes it safe to stop and start again at any point. Now and then a `vacuum` makes the space of the old versions reusable, which is why the table grew by a quarter and not by double.
+
+It took a bit longer in total. Nobody was waiting for the total.
+
+If you have [replicas](/blog/replication-and-failover), watch how far they are behind while it runs, and slow down when they can't keep up.
+
+---
+
+## Renaming: old and new code at the same time
+
+`alter table orders rename note to remark` takes a millisecond and rewrites nothing. It's still one of the best ways to break an application.
+
+During a deploy, old and new servers run next to each other for a while. The old ones write to `note`, the new ones to `remark`. Whatever the column is called, one of them is wrong. In my test, **100 of 200 requests failed**.
+
+You can't change the table and all the servers in the same instant. So make sure that you never have to: **expand, then contract**.
+
+```mermaid
+flowchart TB
+  A["1. Add remark"] --> B["2. Deploy: write both,<br/>read note"]
+  B --> C["3. Fill in the old rows,<br/>in batches"]
+  C --> D["4. Deploy: read remark,<br/>still write both"]
+  D --> E["5. Deploy: only remark"]
+  E --> F["6. Drop note"]
+```
+
+In the same test with these steps, 0 of 200 requests failed at every step.
+
+The rule behind it: **at every moment, the schema must fit the code that's running *and* the code that was running before.** That's what makes a rollback possible, too. After step 4 you can still go back, because `note` is up to date. After step 6 you can't, so wait a few days before it.
+
+The order matters in two places. The backfill comes *after* the last server that writes only `note` is gone, or it misses rows. And before you drop a column, no running code may mention it. Some ORMs load the list of columns when they start and name them all, so tell yours to ignore the column one deploy earlier.
+
+Do you really need the rename? Six steps for a nicer name is a lot. Often it's enough to change the name in the code and leave the column alone.
+
+### The same way, a wider id
+
+Changing `id` from `int` to `bigint` is the same dance with a deadline, since an `int` ends at 2,147,483,647:
+
+1. Add `id_new bigint`, and a trigger that fills it on every insert and update.
+2. Fill in the old rows in batches.
+3. Create a unique index on it, `concurrently`, and prove that it's `not null`, as above.
+4. In one short transaction with a `lock_timeout`: swap the names, and make the new index the primary key.
+
+And every table that refers to it needs the same. That's why the [previous part](/blog/schema-design) said: start with `bigint`. You can see how close you are:
+
+```sql
+select last_value, round(100.0 * last_value / 2147483647, 1) as percent
+from orders_id_seq;
+```
+
+---
+
+## A checklist for a migration
+
+1. How big is the table in **production**? Below some 100,000 rows, most of this doesn't matter.
+2. Does the change write a note, read every row, or write every row?
+3. Is `lock_timeout` set?
+4. Does the code that's running *now* work with the new schema? And the previous version?
+5. Are the schema change and the backfill in separate migrations? Together, the lock is held for the whole backfill.
+6. What do I do when it stops halfway?
+
+And look for `drop`, `rename`, `type` and `set not null` in the review of every migration. There are linters that do it for you, such as `squawk` for Postgres.
+
+---
+
+## Try it yourself
+
+You need two terminals and any table.
+
+1. In the first: `begin; select count(*) from orders;` and leave it open.
+2. In the second: `alter table orders add x int;`. It hangs.
+3. In a third: `select 1 from orders limit 1;`. It hangs too, although it only reads.
+4. Look at who is waiting for whom: `select pid, pg_blocking_pids(pid), query from pg_stat_activity where wait_event_type = 'Lock';`
+5. Type `commit;` in the first, and watch everything go through at once.
+
+---
+
+## Common questions
+
+**What about MySQL?** The principles are the same, the details aren't. Many changes can run *in place* or instantly, and there's a similar queue behind a waiting change. For large tables, people often use `gh-ost` or `pt-online-schema-change`, which build a copy of the table next to it and swap them. A schema change in MySQL can't be rolled back as part of a transaction, in Postgres it can.
+
+**Should migrations run automatically with the deploy?** The quick ones, yes, before the new code starts. Backfills and `concurrently` better run separately, so a deploy doesn't wait for hours.
+
+**Why did even the batches have a wait of 0.3 seconds?** Reads had it too, and reads don't wait for row locks. So it wasn't locking. Most likely my disk was busy with all the writing. Smaller batches and longer breaks help.
+
+**Can't I just do it at night?** If you have a night, and customers who accept a pause, a maintenance window is honest and simple. Six deploys to save four seconds at 3 a.m. isn't always the better engineering.
+
+---
+
+## Looking back
+
+Nothing in this article makes a change faster. The safe index took longer than the unsafe one, the batches took longer than the single update, and a rename turned into six steps. What gets shorter is the time that anybody has to *wait*.
+
+That's the trade: more steps, each one small, each one possible to undo. It works because in every step, the old and the new both fit.
+
+One change is bigger than all of these, and it's when the table itself no longer fits.
+
+**Next:** [Partitioning and sharding](/blog/partitioning-and-sharding)
