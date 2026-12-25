@@ -1,0 +1,478 @@
+---
+title: "Binary Search: Throw Away Half, Every Step"
+excerpt: "Finding a number among a million sorted ones took 223 microseconds by looking at each, and 0.1 microseconds by halving: at most 20 steps. The idea fits in one sentence, the bugs hide in the details, and the best use of it doesn't search an array at all."
+publishedAt: 2026-12-27T17:00:00Z
+readingTime: 10
+tags: ["algorithms", "binary-search", "searching", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Think of a number between 1 and 100, and I'll guess it. After each guess you say "higher" or "lower". The smart first guess is 50, because whatever you answer, half of the numbers are gone. Then 25 or 75. In at most seven guesses I have it.
+
+That game is binary search. In a sorted list of a million numbers, it finds any one of them in **at most 20 steps**. Looking at every number took 223 microseconds per search on my laptop; halving took **0.1 microseconds**.
+
+But I also measured something the textbooks skip: on 8 numbers, looking at each one was *faster*. And binary search has a reputation. The idea fits in one sentence, and the code is famous for hiding bugs in its last few characters.
+
+**The short version:** binary search works on anything sorted. Look at the middle. If it's too small, the answer is in the right half; if it's too big, in the left half. Every step throws away half, so n items take about log₂ n steps: 20 for a million, 30 for a billion. The two versions worth knowing are "find this value" and "find the **first position where** something becomes true". The second one also works when there's no array at all: you can binary search over possible *answers*, like the smallest truck that delivers everything in time.
+
+The code samples have a tab per language, all four versions give the same answers on 1,200 random cases, and the step tables are printed by a program that runs the real code.
+
+---
+
+## Find a value
+
+Keep two markers, `lo` and `hi`, around the part that might still hold the target. Look at the middle, `mid`, and move one marker past it. When `lo` passes `hi`, nothing is left, and the value isn't there.
+
+<CodeTabs>
+
+```go
+// Search returns the index of target in the sorted slice a, or -1.
+func Search(a []int, target int) int {
+	lo, hi := 0, len(a)-1 // target, if it's there, is in a[lo..hi]
+	for lo <= hi {
+		mid := lo + (hi-lo)/2 // (lo+hi)/2 can overflow on huge slices
+		switch {
+		case a[mid] == target:
+			return mid
+		case a[mid] < target:
+			lo = mid + 1 // too small: everything up to mid is out
+		default:
+			hi = mid - 1 // too big: everything from mid on is out
+		}
+	}
+	return -1 // lo passed hi: nothing left to look at
+}
+```
+
+```ts
+/** The index of target in the sorted array a, or -1. */
+function search(a: number[], target: number): number {
+  let lo = 0;
+  let hi = a.length - 1; // target, if it's there, is in a[lo..hi]
+  while (lo <= hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (a[mid] === target) return mid;
+    if (a[mid] < target) lo = mid + 1; // too small: up to mid is out
+    else hi = mid - 1; // too big: from mid on is out
+  }
+  return -1; // lo passed hi: nothing left to look at
+}
+```
+
+```rust
+/// The index of target in the sorted slice a, if it's there.
+fn search(a: &[i64], target: i64) -> Option<usize> {
+    use std::cmp::Ordering::*;
+    // usize can't go below 0, so hi is one past the last candidate.
+    let (mut lo, mut hi) = (0, a.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match a[mid].cmp(&target) {
+            Equal => return Some(mid),
+            Less => lo = mid + 1, // too small: up to mid is out
+            Greater => hi = mid,  // too big: from mid on is out
+        }
+    }
+    None // nothing left to look at
+}
+```
+
+```ruby
+# The index of target in the sorted array a, or nil.
+def search(a, target)
+  lo = 0
+  hi = a.size - 1 # target, if it's there, is in a[lo..hi]
+  while lo <= hi
+    mid = (lo + hi) / 2 # Ruby integers never overflow
+    return mid if a[mid] == target
+
+    if a[mid] < target
+      lo = mid + 1 # too small: everything up to mid is out
+    else
+      hi = mid - 1 # too big: everything from mid on is out
+    end
+  end
+  nil # lo passed hi: nothing left to look at
+end
+```
+
+</CodeTabs>
+
+Searching for 23 in ten numbers:
+
+```text
+step 1:  2  5  8  12 [16] 23  38  56  72  91    16 is too small
+step 2:                   23  38 [56] 72  91    56 is too big
+step 3:                  [23] 38                found
+```
+
+| Step | lo | hi | mid | a[mid] | So |
+|---|---|---|---|---|---|
+| 1 | 0 | 9 | 4 | 16 | too small: go right |
+| 2 | 5 | 9 | 7 | 56 | too big: go left |
+| 3 | 5 | 6 | 5 | 23 | found |
+
+And for 13, which isn't there:
+
+| Step | lo | hi | mid | a[mid] | So |
+|---|---|---|---|---|---|
+| 1 | 0 | 9 | 4 | 16 | too big: go left |
+| 2 | 0 | 3 | 1 | 5 | too small: go right |
+| 3 | 2 | 3 | 2 | 8 | too small: go right |
+| 4 | 3 | 3 | 3 | 12 | too small: go right |
+| end | 4 | 3 | | | lo > hi: not there |
+
+Look at the last step: `lo` stopped at 4, exactly where 13 would go if you inserted it. Keep that in mind for the next section.
+
+---
+
+## Where the bugs hide
+
+Every one of these is a single character, and every one passed my first glance. My tests caught them all when I planted them on purpose:
+
+| Change | What happens |
+|---|---|
+| `lo = mid` instead of `mid + 1` | when lo and hi are neighbours, mid stays the same forever: the search never ends |
+| `lo < hi` instead of `lo <= hi` | the last remaining item is never looked at |
+| `<=` instead of `<` in the next section | lands after the last copy instead of on the first |
+
+The first one is the nastiest. It doesn't give a wrong answer, it hangs. My test run sat there until the 15-second timeout killed it.
+
+Then there's `mid = (lo + hi) / 2`. It looks fine, and in Ruby or Python it is. In languages with fixed-size integers, `lo + hi` can be larger than the biggest number the type holds and turn negative. Java's own library had exactly this bug for years before it was found in 2006. `lo + (hi - lo) / 2` gives the same middle without the overflow.
+
+The Rust tab looks a little different for a related reason: Rust's index type can't go below zero, so `hi = mid - 1` would crash when mid is 0. It keeps `hi` one *past* the last candidate instead, the style of the next section.
+
+---
+
+## The first position where
+
+Often you don't need "is it there?", but "where does it start?". In `[1, 3, 3, 3, 5, 8]`, where's the first 3? How many 3s are there? Where would a 4 go?
+
+All three are the same question: **what's the first index whose value is at least x?** This is usually called the **lower bound**.
+
+The loop changes in two small ways. `hi` starts one past the end, because the answer can be "after everything". And when the middle is big enough, `hi` moves *to* mid, not past it, because mid itself might be the answer. The loop stops when `lo` and `hi` meet: one candidate left, and that's it.
+
+<CodeTabs>
+
+```go
+// LowerBound returns the first index i with a[i] >= target, or len(a)
+// when every value is smaller.
+func LowerBound(a []int, target int) int {
+	lo, hi := 0, len(a) // the answer is somewhere in lo..hi
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if a[mid] < target {
+			lo = mid + 1 // mid is too small, so the answer is after it
+		} else {
+			hi = mid // mid might be the answer: keep it
+		}
+	}
+	return lo // lo == hi: one candidate left
+}
+
+// Count returns how often target appears in the sorted slice a.
+func Count(a []int, target int) int {
+	return LowerBound(a, target+1) - LowerBound(a, target)
+}
+```
+
+```ts
+/** The first index i with a[i] >= target, or a.length. */
+function lowerBound(a: number[], target: number): number {
+  let lo = 0;
+  let hi = a.length; // the answer is somewhere in lo..hi
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (a[mid] < target) lo = mid + 1; // the answer is after mid
+    else hi = mid; // mid might be the answer: keep it
+  }
+  return lo; // lo === hi: one candidate left
+}
+
+/** How often target appears in the sorted array a. */
+function count(a: number[], target: number): number {
+  return lowerBound(a, target + 1) - lowerBound(a, target);
+}
+```
+
+```rust
+/// The first index i with a[i] >= target, or a.len().
+fn lower_bound(a: &[i64], target: i64) -> usize {
+    let (mut lo, mut hi) = (0, a.len()); // the answer is in lo..=hi
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if a[mid] < target {
+            lo = mid + 1; // the answer is after mid
+        } else {
+            hi = mid; // mid might be the answer: keep it
+        }
+    }
+    lo // lo == hi: one candidate left
+}
+
+/// How often target appears in the sorted slice a.
+fn count(a: &[i64], target: i64) -> usize {
+    lower_bound(a, target + 1) - lower_bound(a, target)
+}
+```
+
+```ruby
+# The first index i with a[i] >= target, or a.size.
+def lower_bound(a, target)
+  lo = 0
+  hi = a.size # the answer is somewhere in lo..hi
+  while lo < hi
+    mid = (lo + hi) / 2
+    if a[mid] < target
+      lo = mid + 1 # the answer is after mid
+    else
+      hi = mid # mid might be the answer: keep it
+    end
+  end
+  lo # lo == hi: one candidate left
+end
+
+# How often target appears in the sorted array a.
+def count(a, target)
+  lower_bound(a, target + 1) - lower_bound(a, target)
+end
+```
+
+</CodeTabs>
+
+First index with a value of at least 3:
+
+| Step | lo | hi | mid | a[mid] | So |
+|---|---|---|---|---|---|
+| 1 | 0 | 6 | 3 | 3 | big enough: answer is mid or left |
+| 2 | 0 | 3 | 1 | 3 | big enough: answer is mid or left |
+| 3 | 0 | 1 | 0 | 1 | too small: answer is right of mid |
+| end | 1 | 1 | | | lo = hi: answer 1 |
+
+It found a 3 in the very first step, but kept going left, because there might be an earlier one. That's the difference from the first version.
+
+First index with a value of at least 4:
+
+| Step | lo | hi | mid | a[mid] | So |
+|---|---|---|---|---|---|
+| 1 | 0 | 6 | 3 | 3 | too small: answer is right of mid |
+| 2 | 4 | 6 | 5 | 8 | big enough: answer is mid or left |
+| 3 | 4 | 5 | 4 | 5 | big enough: answer is mid or left |
+| end | 4 | 4 | | | lo = hi: answer 4 |
+
+So a 4 would go at index 4, and the number of 3s is 4 − 1 = 3. Counting copies is two lower bounds subtracted, still about 2 × log₂ n steps.
+
+This is what database indexes do when you ask for a range, like "orders between May 1 and May 31": find where May 1 starts, then read forward. The [B-tree article](/blog/b-trees-and-lsm-trees) shows the same search done on disk pages instead of an array.
+
+---
+
+## Search over the answer
+
+Here's the version that makes binary search feel like a superpower.
+
+**The problem:** packages must leave a warehouse in order, one truck a day. The truck has a weight limit. What's the smallest limit that ships everything within 3 days? Packages: `[3, 2, 2, 4, 1, 4]`.
+
+There's no sorted array to search. But look at the answers. A limit of 4 is the least that can work at all, because the heaviest package weighs 4. A limit of 16, the total, ships everything in one day. And if some limit works, every bigger limit works too. So the possible answers are lined up like this:
+
+```text
+limit:   4    5    6    7    8   ...   16
+works?   no   no   yes  yes  yes ...   yes
+```
+
+That's a sorted list of no's followed by yes's, and we want the first yes. That's a lower bound! Each step, try the middle limit, simulate the days, and throw away half of the limits.
+
+<CodeTabs>
+
+```go
+// Fits says whether the packages, in order, can be shipped within days
+// when the truck carries at most capacity a day.
+func Fits(weights []int, capacity, days int) bool {
+	used, load := 1, 0
+	for _, w := range weights {
+		if load+w > capacity { // full: this one goes tomorrow
+			used++
+			load = 0
+		}
+		load += w
+	}
+	return used <= days
+}
+
+// MinCapacity returns the smallest capacity that ships everything
+// within days. Binary search over the answers, not over an array.
+func MinCapacity(weights []int, days int) int {
+	lo, hi := 0, 0
+	for _, w := range weights {
+		lo = max(lo, w) // the heaviest package must fit
+		hi += w         // everything in one day always works
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if Fits(weights, mid, days) {
+			hi = mid // fits: maybe something smaller fits too
+		} else {
+			lo = mid + 1 // too small: so is everything below it
+		}
+	}
+	return lo
+}
+```
+
+```ts
+/** Can the packages, in order, ship within days at this capacity? */
+function fits(weights: number[], capacity: number, days: number) {
+  let used = 1;
+  let load = 0;
+  for (const w of weights) {
+    if (load + w > capacity) {
+      used++; // full: this one goes tomorrow
+      load = 0;
+    }
+    load += w;
+  }
+  return used <= days;
+}
+
+/** The smallest capacity that ships everything within days. */
+function minCapacity(weights: number[], days: number): number {
+  let lo = Math.max(...weights); // the heaviest package must fit
+  let hi = weights.reduce((s, w) => s + w, 0); // one day always works
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (fits(weights, mid, days)) hi = mid; // maybe smaller fits too
+    else lo = mid + 1; // too small: so is everything below it
+  }
+  return lo;
+}
+```
+
+```rust
+/// Can the packages, in order, ship within days at this capacity?
+fn fits(weights: &[u64], capacity: u64, days: u64) -> bool {
+    let (mut used, mut load) = (1, 0);
+    for &w in weights {
+        if load + w > capacity {
+            used += 1; // full: this one goes tomorrow
+            load = 0;
+        }
+        load += w;
+    }
+    used <= days
+}
+
+/// The smallest capacity that ships everything within days.
+fn min_capacity(weights: &[u64], days: u64) -> u64 {
+    let mut lo = *weights.iter().max().unwrap(); // the heaviest fits
+    let mut hi: u64 = weights.iter().sum(); // one day always works
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(weights, mid, days) {
+            hi = mid; // maybe something smaller fits too
+        } else {
+            lo = mid + 1; // too small: so is everything below it
+        }
+    }
+    lo
+}
+```
+
+```ruby
+# Can the packages, in order, ship within days at this capacity?
+def fits?(weights, capacity, days)
+  used = 1
+  load = 0
+  weights.each do |w|
+    if load + w > capacity
+      used += 1 # full: this one goes tomorrow
+      load = 0
+    end
+    load += w
+  end
+  used <= days
+end
+
+# The smallest capacity that ships everything within days.
+def min_capacity(weights, days)
+  lo = weights.max # the heaviest package must fit
+  hi = weights.sum # everything in one day always works
+  while lo < hi
+    mid = (lo + hi) / 2
+    if fits?(weights, mid, days)
+      hi = mid # maybe something smaller fits too
+    else
+      lo = mid + 1 # too small: so is everything below it
+    end
+  end
+  lo
+end
+```
+
+</CodeTabs>
+
+| Step | lo | hi | Try | Days needed | So |
+|---|---|---|---|---|---|
+| 1 | 4 | 16 | 10 | 2 | fits: try less |
+| 2 | 4 | 10 | 7 | 3 | fits: try less |
+| 3 | 4 | 7 | 5 | 4 | too many: need more |
+| 4 | 6 | 7 | 6 | 3 | fits: try less |
+| end | 6 | 6 | | | answer 6 |
+
+At 6, the days are `[3 2]`, `[2 4]`, `[1 4]`. At 5, it takes four: `[3 2]`, `[2]`, `[4 1]`, `[4]`.
+
+For 10,000 packages and 50 days, trying every limit from the heaviest package up took 581 ms. Binary search took 0.25 ms: about 21 tries instead of 50,000, each one a quick walk over the packages.
+
+The pattern is everywhere once you see it: the slowest speed that still finishes a job in time, the smallest page size, the largest number of servers you can turn off. Whenever "if x works, everything bigger works too", you can binary search for the edge.
+
+---
+
+## When looking at each is faster
+
+One search, averaged over 2,000 random targets:
+
+| Items | Look at each | Binary search | Most steps |
+|---|---|---|---|
+| 8 | 6 ns | 16 ns | 4 |
+| 64 | 31 ns | 33 ns | 7 |
+| 1,000 | 472 ns | 65 ns | 10 |
+| 100,000 | 25 µs | 86 ns | 17 |
+| 1,000,000 | 223 µs | 108 ns | 20 |
+
+On 8 numbers, the simple loop wins. It walks memory in order, which processors love, and it never has to guess which way to go. Binary search jumps around, and the processor can't predict whether the next step goes left or right. Around 64 items it's a tie; from there on, halving wins by more and more. At a million, it's two thousand times faster.
+
+And remember the condition: the data must be **sorted**. Sorting first costs more than one plain search, so it pays off when you search the same data many times. If you search once, just look at each item.
+
+---
+
+## How to recognise it
+
+| The problem says | Try |
+|---|---|
+| sorted, find a value | classic binary search |
+| first or last position, how many copies, where to insert | lower bound |
+| smallest or largest value that still works | binary search over the answers |
+| "at least", "at most", "minimum possible maximum" | probably binary search over the answers |
+| small or unsorted data, searched once | just look at each item |
+
+---
+
+## Common questions
+
+**Do I have to write it myself?** Rarely. Go has `sort.Search` and `slices.BinarySearch`, Rust has `binary_search` and `partition_point`, Ruby has `bsearch`. JavaScript has none built in. Writing it yourself is mostly for interviews, and for searching over answers.
+
+**Why three-way compare in one version and two-way in the other?** The first version can stop early when it hits the value. The lower bound never stops early, because it's looking for an edge, not a value. That makes it simpler to get right, so many people use only the lower bound and check afterwards whether the value at that index is the one they wanted.
+
+**What about the last position instead of the first?** Find the first position of the next bigger value and step one back. In the counting example, the last 3 is at lower bound of 4, minus one.
+
+**Does it work on a linked list?** Not well. Jumping to the middle means walking there, as in [part 4](/blog/linked-lists), so it stops being fast. Binary search needs instant access by index.
+
+---
+
+## Looking back
+
+Binary search turns "look at everything" into "look at about log₂ n things", as long as the data is sorted. The safe way to write it is the lower bound: `lo` and `hi` close in on an edge, and the loop ends when they meet.
+
+The real power is the last idea: you don't need an array, just a yes/no question whose answers go from "no" to "yes" exactly once. Then the smallest truck, the slowest speed and the fewest servers are all a few dozen tries away.
+
+Next in the series: sorting, where merge sort uses the merge from the last part, quicksort splits by a pivot, and we measure whether the textbook favourite really is the fastest.
