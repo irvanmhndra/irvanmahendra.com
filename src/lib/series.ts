@@ -17,9 +17,19 @@ export const SERIES = {
       'The classic patterns for beginners, one family per part: each solved in four languages, every step traced from a real run, and the fast version measured against the obvious one.',
   },
   english: {
-    title: 'English: From Beginner to Scholarship',
+    title: 'English, Level by Level',
     description:
-      'A complete path for Indonesian speakers, from the first sentence to IELTS, scholarship essays and the interview. Written in simple English, with Indonesian where it helps, and exercises with answers in every part.',
+      'A complete course for Indonesian speakers, from the first hello to humour and debate: a map and thirty lessons from A1 to C2, with answers to every exercise. A1 and A2 are explained in Indonesian, the rest in English.',
+  },
+  'english-skills': {
+    title: 'English Skills',
+    description:
+      'Four guides to use next to the lessons, at any level: vocabulary, pronunciation, listening and reading, and speaking. In Indonesian.',
+  },
+  'english-scholarship': {
+    title: 'English for Scholarships',
+    description:
+      'For when your English is around B2 and you want to study abroad: IELTS or TOEFL, the scholarship essay and the interview.',
   },
 } as const
 
