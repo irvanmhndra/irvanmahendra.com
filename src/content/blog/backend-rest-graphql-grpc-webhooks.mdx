@@ -1,0 +1,201 @@
+---
+title: "REST, GraphQL, gRPC and Webhooks: Which One, and When"
+excerpt: "Four ways for programs to talk, compared on the same order: how many round trips, how many bytes, who decides the shape, and who starts the conversation. With a webhook receiver that refuses forgeries, repeats and old recordings."
+publishedAt: 2026-12-26T03:03:00Z
+readingTime: 6
+tags: ["backend", "api", "graphql", "grpc", "webhooks", "learning"]
+series: backend
+level: The API
+---
+
+*"Should we use GraphQL?"* usually gets answered with opinions. It's easier with a smaller question: **who's on the other side, and what do they need?**
+
+A browser you control, a stranger's server, twenty of your own services, and a payment provider that wants to tell *you* something are four different situations.
+
+**The short version:** **REST** is the default: simple, cacheable, everybody can use it. **GraphQL** lets the *client* choose the fields, which helps when many different screens need different slices of the same data; you pay with caching, limits and complexity on the server. **gRPC** is for your own services talking to each other: a strict contract, small binary messages, streaming. A **webhook** turns the arrow around: the other side calls *you* when something happens. For webhooks, check the **signature**, the **age**, and whether you've **seen it before**.
+
+---
+
+## Four conversations
+
+```mermaid
+flowchart TB
+  subgraph You["You ask"]
+    direction TB
+    R["REST<br/>a fixed thing at an address"]
+    G["GraphQL<br/>exactly these fields"]
+    P["gRPC<br/>call a function over there"]
+  end
+  subgraph They["They tell you"]
+    direction TB
+    W["Webhook<br/>they call your URL"]
+  end
+  You ~~~ They
+```
+
+---
+
+## One screen, three requests
+
+An app shows an order: its status, the customer's name and the item names. The lab (`03-styles`) makes every request take 40 ms, like a phone on a mobile network:
+
+```text
+REST, three resources      3 requests   412 bytes  124ms
+REST, ?include=            1 request    433 bytes  41ms
+a query for those fields   1 request    111 bytes  40ms
+```
+
+Two different problems are visible here:
+
+- **Under-fetching**: one screen needs several resources, so the app makes three trips, one after another. That's the 124 ms.
+- **Over-fetching**: the answer has the phone number, the address and the stock level, and the screen needs none of them. That's 433 bytes instead of 111.
+
+Notice the middle line. A REST API with `?include=customer,items` already fixes the expensive problem, the round trips. You don't need a new technology for that.
+
+---
+
+## GraphQL: the client decides
+
+The client sends the shape it wants:
+
+```graphql
+{ order { status customer { name } items { name } } }
+```
+
+and gets back exactly that:
+
+```json
+{"data":{"order":{"customer":{"name":"Sari"},"items":[{"name":"coffee"},{"name":"filter"}],"status":"packed"}}}
+```
+
+(The lab imitates this field selection in twenty lines. A real GraphQL server adds a typed schema, arguments, mutations and much more.)
+
+It shines when **many clients** with **different screens** read the **same connected data**: a web app, two mobile apps and a partner. Each team changes its own query without asking the backend for a new endpoint.
+
+The bill comes on the server side:
+
+| You used to get for free | Now you do it yourself |
+|---|---|
+| caching by URL, in browsers and CDNs | every request is a `POST` to one address |
+| a status per request | usually `200`, with an `errors` list inside |
+| a known cost per endpoint | a client can ask for orders → items → orders → items…, so you limit depth and cost |
+| one query per endpoint | each field loads itself, which leads straight to N+1 queries ([part 12](/blog/backend-performance)), so you batch |
+| permissions per endpoint | permissions per field |
+
+If you have one frontend and it's written by the same team, those costs usually outweigh the gain.
+
+---
+
+## gRPC: a function on another machine
+
+You write the contract first, in a `.proto` file:
+
+```protobuf
+service Shop {
+  rpc GetOrder(GetOrderRequest) returns (Order);
+  rpc WatchOrder(GetOrderRequest) returns (stream Order);
+}
+
+message Order {
+  int64 id = 1;
+  string status = 2;
+  string customer = 3;
+  repeated Item items = 4;
+}
+```
+
+A tool generates the client and the server from it, in most languages. Calling another service looks like calling a function, and a wrong field name fails at compile time, not in production. Messages travel as **protobuf**, a binary format:
+
+```text
+JSON      134 bytes  {"id":7,"status":"packed","customer":"Sari","items":[...
+protobuf   48 bytes  08 07 12 06 70 61 63 6b 65 64 1a 04 53 61 72 69...
+write+read JSON         2454 ns each
+write+read protobuf      557 ns each
+```
+
+It's smaller because it doesn't repeat the names. `08 07` means *field 1 is 7*; `12 06 …` means *field 2, six bytes: packed*. That's also why **field numbers are forever**: rename a field freely, but never reuse its number.
+
+It's about four times faster here, but look at the unit: two **microseconds** saved per message. Next to a 1 ms network trip, nobody notices, until you do it a hundred thousand times a second.
+
+And it **streams**, over one connection:
+
+```text
+WatchOrder(7) -> packed
+WatchOrder(7) -> on the way
+WatchOrder(7) -> delivered
+```
+
+What it costs: browsers can't speak it directly (you need a proxy such as gRPC-Web), you can't read it with `curl`, and long-lived connections need a load balancer that understands HTTP/2. In Kubernetes, a plain Service sends all calls of one connection to the same Pod: see [service meshes](/blog/infra-service-mesh).
+
+---
+
+## Webhooks: don't call us, we'll call you
+
+You sent a customer to a payment page. When do you know they paid? You could ask the provider every five seconds (**polling**), which is mostly the answer *"not yet"*. Or they can call you: you register `https://shop.example/hooks/payment`, and they `POST` to it.
+
+But that URL is public. **Anyone** can post *"order 7 is paid"* to it. So the sender signs the message with a secret you both know:
+
+```mermaid
+sequenceDiagram
+  participant P as Payment provider
+  participant Y as Your endpoint
+  participant Q as Your queue
+  P->>Y: event, timestamp, signature
+  Note over Y: 1. signature right?<br/>2. recent?<br/>3. seen before?
+  Y->>Q: store it
+  Y-->>P: 200, quickly
+  Note over Q: do the real work later
+```
+
+The lab's receiver, given four messages:
+
+```text
+from the real sender         200 handled
+the same event again         200 already handled
+body changed on the way      401 bad signature
+a recording from an hour ago 401 too old
+```
+
+Each line is one check:
+
+1. **The signature** (an HMAC over the timestamp and the body). Calculate it over the **raw bytes** you received. If you parse the JSON and write it out again, the spacing changes and the signature never matches: the most common webhook bug. Compare with a constant-time function, not `==`.
+2. **The age.** The timestamp is part of what's signed, so an old recording can't be given a new date.
+3. **The event id.** Senders retry when they don't hear a `200`, so you **will** get some events twice. Answer the repeat with `200` too, or they'll keep trying.
+
+Three more habits:
+
+- **Answer fast, work later.** Senders give up after a few seconds. Save the event, answer, and let a job do the rest ([part 10](/blog/backend-background-jobs)).
+- **Don't trust the order.** "Refunded" can arrive before "paid". Treat an event as a hint, and ask the provider's API for the current state.
+- **Have a net.** Webhooks get lost during your outage. A job that compares both sides once a day finds what's missing, as in [the payment system](/blog/designing-a-payment-system).
+
+---
+
+## Choosing
+
+| Who's on the other side? | Start with |
+|---|---|
+| your own web or mobile app | REST, with `include` for busy screens |
+| other companies | REST: they can use it in an afternoon |
+| many teams with many different screens | GraphQL, if you can carry the server side |
+| your own services, lots of calls | gRPC |
+| somebody who needs to know when it happens | a webhook |
+| a browser that needs live updates | [server-sent events or WebSockets](/blog/designing-discord) |
+
+They mix well. A common shape: REST for the outside, gRPC between services, webhooks for partners.
+
+---
+
+## Try it yourself
+
+In the lab, remove the timestamp from the signed text (sign only the body) and send the hour-old recording with a fresh timestamp. It gets in.
+
+---
+
+## Remember
+
+- **REST by default.** Fix chatty screens with `include` before changing technology.
+- **GraphQL** moves choices to the client, and caching, limits and permissions to you.
+- **gRPC**: strict contracts between your own services. Field numbers are forever.
+- **Webhooks**: check signature over the raw body, age, and repeats. Answer fast, work later.
+
+All four carry a line that says who's calling. Where does it come from? [Part 4: passwords, sessions and JWTs](/blog/backend-login-sessions-jwt).

@@ -1,0 +1,189 @@
+---
+title: "Performance: Measure First, Then Fix the One Thing That Matters"
+excerpt: "The average said 69 ms and hid a two-second wait. Fifty-one queries became two. A bigger connection pool made every query slower. How to find what's really slow, and the usual suspects, each one measured."
+publishedAt: 2026-12-26T03:12:00Z
+readingTime: 7
+tags: ["backend", "performance", "postgres", "learning"]
+series: backend
+level: Keeping it good
+---
+
+*"The app is slow."* Somebody suggests rewriting it in another language. Somebody suggests Redis. Somebody has already started replacing a loop with a cleverer loop.
+
+Nobody has asked: **which** request, and **where** does its time go? Without that, you're not optimizing. You're guessing, with extra work.
+
+**The short version:** look at **percentiles**, not averages: the lab's average of 69 ms hides a p99 of two seconds, and a page that makes 20 such calls hits a slow one a third of the time. Then find where the time goes, with a trace for waiting and a **profile** for calculating. In web backends it's nearly always the database, and most often **N+1 queries**: 51 trips instead of 2, 70 ms instead of 3.4. A bigger **connection pool** isn't faster: beyond a small number, each query just gets slower. And never hold a connection while waiting for somebody else.
+
+---
+
+## The average lies
+
+10,000 requests. Most take around 30 ms, and 2% run into something slow (invented numbers, from `12-performance`):
+
+```text
+average 69ms   p50 27ms   p95 54ms   p99 2.037s
+```
+
+**p50** (the median) is the normal experience. **p99** means one in a hundred is slower than this. The average, 69 ms, is nobody's experience: too slow for most, and it hides the two seconds completely.
+
+*"It's only 1%."* But a page rarely makes one call:
+
+```text
+a page that makes 20 such calls meets a slow one 33% of the time
+```
+
+A rare problem per request is a common problem per page. And the customers with the most data are often both your slowest and your best.
+
+So: a graph of p50, p95 and p99 **per endpoint**, and start with the one where *slowness × traffic* is largest. A report that takes 8 seconds once a day matters less than a 300 ms call on every page. How to collect them: [observability](/blog/infra-observability).
+
+---
+
+## Waiting or working?
+
+```mermaid
+flowchart TB
+  S["A slow request"] --> Q{"Is the processor busy?"}
+  Q -->|"no: it waits"| T["Trace: which call<br/>takes the time?"]
+  Q -->|"yes: it works"| P["Profile: which function<br/>takes the time?"]
+  T --> D["queries, other services,<br/>locks, a full pool"]
+  P --> C["a loop, JSON, regular<br/>expressions, images"]
+```
+
+A typical web request spends most of its life **waiting**. That's why changing the programming language so often changes nothing.
+
+---
+
+## Suspect 1: N+1
+
+Show 50 orders with their lines. The code reads the orders, then loops and reads the lines of each. The lab puts the database 1 ms away, a normal distance inside one region:
+
+```text
+1 + 50 queries    70.2ms  (250 lines)
+2 queries          3.4ms  (250 lines)
+```
+
+![Fetching fifty groceries with fifty trips to the shop, or with one list](/blog/backend/n-plus-one-shopping.svg)
+
+Every query is fast. If you look at the slowest queries, you'll find nothing. There are just 51 of them, each with a trip there and back.
+
+```sql
+select order_id, item from lines where order_id = $1;          -- 50 times
+select order_id, item from lines where order_id = any($1);     -- once, with 50 ids
+```
+
+ORMs create this silently, because `order.lines` looks like a harmless field. Every ORM has a way to load it ahead (*preload*, *include*, *eager load*). To find it: **count the queries per request**, and write the count in the log. An endpoint whose count grows with its data has an N+1.
+
+On your laptop you'll never notice, since the database is 0.05 ms away.
+
+---
+
+## Suspect 2: the index
+
+A query that reads a million rows to return ten. `explain analyze` shows it in a minute, and an index is often one line. There's a whole article on [why the database sometimes ignores your index](/blog/query-planner-and-indexes), so only this here: check it **before** caching, and with a realistic amount of data. With 100 rows, everything is fast.
+
+Also: select only the columns you need, and [never without a limit](/blog/backend-pagination).
+
+---
+
+## Suspect 3: the pool
+
+Opening a database connection is slow, so the app keeps some open and shares them: the **connection pool**. When requests wait for a connection, the reflex is to make it bigger. 200 requests at once, each with one heavy query, on 8 cores:
+
+```text
+pool of  1   all done in  920ms   one query takes   4.3ms
+pool of  4   all done in  240ms   one query takes   4.8ms
+pool of 10   all done in  170ms   one query takes   8.2ms
+pool of 50   all done in  181ms   one query takes  41.1ms
+pool of 90   all done in  192ms   one query takes  76.8ms
+```
+
+From 1 to 10 it helps. After that, nothing gets done sooner, and each query takes ten times longer. The database has 8 cores (and here it shares them with the app). With 90 queries at once, they just take turns, while holding memory and locks.
+
+**A line in front of the database is better than a crowd inside it.** Start around twice the number of the database's cores, for **all your servers together**, and measure. Ten servers with a pool of 50 are 500 connections, and Postgres allows 100 by default. Beyond that you need a pooler in between, such as PgBouncer.
+
+So why do requests wait for a connection? Usually because someone **holds one without using it**:
+
+```text
+connection kept during the call 100 requests in  2.02s, 70 waited over 500 ms for a connection
+connection given back first     100 requests in  210ms, 0 waited over 500 ms for a connection
+```
+
+That's a pool of 10 and a 200 ms call to a partner. In the first version, the call happens inside the transaction. Ten requests hold all ten connections while they wait for somebody else's server, and the database is idle. One slow partner stops your whole app, including pages that have nothing to do with it.
+
+**Never call another service inside a transaction.** Read, let go, call, then open a new one and write. If it has to be reliable, that's [a job](/blog/backend-background-jobs). And give every outside call a **timeout**. Many libraries wait forever by default.
+
+---
+
+## Suspect 4: your own code
+
+Sometimes the processor really is busy. Then a **profiler** looks a hundred times a second at what's running, and adds it up. The lab makes 3 million slugs (`kopi-susu-gula-aren-1-liter`). Of the time spent inside that function:
+
+| Share | What |
+|---|---|
+| 67% | replacing the characters |
+| 30% | **compiling the regular expression** |
+| 3% | making it lowercase |
+
+A third of the time goes into preparing the same pattern again, for every single name. Moving that one line out of the function:
+
+```text
+before 4.175s, after 2.566s
+```
+
+You'd hardly have found it by reading, since the line looks innocent. That's the reason to profile: **it's never where you think**. In web backends the surprises are usually turning large objects into JSON, patterns compiled in a loop, and logging that builds big strings nobody reads.
+
+---
+
+## In which order
+
+```mermaid
+flowchart TB
+  A["1. Measure<br/>which endpoint, p99"] --> B["2. Do less<br/>fewer queries, fewer rows,<br/>no work nobody needs"]
+  B --> C["3. Do it better<br/>index, batch"]
+  C --> D["4. Do it later<br/>a job"]
+  D --> E["5. Do it once<br/>a cache"]
+  E --> F["6. More machines"]
+  F --> A
+```
+
+Everyone starts at 5 or 6, because it feels like progress. But a cache in front of an N+1 is an N+1 with a cache, and more servers put more load on the one database.
+
+**Change one thing at a time**, and measure again. If the number didn't move, take the change back. Code that's more complicated and not faster is just more complicated.
+
+And **know when to stop**. If p99 is 200 ms and people are happy, you're done. The time is better spent on something they asked for.
+
+---
+
+## Try it yourself
+
+Log the number of queries per request in your app for one day. Sort by it. The top of that list is this week's work, and it's probably less than an hour.
+
+---
+
+## Remember
+
+- **p95 and p99**, per endpoint. The average is nobody's experience.
+- **Waiting → trace. Working → profile.** Don't guess.
+- **Count queries per request**: N+1 is the most common of all.
+- **Small pool**, and never hold a connection while waiting for someone else. Timeouts everywhere.
+- Do less, better, later, once, and only then on more machines.
+
+---
+
+## The end of the series
+
+Go back to the ticket from [the beginning](/blog/backend-roadmap): *"Add an endpoint so managers can refund an order."* You can answer all of it now:
+
+| Question | Answer | Part |
+|---|---|---|
+| which address, which codes? | `POST /orders/101/refund`; 409 if it's already refunded | [1](/blog/backend-api-design) |
+| who's asking? | the session | [4](/blog/backend-login-sessions-jwt) |
+| may they, and this one? | `order.refund`, and `company_id` in the query | [6](/blog/backend-access-control) |
+| pressed twice, or by two managers? | one conditional `update` | [8](/blog/backend-concurrency) |
+| the bank is slow? | a job, written in the same transaction | [10](/blog/backend-background-jobs) |
+| the server dies after the bank said yes? | an idempotency key for the bank | [10](/blog/backend-background-jobs) |
+| does it work? | six tests, one of them from the wrong company | [11](/blog/backend-testing) |
+
+It's still about twenty lines of code. Now you know why each of them is there.
+
+From here: the same ideas at full size in [a payment system](/blog/designing-a-payment-system), or a floor below in [how databases work](/blog/b-trees-and-lsm-trees) and [infrastructure](/blog/infra-roadmap).

@@ -36,6 +36,11 @@ export const SERIES = {
     description:
       'From how a computer runs a program to Kubernetes in production: networking, Linux, containers, the cloud and operations, one layer at a time. Lots of diagrams, and an experiment you can run in every part.',
   },
+  backend: {
+    title: 'Backend Fundamentals',
+    description:
+      'The everyday work between the browser and the database: designing an API, logging people in, keeping tenants apart, surviving concurrency, caching, background jobs, testing and performance. Every part has a small program that breaks first and then works.',
+  },
 } as const
 
 export type SeriesKey = keyof typeof SERIES

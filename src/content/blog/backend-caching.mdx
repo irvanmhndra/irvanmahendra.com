@@ -1,0 +1,197 @@
+---
+title: "Caching Without Lying: Hits, Stampedes and Stale Data"
+excerpt: "A cache made a 34 ms query take 127 µs. Then the key expired while 100 people were looking, and the slowest waited 3.5 seconds. Where to cache, how long, and the race that leaves an old price in Redis."
+publishedAt: 2026-12-26T03:09:00Z
+readingTime: 6
+tags: ["backend", "caching", "redis", "performance", "learning"]
+series: backend
+level: Under load
+---
+
+The home page shows the ten best sellers. To find them, the database adds up a million sales. A thousand people a minute open the home page, and the answer is the same for all of them.
+
+So you write it down once and read it out a thousand times. That's all a cache is: **an answer you kept**. The hard part is knowing when it stopped being true.
+
+**The short version:** the usual pattern is **cache-aside**: look in the cache, on a miss ask the database and store the answer with a **time limit** (TTL). In the lab, that's 127 µs instead of 34 ms. Three things go wrong. When a popular key expires, everybody misses together (a **stampede**): let one ask while the others wait. After a change, the cache is **stale**: delete the key, and keep a TTL anyway, because a race can still put the old value back. And keys written together expire together: add some randomness. You don't need to cache much: 1% of the products answered 67% of the reads.
+
+---
+
+## Cache-aside
+
+```mermaid
+flowchart TB
+  A["App"] -->|"1. do you have it?"| R@{ icon: "si:redis", form: "square", label: "Redis" }
+  A -->|"2. on a miss: ask"| P@{ icon: "si:postgresql", form: "square", label: "Postgres" }
+  A -->|"3. keep it for a minute"| R
+```
+
+```text
+miss (ask the database)  34.2ms
+hit  (ask Redis)         127µs
+```
+
+Almost 270 times faster (`09-caching`), and the database has nothing to do. Before you add one, though, ask two questions:
+
+- **Is the query slow because it's hard, or because an index is missing?** A cache over a missing index hides the problem until the cache is empty.
+- **How old may the answer be?** Best sellers: ten minutes, nobody minds. The stock on the checkout page: not one second. If nobody can say, you're not ready to cache it.
+
+And decide what happens when Redis is **down**. The lab's version goes to the database: slower, not broken. But check that the database survives that. A cache that everything depends on is no longer an extra, it's part of the foundation.
+
+---
+
+## Problem 1: everybody misses at once
+
+The key expires. At that moment, 100 people are looking:
+
+```text
+everybody asks           100 database queries, slowest answer 3.485s
+one asks, others wait      1 database queries, slowest answer 62ms
+```
+
+![When the answer on the board is wiped off, either the whole crowd runs to the kitchen, or one person goes and the others wait for the answer](/blog/backend/cache-stampede.svg)
+
+All 100 see an empty cache, and all 100 run the heavy query together. They slow each other down so much that a 34 ms query takes three and a half seconds. If more people keep coming, the database never catches up. This is a **cache stampede**, and it's how a cache turns a small expiry into an outage.
+
+The fix is to let **one** ask, and the others wait for the same answer (often called *single flight*):
+
+```mermaid
+sequenceDiagram
+  participant A as First
+  participant O as 99 others
+  participant C as Cache
+  participant D as Database
+  A->>C: top sellers? nothing
+  Note over A: I'll get it
+  O->>C: top sellers? nothing
+  Note over O: somebody is already asking:<br/>wait
+  A->>D: the heavy query, once
+  D-->>A: answer
+  A->>C: store it
+  A-->>O: here it is
+```
+
+Inside one server, a library does it. With ten servers, that means ten queries instead of a thousand, which is usually fine. If it isn't, use a short lock in Redis. Two other ways: **refresh before it expires** (a job renews the few very popular keys), or **serve the old one** for a few more seconds while one request fetches the new one (*stale-while-revalidate*, which CDNs do too).
+
+---
+
+## Problem 2: the cache is wrong
+
+Someone changes a price from 100 to 120:
+
+```text
+updated, cache forgotten           database 120, cache 100
+```
+
+So after changing the data, **delete the key**. Delete, not update: the next reader stores the right value, and two writers can't store theirs in the wrong order.
+
+That works almost always. Here's the *almost*:
+
+```mermaid
+sequenceDiagram
+  participant R as Slow reader
+  participant C as Cache
+  participant D as Database
+  participant W as Writer
+  R->>C: price? nothing
+  R->>D: read: 120
+  W->>D: update to 150
+  W->>C: delete the key
+  R->>C: store 120
+  Note over C: 120, and nobody will delete it
+```
+
+```text
+deleted, but a slow reader wrote   database 150, cache 120
+after the TTL                      database 150, cache 150
+```
+
+It's [the race from part 8](/blog/backend-concurrency) between two systems that share no transaction. It's rare. On a busy site, rare happens every day. The simple answer is the last line: **every key has a TTL**, even when you delete keys properly. Deleting makes it right quickly; the TTL makes sure it can't stay wrong.
+
+Without a TTL, one lost delete is wrong **forever**, and you'll hear about it from a customer.
+
+---
+
+## Problem 3: they all expire together
+
+At 9:00 a job warms the cache with 10,000 products, each for ten minutes. At 9:10:
+
+```text
+same TTL                  most keys expiring in one second: 10000
+TTL + up to 2 minutes     most keys expiring in one second: 108
+```
+
+Add a random bit to every TTL. One line, and the peak is a hundred times lower.
+
+---
+
+## How much to keep
+
+You'd think you need most of the data in the cache for it to help. But people don't look at everything equally. With 100,000 products, where a few are very popular:
+
+```text
+keep    100 ( 0.1%)  hit rate 45.0%
+keep   1000 ( 1.0%)  hit rate 66.6%
+keep  10000 (10.0%)  hit rate 84.2%
+```
+
+(A simulation: a million reads with a typical "few very popular, many rarely" distribution, dropping whatever wasn't used for longest.) The first 100 products are worth more than the next 900. Memory is limited, so set a maximum and let Redis drop the least used (`maxmemory-policy allkeys-lru`): [how Redis works](/blog/how-redis-works).
+
+**Watch the hit rate.** Below about 50%, ask whether the cache is worth its trouble. And look at the misses: going from 98% to 96% sounds small, and **doubles** the load on your database.
+
+---
+
+## Where to cache
+
+The closer to the user, the faster, and the harder to take back:
+
+```mermaid
+flowchart TB
+  B["Browser<br/>no trip at all"] --> C@{ icon: "si:cloudflare", form: "square", label: "CDN: near the user" }
+  C --> M["Your server's memory<br/>nanoseconds, one per server"]
+  M --> R@{ icon: "si:redis", form: "square", label: "Redis: shared by all servers" }
+  R --> P@{ icon: "si:postgresql", form: "square", label: "Postgres: the truth" }
+```
+
+| Where | Good for | How to take it back |
+|---|---|---|
+| browser | images, scripts, with a hash in the name | you can't: change the name |
+| CDN | public pages and files | purge, takes seconds |
+| your server's memory | settings, small lists | every server has its own copy; keep the TTL short |
+| Redis | shared, medium-sized answers | delete the key |
+
+For the first two, you control it with a header: `Cache-Control: public, max-age=31536000, immutable` for a file whose name changes with its content; `private, no-store` for anything about one person.
+
+---
+
+## The leak
+
+This one is a security problem. The key is `orders:latest`, and the answer depends on **who asks**. The first visitor's orders are stored, and everyone else gets them.
+
+**The key must contain everything the answer depends on**: company, user, language, page, filters.
+
+```text
+orders:latest                          wrong
+company:7:orders:latest:page:1:id      right
+```
+
+The same at the CDN: a page with a name on it, sent without `private`, can be shown to the next visitor. This has happened to large companies, more than once.
+
+And cached **"no"** answers matter too. If someone asks a thousand times for a product that doesn't exist, every one is a miss. Store "doesn't exist" for a few seconds.
+
+---
+
+## Try it yourself
+
+In the lab, change the stampede from 100 people to 300. What happens to the slowest answer with and without single flight? Then look at one page of your own app and write down, next to each number on it, how old it may be. That list is your cache design.
+
+---
+
+## Remember
+
+- **Fix the query first.** Then cache what's read a lot and may be a bit old.
+- **Cache-aside**, delete on change, and **always a TTL**, with some randomness.
+- **One asks, the others wait.**
+- **The key contains everything** the answer depends on, starting with the company.
+- Watch the **hit rate**, and know what happens when the cache is gone.
+
+Some work can't be answered from memory. It can be done later, though. [Part 10: background jobs](/blog/backend-background-jobs).

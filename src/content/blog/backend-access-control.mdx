@@ -1,0 +1,199 @@
+---
+title: "May They? Roles, Ownership and Many Companies in One Database"
+excerpt: "Budi is a manager, so he may refund orders. But this order belongs to another company. The bug that leaks one customer's data to another, the id hiding inside the body, and three layers that catch it when a developer forgets."
+publishedAt: 2026-12-26T03:06:00Z
+readingTime: 6
+tags: ["backend", "security", "multi-tenant", "postgres", "learning"]
+series: backend
+level: Who is asking
+---
+
+Budi is logged in. His address bar says `/orders/101`. He's curious, and changes it to `/orders/201`.
+
+If he sees another company's order, you have the most common serious bug in web applications. It has been at the top of OWASP's list since 2021 under the name **broken access control**. It needs no hacking tools, only a number that's one higher.
+
+**The short version:** there are two questions, and people forget the second. *May this **role** do this kind of thing?* and *may they do it to **this one**?* The first is a table of permissions. The second belongs in **every query**: `where id = $1 and company_id = $2`, with the company taken from the **session**, never from the request. Check the ids **inside the body** too. Answer **404**, not 403, for other people's things. And because someone will forget one day, add layers below: a foreign key that includes the company, **row-level security** in Postgres, and a test that logs in as the wrong company.
+
+---
+
+## Two questions
+
+```mermaid
+flowchart TB
+  R["Budi: refund order 201"] --> Q1{"May a manager<br/>refund orders?"}
+  Q1 -->|"no"| F["403"]
+  Q1 -->|"yes"| Q2{"Is order 201<br/>in Budi's company?"}
+  Q2 -->|"no"| N["404"]
+  Q2 -->|"yes"| OK["refund it"]
+```
+
+---
+
+## Question 1: the role
+
+Give **permissions** names, and make a role a list of them (`06-access`):
+
+```text
+Sari  cashier  order.read    true
+Sari  cashier  order.refund  false
+Budi  manager  order.refund  true
+Budi  manager  staff.manage  false
+```
+
+In the code, ask for the **permission**, not the role: `can(user, "order.refund")`, not `user.role == "manager"`. Then the day somebody wants a "senior cashier" who may refund, you change a list and not forty `if`s.
+
+This is **RBAC**, role-based access control. Three rules keep it healthy:
+
+- **Closed by default.** An unknown permission means no. A new endpoint without a check should fail its tests, not work for everyone.
+- **Check on the server.** Hiding the button in the page is good manners, not security. The endpoint is still there.
+- **Take the role from the database or session**, never from the request. A sign-up form that saves whatever fields arrive will happily save `"role": "owner"`. (That's **mass assignment**: list the fields you accept.)
+
+---
+
+## Question 2: this one
+
+Budi *is* a manager. The role check passes for both orders:
+
+```text
+GET /orders/101  role check only:      200 order 101, total 25000
+GET /orders/101  and company_id = 1:   200 order 101, total 25000
+GET /orders/201  role check only:      200 order 201, total 900000
+GET /orders/201  and company_id = 1:   404 not found
+```
+
+The third line is the leak. The whole fix is half a line of SQL:
+
+```sql
+select id, total from orders where id = $1 and company_id = $2
+```
+
+One system serving many companies (**tenants**) from shared tables is called **multi-tenant**, and this condition is its foundation. Some notes:
+
+- **Put it in the query**, not in an `if` afterwards. Then there's no moment when your code holds data it shouldn't, and lists, counts and updates work the same way.
+- **The company comes from the session.** If the request says `?company_id=2`, that's a wish, not a fact.
+- **Say 404, not 403.** *"Forbidden"* confirms that order 201 exists. With numbers in a row, that's a way to count your customer's orders.
+- **Random ids (UUIDs) help, but don't fix it.** Ids travel: in links, emails, exports. Someone who has the id still shouldn't get in.
+
+Now count the places where it can be forgotten: the detail page, the list, the search, the count at the top, the CSV export, the PDF, the file download, the background job, the admin tool. It's usually not the main page. It's the export somebody added on a Friday.
+
+---
+
+## The id inside the body
+
+This one gets past careful people. Budi creates an order in **his own** company, but the `product_id` in the body belongs to company 2:
+
+```text
+unchecked: 1 row written, and the receipt now shows "secret recipe"
+```
+
+The order had the right company. The product didn't, and the receipt happily joined it in. Budi can now read company 2's product names one by one.
+
+**Every id a client sends has to be checked**: the category, the branch, the table, the role, the parent. A neat way is to let the insert itself look it up:
+
+```sql
+insert into orders (id, company_id, product_id, total)
+select 103, p.company_id, p.id, 1000
+from products p
+where p.id = $1 and p.company_id = $2
+```
+
+```text
+checked:   0 rows written, answer 404
+```
+
+---
+
+## Layer two: the database refuses
+
+You'll check in the code, and one day somebody won't. So make the database unable to store it. Put the company **into the foreign key**:
+
+```sql
+alter table products add unique (company_id, id);
+alter table orders add foreign key (company_id, product_id)
+  references products (company_id, id);
+```
+
+```text
+ERROR: insert or update on table "orders" violates foreign key constraint
+"orders_company_id_product_id_fkey"
+```
+
+An order can now only point at a product **of the same company**, whichever code writes it: the API, a script, or a person at two in the morning.
+
+---
+
+## Layer three: row-level security
+
+The foreign key guards writes. For reads, Postgres has **row-level security** (RLS): a condition the database adds to every query by itself.
+
+```sql
+alter table orders enable row level security;
+create policy tenant on orders
+  using (company_id = nullif(current_setting('app.company', true), '')::int);
+```
+
+At the start of each transaction, the app says who it's working for (`set_config('app.company', '1', true)`). Then a query that **forgot** its company:
+
+```text
+select count(*) from orders
+  as the app, company 1:        2 orders
+  as the app, company 2:        1 orders
+  as the app, company not set:  0 orders
+  as the table's owner:         3 orders  <- the policy doesn't apply to owners and superusers
+```
+
+Look at the last two lines:
+
+- Forgetting to set the company shows **nothing**. That's the right way to fail.
+- The **owner** of the table sees everything. If your app connects as the user that created the tables, which is the default in many setups, RLS is switched on and does nothing at all. Give the app its own user.
+
+One more trap: use the **transaction-local** setting (the `true` above). Connections are shared through a pool, and a setting that stays on the connection becomes the next customer's company.
+
+![Three fences around one company's data: the query, the foreign key and row-level security, so that one forgotten gate doesn't open everything](/blog/backend/three-fences.svg)
+
+RLS isn't free: every table needs its policy, debugging gets harder, and policies that do lookups slow queries down. Many good systems run without it. But if a leak between customers would end the company, it's cheap insurance.
+
+---
+
+## One table or one database each?
+
+| | Shared tables + `company_id` | A schema per company | A database per company |
+|---|---|---|---|
+| a forgotten condition | leaks | mostly safe | safe |
+| 1,000 small customers | easy | migrations get slow | expensive |
+| one noisy customer | slows down others | slows down others | alone |
+| restore one customer's data | hard | medium | easy |
+| report over all customers | one query | awkward | a project |
+
+Most products start with shared tables, and move a very large customer to their own database when that customer asks and pays for it.
+
+---
+
+## The test that catches it
+
+For every resource, one test, always the same:
+
+1. Company A creates a thing.
+2. Log in as company **B**.
+3. Try to read it, list it, change it, delete it, and use its id in a body.
+4. Expect 404, an empty list, and nothing changed.
+
+It's boring, and it finds more real security bugs than any scanner, because a scanner doesn't know that order 201 isn't yours. More about tests in [part 11](/blog/backend-testing).
+
+---
+
+## Try it yourself
+
+Take an app you work on, with two test accounts in different companies. Copy an id from one and use it in the other: in the address, then inside a body. Try the export, too.
+
+---
+
+## Remember
+
+- **Two questions**: may this role, and to this one?
+- **`and company_id = $session`** in every query. Never from the request.
+- **Check ids in the body** as strictly as the one in the address.
+- **404** for what they may not know about.
+- **Layers**: the query, the foreign key, row-level security with a non-owner user, and a test as the wrong company.
+
+Permissions stop people who use your app the way you meant. [Part 7 is about the others](/blog/backend-security-holes).

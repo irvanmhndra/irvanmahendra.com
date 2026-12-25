@@ -1,0 +1,192 @@
+---
+title: "Login: Passwords, Sessions and JWTs"
+excerpt: "What to store instead of a password, why slow is the point, and how a login page can leak who has an account. Then the big question, sessions or JWTs, answered by what happens when somebody logs out."
+publishedAt: 2026-12-26T03:04:00Z
+readingTime: 7
+tags: ["backend", "security", "authentication", "learning"]
+series: backend
+level: Who is asking
+---
+
+HTTP has no memory. Every request arrives like a stranger, including the one right after you logged in.
+
+So login is really two problems. First, **prove who you are once**, with a password. Then, **remember it** for the next thousand requests without asking again. Each has a famous way to do it wrong.
+
+**The short version:** never store passwords, store a **slow, salted hash** (argon2id or bcrypt). Fast hashes are useless here: in the lab, one core tries 18 million SHA-256 guesses a second, and 37 argon2id guesses. After login, hand out either a **session** (a random ticket; the server looks it up) or a **JWT** (a signed note; the server just checks the signature). Sessions can be cancelled at once. JWTs can't: in the lab, a user who logged out is still let in. **Use sessions unless you have a reason not to**, and keep the token in an `HttpOnly` cookie.
+
+---
+
+## Storing a password you don't know
+
+If your database leaks, whoever has it shouldn't have anyone's password. So you store a **hash**: easy to calculate from the password, impossible to turn back.
+
+But not just any hash. Two people, same password:
+
+```text
+sha256    4104d36f8da2c254...  4104d36f8da2c254...
+argon2id  9b2d125eac77ad29...  40f5a45213a047e6...   (each with its own salt)
+```
+
+With plain SHA-256, equal passwords look equal, and attackers have ready-made tables of the common ones. A **salt** is a random value per person, mixed in and stored next to the hash. It isn't secret. It just means every password has to be attacked separately.
+
+The second problem is speed:
+
+```text
+sha256                  54ns   18518519 guesses/s   a list of 10 million: 1s
+bcrypt, cost 12        265ms          4 guesses/s   a list of 10 million: 734h52m
+argon2id, 19 MiB, 2x    27ms         37 guesses/s   a list of 10 million: 74h47m
+```
+
+That's one laptop core. Attackers use graphics cards that do **billions** of SHA-256 per second. A password hash is slow **on purpose**: 27 ms means nothing to somebody logging in, and everything to somebody trying ten million words. Argon2id also needs memory (19 MiB per try here), which is what makes it expensive on graphics cards.
+
+- **Use a library** for argon2id or bcrypt. It makes the salt and stores the settings inside the hash, so you can raise the cost later and re-hash people as they log in.
+- **bcrypt only reads the first 72 bytes.** Most libraries now refuse longer input; check yours.
+- **It's slow for you too.** 20 logins at once need 20 × 27 ms of processor and 20 × 19 MiB. That's one reason to **limit login attempts**, per account and per address.
+
+---
+
+## The clock talks
+
+An attacker wants to know which emails have an account. Your page says *"wrong email or password"* for both cases. Good. But:
+
+```text
+stops early    known email   22.9ms   unknown email       0s
+always hashes  known email   23.4ms   unknown email  22.75ms
+```
+
+With an unknown email, the first version had nothing to compare and answered at once. The clock gave it away. The fix: when there's no such user, hash against a dummy anyway.
+
+The sign-up and "forgot password" pages leak the same thing more politely (*"this email is already registered"*). For the reset page, always answer *"if there's an account, we've sent an email"*.
+
+---
+
+## Remembering: the ticket or the note
+
+![A session is a cloakroom ticket that means nothing without the list behind the counter, a JWT is a signed wristband that anyone can check but nobody can take back](/blog/backend/session-or-jwt.svg)
+
+A **session** is a cloakroom ticket: a random number. By itself it means nothing. The server has a list that says ticket `cYIw…` is Sari.
+
+A **JWT** (JSON Web Token) is a signed wristband: it says *"this is Sari, a user, until 15:30"*, with a signature nobody can fake. The server needs no list.
+
+```mermaid
+flowchart TB
+  subgraph S["Session"]
+    direction LR
+    s1["Request<br/>ticket cYIw"] --> s2["Look it up"] --> s3["Sari,<br/>still logged in"]
+  end
+  subgraph J["JWT"]
+    direction LR
+    j1["Request<br/>signed note"] --> j2["Check signature<br/>and time"] --> j3["Sari,<br/>says the note"]
+  end
+  S ~~~ J
+```
+
+### Sessions
+
+```text
+cookie holds    cYIwAKhRi__x...
+database holds  521433619086...  (useless to someone who steals the table)
+lookup          "sari"
+after logout    ""
+```
+
+The token is 32 random bytes. The database stores only its **SHA-256**, for the same reason as passwords: a leaked table shouldn't contain working logins. (Here a fast hash is right. Nobody can guess 32 random bytes, so there's nothing to slow down.)
+
+**Logout deletes the row, and it's over**, on every device if you want. The price is one lookup per request: well under a millisecond, from an index or Redis.
+
+### JWTs
+
+A JWT is three parts separated by dots: which algorithm, the claims, the signature.
+
+```text
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3OTgyMzA5MDAsInJvbGUi...
+the middle, readable by anyone: {"exp":1798230900,"role":"user","sub":"sari"}
+```
+
+**Signed, not secret.** Anyone who has it can read it. Never put anything private in it. What they can't do is change it:
+
+```text
+as issued                          ok: sari is user
+role changed to admin              refused: bad signature
+"alg":"none", no signature         refused: algorithm "none" not allowed
+16 minutes later                   refused: expired
+user logged out 1 minute ago       ok: sari is user
+```
+
+The third line is an old trap: the token itself names its algorithm, and careless code believed it, including *"none"*. **The server decides which algorithm it accepts.** Good libraries make you say so.
+
+The last line is the real issue. She logged out. The token doesn't know. Nor does it know that you blocked her account, or that she isn't an admin since this morning. **A JWT is true about the moment it was written.**
+
+---
+
+## Living with that
+
+If you use JWTs, the usual answer is two tokens:
+
+```mermaid
+sequenceDiagram
+  participant A as App
+  participant S as Server
+  A->>S: login
+  S-->>A: access token (15 min), refresh token (30 days)
+  A->>S: requests with the access token
+  Note over S: signature check, no lookup
+  A->>S: expired: here's my refresh token
+  Note over S: this one IS looked up:<br/>still valid? not used before?
+  S-->>A: new access token, new refresh token
+```
+
+The access token is short, so a stolen or outdated one dies soon. The refresh token is really a session: random, stored as a hash, cancellable. And it's **single-use**: if an old one comes back a second time, somebody copied it, so you cancel the whole family.
+
+Look at what that is, though: a session, plus a cache of it that's up to 15 minutes old. That's worth it when **many services** must check a caller **without asking one central place**. For one app with one database, you've built a session with extra steps.
+
+| | Session | JWT |
+|---|---|---|
+| logout, block, role change | at once | when it expires |
+| lookup per request | one | none |
+| many separate services | they share a store | each checks alone |
+| size in every request | about 45 characters | hundreds |
+| if the signing key leaks | there is none | anyone can be anyone |
+
+---
+
+## Where the browser keeps it
+
+In a **cookie**, with every safety on:
+
+```text
+Set-Cookie: session=cYIwAKhRi__x...; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000
+```
+
+- **HttpOnly**: scripts can't read it. A script smuggled into your page ([part 7](/blog/backend-security-holes)) can still *act* as the user while the page is open, but it can't carry the login home.
+- **Secure**: only over HTTPS.
+- **SameSite=Lax**: other sites can't send it along with a form post. This closes most of CSRF, also in part 7.
+
+`localStorage` has none of these: any script on the page, including one from a package you installed, can read it. Mobile apps have no cookies to worry about; use the phone's own keychain.
+
+---
+
+## The rest of a login
+
+- **A new token at login.** Never keep using the one from before; somebody may have planted it (*session fixation*).
+- **Password reset**: a random, single-use link that expires in minutes, stored as a hash. Afterwards, end all other sessions.
+- **Password rules**: a minimum length and a check against leaked passwords. Forcing `P@ssw0rd!` patterns and monthly changes makes people choose worse ones.
+- **A second factor**: an authenticator app or, better, a **passkey**. Passkeys are signed by the device and tied to your domain, so there's nothing to type into a fake site.
+
+---
+
+## Try it yourself
+
+Paste the token above into any base64 decoder, one part at a time (the full one is in the lab's `output.txt`). Then look in your browser's developer tools at the cookies of a site you're logged in to. Which ones are missing `HttpOnly`?
+
+---
+
+## Remember
+
+- **argon2id or bcrypt**, from a library. Slow is the feature.
+- Same message **and same time** for unknown users. Limit attempts.
+- **Session = ticket and a list. JWT = signed note without a list.** A note can't be taken back.
+- Sessions by default. JWTs when many services must check on their own, short-lived, with a single-use refresh token.
+- `HttpOnly`, `Secure`, `SameSite`. Store tokens as hashes.
+
+And if you don't want to store passwords at all? [Part 5: OAuth and "Login with Google"](/blog/backend-oauth).

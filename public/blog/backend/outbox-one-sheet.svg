@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 474" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Write both on one sheet</title>
+<desc id="d">Left: the order and the email job are on two sheets and a crash happens between them, so the job is never written. Right: both are on one sheet, written in one transaction, so either both exist or neither does.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="474" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Write both on one sheet</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">the outbox: the order and its job can’t be separated</text>
+<rect x="40" y="110" width="445" height="300" rx="10" fill="#f9fafb" stroke="#1f2937" stroke-width="2"/>
+<text x="262" y="145" font-size="19" font-weight="700" fill="#e76f51" text-anchor="middle">Two sheets</text>
+<rect x="515" y="110" width="445" height="300" rx="10" fill="#f9fafb" stroke="#1f2937" stroke-width="2"/>
+<text x="737" y="145" font-size="19" font-weight="700" fill="#2a9d8f" text-anchor="middle">One sheet</text>
+<rect x="75" y="175" width="150" height="110" rx="4" fill="#fff" stroke="#1f2937" stroke-width="2"/><text x="150.0" y="211" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">Order 101</text><text x="150.0" y="237" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">saved</text><path d="M95 259 h110" stroke="#cbd0d6" stroke-width="3"/>
+<rect x="300" y="175" width="150" height="110" rx="4" fill="#fff" stroke="#1f2937" stroke-width="2" stroke-dasharray="7 6"/><text x="375.0" y="211" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">Email job</text><text x="375.0" y="237" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">never written</text><path d="M320 259 h110" stroke="#cbd0d6" stroke-width="3"/>
+<path d="M262 160 l-12 40 h18 l-14 46" fill="none" stroke="#e76f51" stroke-width="5" stroke-linejoin="round"/>
+<text x="262" y="275" font-size="14" font-weight="700" fill="#e76f51" text-anchor="middle">crash</text>
+<text x="262" y="340" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">The order exists.</text>
+<text x="262" y="365" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">The customer hears nothing.</text>
+<rect x="560" y="175" width="178" height="110" rx="4" fill="#fff" stroke="#1f2937" stroke-width="2"/><text x="649.0" y="211" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">Order 101</text><text x="649.0" y="237" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">insert into orders</text><path d="M580 259 h138" stroke="#cbd0d6" stroke-width="3"/>
+<rect x="738" y="175" width="178" height="110" rx="4" fill="#fff" stroke="#1f2937" stroke-width="2"/><text x="827.0" y="211" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">Email job</text><text x="827.0" y="237" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">insert into jobs</text><path d="M758 259 h138" stroke="#cbd0d6" stroke-width="3"/>
+<path d="M738 175 v110" stroke="#6b7280" stroke-width="2" stroke-dasharray="4 5"/>
+<text x="738" y="308" font-size="14" font-weight="700" fill="#2a9d8f" text-anchor="middle">one transaction</text>
+<text x="737" y="340" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">Both are there, or neither is.</text>
+<text x="737" y="365" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">A crash can’t separate them.</text>
+<text x="500" y="446" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Then a worker picks up the job, as often as it takes.</text>
+</svg>

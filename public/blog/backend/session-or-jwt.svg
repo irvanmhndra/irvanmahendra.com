@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 488" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">A ticket, or a wristband</title>
+<desc id="d">A session is a cloakroom ticket that the server looks up in its list, so it can be cancelled. A JWT is a signed wristband that any server can check without a list, but nobody can take back before it expires.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="488" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">A ticket, or a wristband</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">two ways to remember who somebody is</text>
+<rect x="40" y="110" width="445" height="315" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="262" y="145" font-size="19" font-weight="700" fill="#2a9d8f" text-anchor="middle">Session: a cloakroom ticket</text>
+<rect x="515" y="110" width="445" height="315" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="737" y="145" font-size="19" font-weight="700" fill="#e76f51" text-anchor="middle">JWT: a signed wristband</text>
+<g opacity="1"><path d="M88 243 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="105" cy="193" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<rect x="68" y="262" width="76" height="34" rx="4" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="106" y="284" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">cYIw</text>
+<path d="M160 230 H232" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="245" y="235" width="90" height="62" rx="4" fill="#a47551" stroke="#1f2937" stroke-width="2"/>
+<g opacity="1"><path d="M273 235 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#1f2937" stroke="#1f2937" stroke-width="2"/><circle cx="290" cy="185" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="290" y="272" font-size="15" font-weight="700" fill="#fff" text-anchor="middle">Server</text>
+<path d="M345 230 H365" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="372" y="170" width="98" height="126" rx="4" fill="#fff8e1" stroke="#1f2937" stroke-width="2"/>
+<text x="421" y="192" font-size="14" font-weight="700" fill="#1f2937" text-anchor="middle">the list</text>
+<text x="421" y="218" font-size="14" font-weight="400" fill="#1f2937" text-anchor="middle">cYIw Sari</text>
+<text x="421" y="240" font-size="14" font-weight="400" fill="#1f2937" text-anchor="middle">9kQz Budi</text>
+<text x="421" y="262" font-size="14" font-weight="400" fill="#1f2937" text-anchor="middle">7hTa Ana</text>
+<text x="262" y="340" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">means nothing without the list</text>
+<text x="262" y="366" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">Logout: cross out the line.</text>
+<text x="262" y="388" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">It works at once.</text>
+<g opacity="1"><path d="M568 243 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="585" cy="193" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<rect x="535" y="262" width="130" height="40" rx="18" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="600" y="279" font-size="13" font-weight="700" fill="#1f2937" text-anchor="middle">Sari, user</text>
+<text x="600" y="295" font-size="12" font-weight="400" fill="#1f2937" text-anchor="middle">until 15:30 ✎</text>
+<path d="M680 230 H752" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="765" y="235" width="110" height="62" rx="4" fill="#a47551" stroke="#1f2937" stroke-width="2"/>
+<g opacity="1"><path d="M803 235 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#1f2937" stroke="#1f2937" stroke-width="2"/><circle cx="820" cy="185" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="820" y="272" font-size="15" font-weight="700" fill="#fff" text-anchor="middle">Any server</text>
+<text x="905" y="215" font-size="30" font-weight="700" fill="#2a9d8f" text-anchor="middle">✓</text>
+<text x="905" y="240" font-size="12" font-weight="400" fill="#6b7280" text-anchor="middle">signature</text>
+<text x="737" y="340" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">says who you are, all by itself</text>
+<text x="737" y="366" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">Logout: nobody can take it off you.</text>
+<text x="737" y="388" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">It works until 15:30.</text>
+<text x="500" y="460" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">A ticket needs a list. A wristband needs no list, and that’s why it can’t be cancelled.</text>
+</svg>

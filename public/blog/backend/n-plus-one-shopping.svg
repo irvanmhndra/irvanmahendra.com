@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 474" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Fifty items, fifty trips</title>
+<desc id="d">Left: an app walks to the shop once for every item, 51 trips and 70 milliseconds. Right: it goes with a list and is done in 2 trips and 3.4 milliseconds.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="474" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Fifty items, fifty trips</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">the N+1 problem: the walking costs more than the shopping</text>
+<rect x="40" y="110" width="445" height="300" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="262" y="145" font-size="19" font-weight="700" fill="#e76f51" text-anchor="middle">One trip per item</text>
+<g opacity="1"><path d="M83 273 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="100" cy="223" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="100" y="295" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">your app</text>
+<rect x="358" y="200" width="100" height="84" rx="4" fill="#dfe8d5" stroke="#1f2937" stroke-width="2"/>
+<path d="M350 202 h116 l-12 -24 h-92 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/>
+<text x="408" y="248" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">Shop</text>
+<text x="408" y="304" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">database</text>
+<rect x="515" y="110" width="445" height="300" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="737" y="145" font-size="19" font-weight="700" fill="#2a9d8f" text-anchor="middle">One trip with a list</text>
+<g opacity="1"><path d="M558 273 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="575" cy="223" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="575" y="295" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">your app</text>
+<rect x="833" y="200" width="100" height="84" rx="4" fill="#dfe8d5" stroke="#1f2937" stroke-width="2"/>
+<path d="M825 202 h116 l-12 -24 h-92 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/>
+<text x="883" y="248" font-size="17" font-weight="700" fill="#1f2937" text-anchor="middle">Shop</text>
+<text x="883" y="304" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">database</text>
+<path d="M130 186 H346" fill="none" stroke="#1f2937" stroke-width="2" stroke-linecap="round" marker-end="url(#a)"/>
+<path d="M346 206 H130" fill="none" stroke="#6b7280" stroke-width="2" stroke-linecap="round" marker-end="url(#a)"/>
+<path d="M130 226 H346" fill="none" stroke="#1f2937" stroke-width="2" stroke-linecap="round" marker-end="url(#a)"/>
+<path d="M346 246 H130" fill="none" stroke="#6b7280" stroke-width="2" stroke-linecap="round" marker-end="url(#a)"/>
+<path d="M130 266 H346" fill="none" stroke="#1f2937" stroke-width="2" stroke-linecap="round" marker-end="url(#a)"/>
+<path d="M346 286 H130" fill="none" stroke="#6b7280" stroke-width="2" stroke-linecap="round" marker-end="url(#a)"/>
+<text x="238" y="318" font-size="15" font-weight="700" fill="#e76f51" text-anchor="middle">… 51 times</text>
+<path d="M605 232 H822" fill="none" stroke="#2a9d8f" stroke-width="3.5" stroke-linecap="round" marker-end="url(#a)"/>
+<path d="M822 262 H605" fill="none" stroke="#2a9d8f" stroke-width="3.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="676" y="168" width="72" height="56" rx="4" fill="#fff8e1" stroke="#1f2937" stroke-width="2"/>
+<text x="712" y="190" font-size="14" font-weight="700" fill="#1f2937" text-anchor="middle">50 ids</text>
+<path d="M688 201 h48 M688 211 h36" stroke="#6b7280" stroke-width="2"/>
+<text x="712" y="318" font-size="15" font-weight="700" fill="#2a9d8f" text-anchor="middle">twice in all</text>
+<text x="262" y="352" font-size="19" font-weight="700" fill="#1f2937" text-anchor="middle">70 ms</text>
+<text x="262" y="378" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">and almost all of it is walking</text>
+<text x="737" y="352" font-size="19" font-weight="700" fill="#1f2937" text-anchor="middle">3.4 ms</text>
+<text x="737" y="378" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">for the same 250 lines</text>
+<text x="500" y="446" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">No single trip is slow. That’s why the list of slow queries stays empty.</text>
+</svg>

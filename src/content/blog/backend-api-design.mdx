@@ -1,0 +1,210 @@
+---
+title: "Designing an API People Can Guess"
+excerpt: "A good API is boring: after two endpoints you can guess the third. Resources and verbs, the ten status codes that matter, one shape for every error, updates that don't overwrite each other, and how to change it later without breaking anyone."
+publishedAt: 2026-12-26T03:01:00Z
+readingTime: 7
+tags: ["backend", "api", "http", "learning"]
+series: backend
+level: The API
+---
+
+You're about to call somebody else's API. You've seen `GET /orders/1`. How do you get customer 5?
+
+If you guessed `GET /customers/5` and you're right, that's a good API. If it's `POST /getCustomerInfo` with the id in the body, and errors come back as `200 OK` with `"success": false` inside, you'll be reading documentation for the rest of the week.
+
+**The short version:** name things, not actions: `/orders/1`, and let the HTTP **method** say what to do. Let the **status code** say how it went, honestly: 2xx worked, 4xx your fault, 5xx mine. Give **every** error the same shape, and list all the wrong fields at once. Use an **ETag** so two people editing the same thing can't silently overwrite each other. And once somebody uses your API, **only add**: new optional fields and new endpoints are safe, renames and removals are not.
+
+---
+
+## Things and verbs
+
+```mermaid
+flowchart LR
+  M["Method<br/>what to do"] --> R["Path<br/>to which thing"] --> S["Status<br/>how it went"] --> B["Body<br/>the details"]
+```
+
+A **resource** is a thing with an address. HTTP already has the verbs:
+
+| Request | Means | Can you safely repeat it? |
+|---|---|---|
+| `GET /orders` | list them | yes, it changes nothing |
+| `GET /orders/1` | read one | yes |
+| `POST /orders` | create one | **no**: twice makes two |
+| `PUT /orders/1` | replace it with this | yes: the result is the same |
+| `PATCH /orders/1` | change these fields | depends: "set to 3" yes, "add 1" no |
+| `DELETE /orders/1` | remove it | yes: gone is gone |
+
+That last column matters more than it looks. Browsers, proxies and client libraries retry `GET` on their own when a connection drops. If your `GET /orders/1/delete` changes something, a retry or a link preview will do it for you.
+
+Some conventions that make guessing work:
+
+- **Plural nouns**, everywhere: `/orders`, `/orders/1`.
+- **Nest one level**, for things that only exist inside another: `/orders/1/items`. Not `/companies/3/shops/7/orders/1/items/2`: if item 2 has its own id, `/items/2` is enough.
+- **Filters go in the query**: `/orders?status=open`.
+
+And what about *"cancel an order"*? It's not a field somebody sets; it has rules and side effects. Make the action explicit: `POST /orders/1/cancel`. A purist would object. Callers never do.
+
+---
+
+## The status code is the answer
+
+The lab (`01-api`) is a small orders API. Creating an order:
+
+```text
+$ POST /orders {"item":"coffee","qty":2}
+201 Created   Location: /orders/1   ETag: "e30b5dc1"
+{"id":1,"item":"coffee","qty":2,"status":"open"}
+```
+
+**201** says something new exists, `Location` says where, and the body saves the caller a second request.
+
+You need about ten codes:
+
+| Code | Say it when | What the caller should do |
+|---|---|---|
+| 200 / 201 / 204 | it worked / it was created / it worked, nothing to show | go on |
+| 400 | I can't even read this | fix the code |
+| 401 | I don't know who you are | log in |
+| 403 | I know you, and no | stop |
+| 404 | no such thing (or none you may see) | stop |
+| 409 | it clashes with the current state | read again, then decide |
+| 422 | I can read it, but the values are wrong | show the user |
+| 429 | too many requests | wait, then retry |
+| 500 | my bug | maybe retry, and tell me |
+| 503 | not now | retry later |
+
+The first digit is what machines act on. Monitoring counts 5xx as your failures. Clients retry 503 and not 400. If you answer `200` with an error inside, all of that is blind: your dashboard is green while every order fails.
+
+---
+
+## One shape for every error
+
+```text
+$ POST /orders {"qty":0}
+422 Unprocessable Entity
+{"type":"/problems/validation","title":"Some fields are wrong","status":422,
+ "errors":{"item":"is required","qty":"must be at least 1"}}
+
+$ GET /orders/99
+404 Not Found
+{"type":"/problems/not-found","title":"No such order","status":404}
+
+$ POST /orders/1/cancel        (the second time)
+409 Conflict
+{"type":"/problems/not-open","title":"Only an open order can be cancelled","status":409}
+```
+
+This shape has a standard, **RFC 9457** ("problem details"), but the important part is that there's *one*. A client can write its error handling once.
+
+- **`type`** is for programs: a fixed name they can compare. People will otherwise compare your English sentence, and then you can never fix its spelling.
+- **`title`** is for humans.
+- **`errors`** names **every** wrong field at once. Nobody likes fixing a form one refusal at a time.
+- What's **not** there: the SQL error, the stack trace, the file name. Log those with a request id, and send only the id. An internal message helps attackers more than customers.
+
+---
+
+## Two people, one order
+
+Ana opens order 1 and sees quantity 2. Ben opens it too. Ana changes it to 3. Ben, still looking at the old screen, saves 5. Ana's change is gone, and nobody was told. It's called a **lost update**.
+
+HTTP has an old answer. An **ETag** is a fingerprint of the version you read. Send it back with your change, in `If-Match`:
+
+```mermaid
+sequenceDiagram
+  participant A as Ana
+  participant S as API
+  participant B as Ben
+  A->>S: GET /orders/1
+  S-->>A: qty 2, ETag e30b
+  B->>S: GET /orders/1
+  S-->>B: qty 2, ETag e30b
+  A->>S: PATCH qty 3, If-Match e30b
+  S-->>A: 200, ETag fc42
+  B->>S: PATCH qty 5, If-Match e30b
+  S-->>B: 412, it changed since you read it
+```
+
+```text
+$ PATCH /orders/1 {"qty":3}  (If-Match: "e30b5dc1")
+200 OK   ETag: "fc428095"
+
+$ PATCH /orders/1 {"qty":5}  (If-Match: "e30b5dc1")
+412 Precondition Failed
+{"type":"/problems/changed","title":"The order changed since you read it","status":412}
+```
+
+Ben's app can now show both versions and ask. Many APIs do the same with a `version` number in the body and a 409; the idea is identical.
+
+The same fingerprint saves bandwidth when reading. *"Give me order 1, unless it's still this version"*:
+
+```text
+$ GET /orders/1   (If-None-Match: "e30b5dc1")
+304 Not Modified
+```
+
+No body at all. Browsers and CDNs do this by themselves when you send ETags.
+
+---
+
+## Creating without duplicates
+
+`POST` is the one you can't repeat safely, and it's also the one that takes money. The phone loses signal after sending, the app retries, and there are two orders.
+
+The fix is an **idempotency key**: the client makes up a random id per *intention* and sends the same id with every retry. The server remembers the ids it has handled. [The reliability part of the infra series](/blog/infra-reliability) measures it: three attempts without a key charged the customer three times; with a key, once. [Part 10](/blog/backend-background-jobs) uses the same trick inside the server.
+
+---
+
+## Changing it later
+
+The day your API has a user you can't call on the phone, it's a contract. The rule is short: **add, don't change**.
+
+| Change | Safe? |
+|---|---|
+| a new endpoint | yes |
+| a new field in an answer | yes, if clients ignore what they don't know |
+| a new **optional** field in a request | yes |
+| a new **required** field in a request | no |
+| renaming or removing a field | no |
+| `"qty": 2` becoming `"qty": "2"` | no |
+| a new value in a list, such as `status: "on_hold"` | careful: old apps may have no case for it |
+| a stricter check | no: yesterday's valid request fails today |
+
+To rename a field without breaking anyone, go through a middle state: send both names, move the clients, watch the logs until nobody reads the old one, then remove it. It's the same **expand and contract** used for [database changes](/blog/tbd-and-backward-compatibility).
+
+```mermaid
+flowchart LR
+  A["send: name"] --> B["send: name<br/>and full_name"] --> C["clients move,<br/>logs show who's left"] --> D["send: full_name"]
+```
+
+A **version** (`/v2/orders`) is for when that isn't enough. It's expensive: you'll run v1 and v2 side by side for years. Mobile apps make this very real, because people don't update them. Plan for v1 to live, and try never to need v2.
+
+---
+
+## Small choices that hurt later
+
+- **Dates** as ISO 8601 with a zone: `2026-12-26T03:00:00Z`. Never `12/11/26`.
+- **Money** as a whole number of the smallest unit plus a currency, or a decimal string. Never a floating-point number: `0.1 + 0.2` is `0.30000000000000004`.
+- **Lists** as an object, `{"data": [...]}`, not a bare array, so there's room for a "next page" later.
+- **An empty list is `[]`**, not `null`. Somebody's loop will crash on `null`, in front of a customer.
+- **Big ids** as strings. JavaScript loses precision above 2⁵³.
+- **One naming style** (`created_at` or `createdAt`). Either is fine. Both isn't.
+
+---
+
+## Try it yourself
+
+Pick an API you use at work and read three endpoints. Then guess a fourth and check. Every wrong guess is something to write down.
+
+In the lab, change `If-Match` to be required, so a `PATCH` without it answers `428 Precondition Required`. Which clients would that break?
+
+---
+
+## Remember
+
+- **Path = thing, method = verb, status = result.** Consistency beats cleverness.
+- 4xx: the caller must change something. 5xx: you must. Never hide an error in a 200.
+- **One error shape**, with a fixed `type` for programs and all wrong fields at once.
+- **ETag + If-Match** stops lost updates; ETag + If-None-Match saves bandwidth.
+- **Only add.** For anything else: send both, move the clients, then remove.
+
+`GET /orders` was easy with one order. With a million it isn't. [Part 2: pagination](/blog/backend-pagination).

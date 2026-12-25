@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 456" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">The race for the last cake</title>
+<desc id="d">Three frames. Two people both see one cake left, both pay at the same moment, and then only one cake exists while the stock says zero.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="456" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">The race for the last cake</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">read, decide, write: with two people at once</text>
+<rect x="40" y="110" width="294" height="280" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="187" y="143" font-size="19" font-weight="700" fill="#1f2937" text-anchor="middle">1. Both look</text>
+<text x="187" y="368" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">“One left!”  “One left!”</text>
+<g opacity="1"><path d="M73 258 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="90" cy="208" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M267 258 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="284" cy="208" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<path d="M149 270 h76" stroke="#1f2937" stroke-width="3"/>
+<path d="M159 268 v-28 q28 -16 56 0 v28 z" fill="#f4a9a0" stroke="#1f2937" stroke-width="2"/><path d="M159 252 h56" stroke="#fff" stroke-width="5"/><circle cx="187" cy="226" r="6" fill="#e76f51" stroke="#1f2937" stroke-width="2"/>
+<path d="M112 212 L153 240" fill="none" stroke="#6b7280" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 5" marker-end="url(#a)"/>
+<path d="M262 212 L221 240" fill="none" stroke="#6b7280" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 5" marker-end="url(#a)"/>
+<rect x="353" y="110" width="294" height="280" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="500" y="143" font-size="19" font-weight="700" fill="#1f2937" text-anchor="middle">2. Both pay</text>
+<text x="500" y="368" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">“Sold!”  “Sold!”</text>
+<g opacity="1"><path d="M386 258 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="403" cy="208" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M580 258 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="597" cy="208" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<path d="M462 270 h76" stroke="#1f2937" stroke-width="3"/>
+<path d="M472 268 v-28 q28 -16 56 0 v28 z" fill="#f4a9a0" stroke="#1f2937" stroke-width="2"/><path d="M472 252 h56" stroke="#fff" stroke-width="5"/><circle cx="500" cy="226" r="6" fill="#e76f51" stroke="#1f2937" stroke-width="2"/>
+<text x="403" y="290" font-size="14" font-weight="700" fill="#2a9d8f" text-anchor="middle">Rp 25k</text>
+<text x="597" y="290" font-size="14" font-weight="700" fill="#2a9d8f" text-anchor="middle">Rp 25k</text>
+<rect x="666" y="110" width="294" height="280" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="813" y="143" font-size="19" font-weight="700" fill="#1f2937" text-anchor="middle">3. One cake</text>
+<text x="813" y="368" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">stock says 0, so it looks fine</text>
+<g opacity="1"><path d="M699 258 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="716" cy="208" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<g opacity="1"><path d="M893 258 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="910" cy="208" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<path d="M775 270 h76" stroke="#1f2937" stroke-width="3"/>
+<path d="M732 268 v-24 q12 -10 24 0 v24 z" fill="#f4a9a0" stroke="#1f2937" stroke-width="2"/>
+<text x="910" y="290" font-size="26" font-weight="700" fill="#e76f51" text-anchor="middle">?</text>
+<text x="817" y="256" font-size="22" font-weight="700" fill="#6b7280" text-anchor="middle">0</text>
+<text x="500" y="428" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Nobody did anything wrong. The trouble is the time between looking and paying.</text>
+</svg>

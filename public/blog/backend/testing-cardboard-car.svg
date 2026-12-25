@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 474" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">A cardboard car never fails its test</title>
+<desc id="d">Left: a cardboard car passes the brake test because the result was painted on. Right: a real car on a real road shows that the brakes don’t work.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="474" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">A cardboard car never fails its test</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">a fake repeats your assumptions, the real thing checks them</text>
+<rect x="40" y="110" width="445" height="300" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="262" y="145" font-size="19" font-weight="700" fill="#e76f51" text-anchor="middle">Testing with a fake</text>
+<rect x="515" y="110" width="445" height="300" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="737" y="145" font-size="19" font-weight="700" fill="#2a9d8f" text-anchor="middle">Testing with the real thing</text>
+<path d="M162 255 v-26 l34 -4 l28 -30 h74 l30 30 l34 8 v22 z" fill="#d6b58a" stroke="#1f2937" stroke-width="2.5" stroke-dasharray="8 5"/><path d="M232 201 h28 v22 h-46 z M268 201 h26 l22 22 h-48 z" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/><circle cx="208" cy="257" r="16" fill="#1f2937"/><circle cx="316" cy="257" r="16" fill="#1f2937"/><circle cx="208" cy="257" r="6" fill="#fff"/><circle cx="316" cy="257" r="6" fill="#fff"/>
+<text x="262" y="300" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">cardboard</text>
+<rect x="355" y="185" width="110" height="40" rx="5" fill="#dff0ed" stroke="#1f2937" stroke-width="2"/>
+<text x="410" y="210" font-size="15" font-weight="700" fill="#2a9d8f" text-anchor="middle">brakes ✓</text>
+<text x="262" y="340" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">It says what you painted on it.</text>
+<text x="262" y="365" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">Fast, and it always agrees.</text>
+<path d="M637 255 v-26 l34 -4 l28 -30 h74 l30 30 l34 8 v22 z" fill="#457b9d" stroke="#1f2937" stroke-width="2.5"/><path d="M707 201 h28 v22 h-46 z M743 201 h26 l22 22 h-48 z" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/><circle cx="683" cy="257" r="16" fill="#1f2937"/><circle cx="791" cy="257" r="16" fill="#1f2937"/><circle cx="683" cy="257" r="6" fill="#fff"/><circle cx="791" cy="257" r="6" fill="#fff"/>
+<text x="737" y="300" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">on a real road</text>
+<rect x="830" y="185" width="110" height="40" rx="5" fill="#fbeae5" stroke="#1f2937" stroke-width="2"/>
+<text x="885" y="210" font-size="15" font-weight="700" fill="#e76f51" text-anchor="middle">brakes ✕</text>
+<text x="737" y="340" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">It says what is true.</text>
+<text x="737" y="365" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">Slower: 0.3 ms instead of 0.001.</text>
+<text x="500" y="446" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Fake what you can’t use, such as a bank. Don’t fake what you want to find out.</text>
+</svg>

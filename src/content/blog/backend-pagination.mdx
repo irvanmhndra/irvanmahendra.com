@@ -1,0 +1,196 @@
+---
+title: "Pagination: Why Page 50,000 Is Slow, and Page 2 Can Lie"
+excerpt: "Offset pagination reads everything it skips and shows some rows twice when new ones arrive. Cursor pagination does neither. Both measured on a million orders, plus the tie-breaker that everybody forgets."
+publishedAt: 2026-12-26T03:02:00Z
+readingTime: 6
+tags: ["backend", "api", "databases", "learning"]
+series: backend
+level: The API
+---
+
+`GET /orders` returns all orders. It's perfect in development, with twelve of them. A year later it returns 400,000, takes nine seconds and crashes somebody's phone.
+
+So every list needs pages, from day one. There are two ways to make them, and the one everybody writes first has two problems that don't show up until later.
+
+**The short version:** **offset** pagination (`LIMIT 20 OFFSET 999980`) makes the database read and throw away everything before your page: in the lab, 2 ms for page 1 and 87 ms for page 50,000. It also shifts when rows are added, so people see some rows twice. **Cursor** pagination remembers the last row you saw and asks for what comes after it: under a millisecond or two on every page, and nothing shifts. A cursor needs a **unique** sort order; without a tie-breaker the lab silently lost 46 rows in ten pages. Offset is still fine for small lists where people want to jump to page 7.
+
+---
+
+## Two ways to find your place
+
+![Offset counts from the first page of a book every time, a cursor is a bookmark that opens exactly where you stopped](/blog/backend/pagination-bookmark.svg)
+
+**Offset**: *"skip 999,980, give me 20"*.
+
+```sql
+select id, created_at from orders
+order by created_at desc, id desc
+limit 20 offset 999980;
+```
+
+**Cursor** (also called keyset): *"give me 20 after this one"*.
+
+```sql
+select id, created_at from orders
+where (created_at, id) < ('2026-01-01 00:00:02', 21)
+order by created_at desc, id desc
+limit 20;
+```
+
+Both use the same index, on `(created_at desc, id desc)`.
+
+---
+
+## The slow part
+
+A million orders, one page of 20, the middle of 15 tries (`02-pagination`):
+
+```text
+page             offset       cursor
+1                1.99ms       1.11ms
+100               4.9ms        260µs
+5000            52.76ms        380µs
+50000           87.32ms        110µs
+```
+
+Offset gets slower the deeper you go. The cursor doesn't care. (Below a millisecond the differences are noise.) The database says why:
+
+```text
+Limit (actual rows=20.00 loops=1)                          <- offset
+  ->  Index Only Scan using orders_page on orders (actual rows=1000000.00 loops=1)
+
+Limit (actual rows=20.00 loops=1)                          <- cursor
+  ->  Index Only Scan using orders_page on orders (actual rows=20.00 loops=1)
+        Index Cond: (ROW(created_at, id) < ROW('2026-01-01 00:00:02+07'..., 21))
+```
+
+To skip 999,980 rows, the database has to **walk past** them. An index is sorted, but it isn't numbered: nothing in it says *"entry 999,981 is here"*. Finding a *value* in it, though, is what [a B-tree](/blog/b-trees-and-lsm-trees) does best.
+
+This was the kind case: everything in memory, and the index alone could answer. With wider rows that have to be fetched from the table, skipping costs far more.
+
+*"Nobody opens page 50,000."* People don't. Crawlers do, and so does every script that exports your data page by page. With offset, such a script reads 20 + 40 + 60 + … rows: for a million orders, 25 **billion** in total.
+
+---
+
+## The lying part
+
+You read page 1. While you read, three new orders come in at the top. You open page 2:
+
+```text
+offset   shown twice on page 2: [999983 999982 999981]
+cursor   shown twice on page 2: []
+```
+
+```mermaid
+flowchart LR
+  subgraph B["Page 1"]
+    direction TB
+    a["10, 9, 8"]
+  end
+  subgraph N["Three new orders arrive"]
+    direction TB
+    n["13, 12, 11 on top"]
+  end
+  subgraph O["Page 2 with offset 3"]
+    direction TB
+    o["10, 9, 8 again"]
+  end
+  subgraph C["Page 2 with cursor after 8"]
+    direction TB
+    c["7, 6, 5"]
+  end
+  B --> N
+  N --> O
+  N --> C
+```
+
+Offset counts from the top, and the top moved. If rows are **deleted**, it goes the other way: things slide up, and you skip some without ever knowing. In a feed that's a small annoyance. In a script that sends an invoice per row, it's a wrong result with no error message.
+
+---
+
+## The tie-breaker
+
+Now the mistake people make when they switch. If the order is only `created_at`, and the cursor is only *"created before 10:00:05"*, what happens to the other nine orders created in that same second?
+
+```text
+## a cursor on created_at only (no tie-breaker)
+10 pages of 25: 250 orders shown, 46 skipped without a trace
+```
+
+Pages ended in the middle of a second, and the next page started after it. The fix is to make the order **unique** by adding the id, and to compare **both together**:
+
+```sql
+where (created_at, id) < ($1, $2)
+```
+
+That's a *row comparison*: first by `created_at`, and by `id` when those are equal. Postgres, MySQL and SQLite all understand it, though it's worth checking the plan: older MySQL versions didn't use the index well for it.
+
+Offset needs the tie-breaker too. Without it, the database may return equal rows in a different order each time, so rows jump between pages.
+
+---
+
+## What the API looks like
+
+```text
+GET /orders?limit=20
+
+{
+  "data": [ ... 20 orders ... ],
+  "next": "eyJhdCI6IjIwMjYtMTItMjZUMDM6MDA6MDBaIiwiaWQiOjk4MX0"
+}
+
+GET /orders?limit=20&cursor=eyJhdCI6...
+```
+
+- **Make the cursor opaque.** It's just the last row's `created_at` and `id` in base64, but clients should treat it as a ticket, not something to build. Then you can change what's inside.
+- **Don't trust it.** Anyone can decode and edit it. Check it like any other input, and put the filter by company or user in the query itself, never in the cursor.
+- **Ask for one more** than the limit (21). If you get 21, there's a next page; return 20. No counting needed.
+- **Cap the limit.** `?limit=1000000` is how a list endpoint becomes an attack.
+- **The cursor belongs to the filter and sort** it was made with. If those change, start again.
+
+---
+
+## "Showing 1–20 of 1,000,000"
+
+That total isn't free:
+
+```text
+select count(*)            71.7ms
+estimate from pg_class      460µs
+```
+
+Counting reads every row that matches, every time, for a number nobody uses. Options, cheapest first: leave it out; show "more than 1,000" (count with a limit); show the planner's estimate; or keep a counter if the business really needs it.
+
+---
+
+## Which one?
+
+| | Offset | Cursor |
+|---|---|---|
+| jump to page 7 | yes | no, only next (and previous) |
+| fast on deep pages | no | yes |
+| stable while data changes | no | yes |
+| sort by anything the user clicks | easy | needs an index and a cursor per sort |
+| effort | none | a little |
+
+- **An admin table** with a few thousand rows and page numbers: offset. Cap how deep it goes.
+- **A feed, an export, a public API, infinite scroll**: cursor.
+- **Search results by relevance**: search engines have both, with the same trade-off. People rarely go past page three.
+
+---
+
+## Try it yourself
+
+Run the lab, then drop the index `orders_page` and run it again. Now both are slow. Pagination is only as good as the index under it: [why the database ignores your index](/blog/query-planner-and-indexes).
+
+---
+
+## Remember
+
+- **Page every list** from the first version, with a maximum size.
+- **Offset reads what it skips**, and shifts when rows come and go.
+- **A cursor continues after a value**: fast on every page, stable.
+- **Sort by something unique**: add the id, and compare both together.
+- Totals are expensive. Ask who needs the number.
+
+So far everything was REST over JSON. When is something else better? [Part 3: REST, GraphQL, gRPC and webhooks](/blog/backend-rest-graphql-grpc-webhooks).

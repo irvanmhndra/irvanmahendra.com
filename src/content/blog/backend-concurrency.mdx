@@ -1,0 +1,260 @@
+---
+title: "Two Things at Once: Threads, Races and Deadlocks"
+excerpt: "Fifty people buy, ten are in stock, and 33 orders go through. Why code that's right on its own goes wrong in company, when doing things at the same time actually helps, and one SQL statement that beats a clever lock."
+publishedAt: 2026-12-26T03:08:00Z
+readingTime: 7
+tags: ["backend", "concurrency", "postgres", "learning"]
+series: backend
+level: Under load
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+
+This code sells a product:
+
+1. Read how many are left.
+2. If there's at least one, go on.
+3. Save the number minus one.
+
+It's correct. You can read it ten times and every line is right. Then fifty people press *Buy* in the same second with ten in stock, and the lab sells **33**.
+
+Nothing in the code is wrong. What's wrong is what happens **between** the lines.
+
+**The short version:** doing things at the same time helps when you're **waiting** (20 calls of 50 ms: 1 second in a row, 52 ms together) and, for calculations, only as far as you have processor cores. It becomes dangerous when several do *read, decide, write* on the same thing: that's a **race condition**. In memory, use a **lock** or an atomic operation. For data, your locks don't help, because you run several servers: let the **database** decide, best with one conditional `update`. If you take more than one lock, always take them in the **same order**, or you'll meet a **deadlock**.
+
+---
+
+## Waiting and working
+
+Twenty calls to another service, 50 ms each (`08-concurrency`):
+
+```text
+one after another   1.025s
+all at once         52ms
+at most 5 at once   205ms
+```
+
+While a call is on its way, your processor has nothing to do. It can just as well start the next one. Twenty times faster, for free.
+
+Now twenty pieces of pure calculation:
+
+```text
+1 core(s): one after another  1.39s, all at once  1.28s
+4 core(s): one after another  1.08s, all at once  310ms
+```
+
+On one core, "all at once" gains nothing: it's one cook switching between twenty pots. On four cores it's 3.5 times faster, and it can never be more than four.
+
+```mermaid
+flowchart TB
+  Q{"What is it doing?"}
+  Q -->|"waiting: network,<br/>database, disk"| W["Run many at once,<br/>with a limit"]
+  Q -->|"calculating"| C["As many as you have cores,<br/>or move it to a job"]
+```
+
+Different languages have different tools for this:
+
+- **Threads**: the operating system switches between them. Simple to think about; each costs memory.
+- **Async / event loop** (JavaScript, Python's asyncio, Rust's tokio): one thread that goes on with something else whenever a task waits. Thousands of waiting tasks are cheap. But **one long calculation blocks everybody** on that thread.
+- **Goroutines** (Go), **virtual threads** (Java): written like threads, as cheap as async.
+- **Processes**: several copies of the program. That's how Ruby and Python use many cores in practice, since a lock inside their standard versions lets only one thread calculate at a time.
+
+### Always with a limit
+
+"All at once" is fine for twenty. For 10,000 it's an attack on whoever answers, or on your own database. So limit it. The same function, four ways:
+
+<CodeTabs>
+
+```go
+// limited runs all jobs, but at most max at a time.
+func limited(max int, jobs []func()) {
+	slots := make(chan struct{}, max)
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		slots <- struct{}{} // waits while all slots are taken
+		wg.Go(func() {
+			defer func() { <-slots }()
+			job()
+		})
+	}
+	wg.Wait()
+}
+```
+
+```ts
+// limited runs all jobs, but at most max at a time.
+async function limited(max: number, jobs: (() => Promise<void>)[]) {
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) await jobs[next++]!();
+  };
+  await Promise.all(Array.from({ length: max }, worker));
+}
+```
+
+```rust
+/// Runs the jobs together, but never more than max at a time.
+fn limited(max: usize, jobs: &[fn()]) {
+    let next = AtomicUsize::new(0);
+    thread::scope(|s| {
+        for _ in 0..max {
+            s.spawn(|| {
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    job();
+                }
+            });
+        }
+    });
+}
+```
+
+```ruby
+# Runs the jobs together, but never more than max at a time.
+def limited(max, jobs)
+  queue = Queue.new(jobs).close
+  workers = Array.new(max) do
+    Thread.new do
+      while (job = queue.pop)
+        job.call
+      end
+    end
+  end
+  workers.each(&:join)
+end
+```
+
+</CodeTabs>
+
+All four finish twenty 50 ms jobs in 200 to 220 ms with a limit of 5.
+
+---
+
+## The race
+
+![Two people both see one last cake through the window, both pay at the same moment, and there is only one cake](/blog/backend/race-last-cake.svg)
+
+The smallest possible example. Eight workers add 100,000 each to one counter:
+
+```text
+n++              210µs  241417
+with a lock    73.83ms  800000
+atomic add     26.66ms  800000
+```
+
+More than half a million additions disappeared. `n++` looks like one step, but it's three: read `n`, add one, write it back.
+
+```mermaid
+sequenceDiagram
+  participant A as Worker A
+  participant N as n
+  participant B as Worker B
+  A->>N: read: 41
+  B->>N: read: 41
+  A->>N: write: 42
+  B->>N: write: 42
+  Note over N: two additions, one result
+```
+
+A **lock** (mutex) lets one in at a time. An **atomic** operation is a single step the processor guarantees. Both are right, and both cost time, because now workers really wait for each other. The cheapest solution is often **not to share**: every worker counts for itself, and you add up at the end.
+
+Races are nasty because they depend on timing. The tests pass, your laptop is fine, and production fails on the busiest day. Some languages help: Go's race detector (`go test -race`) reports this one immediately, and Rust refuses to compile it.
+
+---
+
+## The race that costs money
+
+The same three steps, in a web shop:
+
+```text
+read, check, write           sold 33, stock says 0   (64ms)
+select ... for update        sold 10, stock says 0   (34ms)
+one conditional update       sold 10, stock says 0   (4ms)
+```
+
+In the first line, many people read *"10 left"* before anyone had written *"9"*. 33 paid; 10 will get something. And the stock says 0, so nothing even looks strange.
+
+Two surprises for people who meet this the first time:
+
+- **A transaction doesn't prevent it.** The first version *was* in a transaction. By default, a transaction protects you from half-finished work, not from others reading the same row. [Isolation levels](/blog/mvcc-and-isolation-levels) explains why.
+- **A lock in your program doesn't prevent it.** You have three copies of your server. A mutex in one means nothing to the other two.
+
+The database is the one place they all share, so it has to decide.
+
+**Lock the row**: `for update` makes the next person wait until you're done.
+
+```sql
+begin;
+select left_over from stock where id = 1 for update;
+-- check, do things, then
+update stock set left_over = left_over - 1 where id = 1;
+commit;
+```
+
+**Or do it in one statement**, with the check inside:
+
+```sql
+update stock set left_over = left_over - 1
+where id = 1 and left_over > 0;
+```
+
+One row changed: sold. None: sold out. There is no "between" left. It's also the fastest, because each person holds the row for only a moment. Use `for update` when the decision really needs code in the middle.
+
+The same trick in other clothes:
+
+| Rule | Let the database decide with |
+|---|---|
+| one account per email | a unique index, and handle the error |
+| not cancelled twice | `update … set status = 'cancelled' where id = $1 and status = 'open'` |
+| nobody edited it meanwhile | `… where id = $1 and version = $2` (the ETag from [part 1](/blog/backend-api-design)) |
+| no two bookings overlap | an exclusion constraint |
+
+*"First check whether it exists, then insert"* is a race every single time. Insert, and let the unique index say no.
+
+Ten thousand people for one concert seat is the same problem, larger: [designing a ticket sale](/blog/designing-a-ticket-sale).
+
+---
+
+## Deadlock
+
+Locks have their own accident. A moves stock from 2 to 3. B moves it from 3 to 2. Each takes its first row and waits for the other's:
+
+```mermaid
+flowchart LR
+  A["A holds row 2"] -->|"waits for"| R3["row 3"]
+  R3 --- B["B holds row 3"]
+  B -->|"waits for"| R2["row 2"]
+  R2 --- A
+```
+
+```text
+A: deadlock detected (40P01) after 1.04s
+B: done after 1.04s
+both in the same order, 2 then 3:
+B: done after 0s
+A: done after 0s
+```
+
+Postgres notices after a second (`deadlock_timeout`), ends one of them, and lets the other finish. In your own program nobody notices: it just hangs.
+
+- **Take locks in the same order everywhere**: by id, smallest first. If everybody takes 2 before 3, a circle is impossible.
+- **Hold them briefly.** Never call another service while holding a lock.
+- **Be ready to retry.** `40P01` isn't a bug report. It means *"please try again"*, so do, a few times.
+
+---
+
+## Try it yourself
+
+Change the sleep in the checkout from 2 ms to 0 and run the lab again. Fewer are oversold. That's what makes races dangerous: "we made it faster and the bug went away" isn't a fix.
+
+---
+
+## Remember
+
+- **Waiting**: do it together, with a limit. **Calculating**: only as many as cores.
+- **Read, decide, write** on something shared is a race.
+- Across servers, **the database decides**: one conditional `update`, a unique index, or `for update`.
+- A transaction alone doesn't stop it.
+- **Same lock order, short locks, retry** on deadlock.
+
+Now that reads can happen a thousand at a time, let's answer them without asking the database a thousand times. [Part 9: caching](/blog/backend-caching).

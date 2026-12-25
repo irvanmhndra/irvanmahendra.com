@@ -1,0 +1,178 @@
+---
+title: "Testing: What Catches Bugs and What Only Looks Like It"
+excerpt: "A test with 100% coverage missed the bug. A fake database agreed with a broken one. What unit and integration tests are each good at, what they cost in milliseconds, and what isn't worth testing."
+publishedAt: 2026-12-26T03:11:00Z
+readingTime: 6
+tags: ["backend", "testing", "learning"]
+series: backend
+level: Keeping it good
+---
+
+Imagine two teams. Team A has 2,000 tests and 94% coverage. They're afraid of every deploy. Team B has 300, and deploys on Friday afternoons.
+
+The difference isn't the number. It's whether a test **fails when something is broken**, and stays quiet when nothing is.
+
+**The short version:** a test is worth something if it would fail when the code is wrong. **Coverage** doesn't measure that: in the lab, a test covers 100% of the lines and misses the bug. Use **unit tests** for decisions and calculations: they take a microsecond, so test every edge. Use **integration tests with a real database** for everything that touches one, because a fake only knows what you told it: the lab's fake passes while the real thing answers with a raw database error. Those cost 0.3 ms each if you **roll back** instead of rebuilding. Fix a bug by first writing the test that fails.
+
+---
+
+## 100% covered, still wrong
+
+Shipping is free from 100,000. Somebody wrote `>` where it should be `>=`:
+
+```text
+$ run every line, check nothing
+ok   shop
+lines of Shipping covered: 100.0%
+
+$ check the edges
+--- FAIL: TestShipping
+    Shipping(100000) = 15000, want 0
+```
+
+The first test calls the function with 50,000 and 200,000 and never looks at the results. Every line ran, so the tool is happy. Coverage tells you what was **never** run, which is useful: that code is certainly untested. It says nothing about the rest.
+
+The second test asks about **edges**: 0, 99,999, 100,000, 100,001. Bugs live there, not in the middle. For any rule, ask:
+
+- just below, exactly on, just above the limit;
+- zero, one, many; empty; missing;
+- the last day of the month, midnight, another time zone;
+- a very long name, and a name with a quote in it.
+
+```mermaid
+flowchart LR
+  A["99,999<br/>pays"] --- B["100,000<br/>free: the edge"] --- C["100,001<br/>free"]
+```
+
+**A quick check for any test**: break the code on purpose. Change `>=` to `>`, delete the line. If everything stays green, the test is decoration. (Tools that do this for you are called *mutation testing*.)
+
+---
+
+## The fake agrees with you
+
+Registering the same email twice should give a friendly error. Here's the test against a **fake** store, a map in memory, and then the same test against **Postgres** (`11-testing`):
+
+```text
+$ against a fake store
+--- PASS: TestRegisterTwice_Fake
+
+$ against Postgres
+    second time: got "ERROR: duplicate key value violates unique constraint
+    "customers_email_key" (SQLSTATE 23505)", want "email is already registered"
+--- FAIL: TestRegisterTwice_Postgres
+```
+
+![A driving test against a cardboard car: the fake does exactly what you painted on it, the real one has brakes that may fail](/blog/backend/testing-cardboard-car.svg)
+
+The fake returned *"already registered"* because **we wrote it to**. The real database returned something else, and the code didn't recognise it. In production, that's a 500 and an internal message on somebody's screen.
+
+A fake or mock repeats your assumptions back to you. So everything where the assumption is the risky part needs the real thing: SQL syntax, constraints, types, sorting, transactions, locks. A mocked database can't have [the race from part 8](/blog/backend-concurrency) or [the leak from part 6](/blog/backend-access-control).
+
+---
+
+## "But the real thing is slow"
+
+It's slower. How much?
+
+```text
+one unit test                             0.001 ms
+one database test, rolled back            0.314 ms
+one database test, own new database      57.6   ms
+```
+
+The trick is in the middle line: start a transaction, run the test, **roll back**. Nothing is left, nothing needs cleaning, and a thousand of them take a third of a second.
+
+A new database per test costs far more, and you need it only when the code under test commits by itself or uses several connections, as with races. Copying a prepared template is usually faster than running all migrations again.
+
+Use the **same database as production**, and the same major version. SQLite instead of Postgres is just another fake.
+
+---
+
+## Which test for what
+
+```mermaid
+flowchart TB
+  E["End to end: a few<br/>log in, order, pay"] --> I["Integration: many<br/>endpoint + real database"]
+  I --> U["Unit: many<br/>rules and calculations"]
+```
+
+| | Catches | Costs |
+|---|---|---|
+| **unit** | wrong calculations, forgotten edges | almost nothing |
+| **integration** (request in, real database, answer out) | wrong SQL, missing checks, wrong status codes | a little time |
+| **end to end** (a browser clicks) | "nothing works at all" | slow, breaks easily |
+
+For a typical web backend, the middle one gives you the most: call the endpoint, and look at the answer and at the database. It doesn't care how the code is organised inside, so you can rearrange everything and the tests still hold.
+
+Keep rules **out** of the parts that touch the outside. `Shipping(total)` is a plain function, so its tests are one line each. The same rule inside a 200-line handler needs a server, a database and a logged-in user.
+
+---
+
+## What to fake
+
+Some things you can't or shouldn't use for real: the payment provider, the email service, **the clock**, randomness.
+
+The clock is the most forgotten one. A test that says *"the voucher is valid today"* works until midnight, or until it runs in another time zone. So pass the time **in**:
+
+```text
+Expired("2026-12-31", now, shopTimeZone)
+```
+
+Now you can test 23:30 on the last evening, whenever you like. Tests that fail *sometimes* (**flaky** tests) nearly always come from the clock, from order (one test leaves data for the next), or from sleeping (*"wait 100 ms, it should be done"*). Fix them right away. Once people get used to red, a real failure goes unnoticed.
+
+For another company's API, fake it at the **edge**: a small local server that answers like theirs, including slowly, with a 500, and with nonsense. Compare it with the real one now and then.
+
+---
+
+## What isn't worth testing
+
+- **That the framework works.** Somebody did that.
+- **Getters, plain mappings, configuration.**
+- **How it's done inside**: *"it called `save` once with these arguments"*. Such a test fails with every improvement and passes with every wrong result. Check what came out.
+- **Every combination.** Choose the ones where a mistake is likely or expensive.
+
+And what's **always** worth it: money, permissions, anything that deletes, and every bug you've already had.
+
+---
+
+## Bugs first
+
+When a bug is reported:
+
+1. Write a test that shows it. **See it fail**, for the reason you expected.
+2. Fix it. See it pass.
+3. Keep the test.
+
+Step 1 is the one people skip. Without it, you don't know whether you fixed the bug or just something near it. And sometimes the test passes straight away, which means you haven't understood the bug yet. That's good to know **before** the fix.
+
+---
+
+## The minimum for a new endpoint
+
+- It works: the answer, and what's in the database.
+- Not logged in: 401.
+- Another company's id: 404, and nothing changed.
+- Wrong input: 422, naming the field.
+- An empty list is `[]`.
+- Twice in a row: as you promised.
+
+Six short tests. They cover most of what the first ten parts were about. Run them all on every push: [CI](/blog/infra-ci-cd).
+
+---
+
+## Try it yourself
+
+Take a test in your project you're proud of and break the code it tests, one character. Did it notice? Do it with five tests. It's the quickest honest review of a test suite there is.
+
+---
+
+## Remember
+
+- A test is good if it **fails when the code is wrong**. Try it.
+- Coverage shows what's untested, not what's tested.
+- **Test the edges** of every rule.
+- **Real database**, rolled back after each test. Fakes repeat your assumptions.
+- Pass in the clock. Fix flaky tests at once.
+- **For a bug, the failing test comes first.**
+
+It works, and you can prove it. Last question: is it fast? [Part 12: performance](/blog/backend-performance).

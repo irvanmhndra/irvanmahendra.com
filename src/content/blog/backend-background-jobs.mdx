@@ -1,0 +1,192 @@
+---
+title: "Background Jobs: Answer Now, Work Later, Lose Nothing"
+excerpt: "Sending the email after the answer turned 302 ms into half a millisecond. Then the server died at the wrong moment and 57 customers heard nothing. The outbox, a job queue in one SQL statement, and why every job runs twice one day."
+publishedAt: 2026-12-26T03:10:00Z
+readingTime: 7
+tags: ["backend", "queues", "postgres", "reliability", "learning"]
+series: backend
+level: Under load
+---
+
+The customer presses *Order*. You save it, send a confirmation email, create a PDF invoice, tell the warehouse and update the statistics. Then you answer.
+
+The customer has been looking at a spinner the whole time, waiting for things they didn't ask for. And when the email provider is down, the **order** fails, because of an email.
+
+**The short version:** do what the customer waits for, write down the rest as a **job**, and answer. A worker does it afterwards. In the lab: 302 ms became half a millisecond. But if you save the order in one place and the job in another, a crash in between loses the job: **write both in one transaction** (the **outbox** pattern). A table and `for update skip locked` are enough for a queue. A worker can die after doing the work and before writing "done", so **every job must be safe to run twice**. And a job that keeps failing waits longer each time, then stops and tells a human.
+
+---
+
+## Now or later?
+
+```mermaid
+flowchart TB
+  Q{"Does the customer need<br/>the result to go on?"}
+  Q -->|"yes"| N["Now: check stock,<br/>save the order"]
+  Q -->|"no"| L["Later: email, PDF,<br/>warehouse, statistics"]
+```
+
+```text
+save, send the email, answer    302ms
+save with a job, answer         500µs
+```
+
+(The lab's email takes 300 ms, a normal time for somebody else's API. See `10-jobs`.)
+
+What about work the customer *does* wait for, such as a large export? Then answer **202 Accepted** with an address where they can look: `{"status": "running", "url": "/exports/9"}`. The page asks every few seconds, or you send an email when it's done.
+
+---
+
+## The crash in the middle
+
+The obvious version: save the order in Postgres, then put a message in a queue such as RabbitMQ, SQS or Redis.
+
+```mermaid
+flowchart LR
+  A["App"] -->|"1. save"| P@{ icon: "si:postgresql", form: "square", label: "Order saved" }
+  A -->|"2. send"| R@{ icon: "si:rabbitmq", form: "square", label: "Job queued" }
+  X["💥 dies between 1 and 2"] -.-> A
+```
+
+Two systems, two steps, and time in between. Servers do stop there: a deploy, a crash, a lost connection. The lab imitates it, stopping at that moment in about 5% of 1,000 orders:
+
+```text
+save, then send to a queue     1000 orders, 943 emails queued: 57 customers hear nothing
+job in the same transaction     944 orders, 944 jobs: 0 orders without a job
+```
+
+57 orders exist, and nobody will ever be told. No error, no log line. The other order, *queue first, then save*, isn't better: then customers get emails about orders that don't exist.
+
+The fix is to write the job **into the same database, in the same transaction**:
+
+```sql
+begin;
+insert into orders ...;
+insert into jobs (kind, order_id) values ('email', 101);
+commit;
+```
+
+Either both exist or neither does. In the second line, the crashed ones (56 this time) have no order **and** no job. The customer sees an error and tries again. That's an honest failure.
+
+![An order slip with two halves on one sheet: tear it and both are gone, keep it and both are there](/blog/backend/outbox-one-sheet.svg)
+
+This is the **transactional outbox**. If you have a separate queue, keep it: a small process reads the `jobs` table and passes each row on. The table is the bridge that can't lose anything.
+
+---
+
+## A queue in one table
+
+For many products, the table **is** the queue. Workers take the next job:
+
+```sql
+select id from jobs
+where done_at is null and run_at <= now()
+order by run_at, id
+limit 1
+for update skip locked;
+```
+
+Eight workers, 400 jobs of 5 ms each:
+
+```text
+no lock                    2.46s   done twice: 2787
+for update                 2.64s   done twice: 0
+for update skip locked     350ms   done twice: 0
+```
+
+Each line teaches something:
+
+- **No lock**: all eight take the same first job. Everything is done about eight times, and it isn't even faster.
+- **`for update`**: right, but the other seven stand in line behind the first job. Eight workers, the speed of one.
+- **`skip locked`**: *"give me one that nobody is holding"*. Eight workers now really do the work of eight.
+
+```mermaid
+flowchart TB
+  C["Worker C"]
+  subgraph T["jobs"]
+    direction LR
+    J1["1 🔒 worker A"]
+    J2["2 🔒 worker B"]
+    J3["3 free"]
+  end
+  C ~~~ J1
+  C ~~~ J2
+  C -->|"skip 1 and 2"| J3
+```
+
+The lab does the work while holding the row, which is fine for short jobs: if the worker dies, the lock is released and the job is free again. For jobs that take minutes, don't keep a transaction open that long. Write *"taken by C until 10:05"* into the row, commit, work, and renew it. If C dies, others may take it after 10:05.
+
+You need a real message broker when there are many thousands of jobs a second, or when many different services want the same event. Until then, one less system to run is worth a lot. Libraries for this exist in every language.
+
+---
+
+## Twice
+
+The worker sends the email. Before it can write "done", it dies. The job isn't done, so somebody takes it again. Correctly!
+
+```text
+idempotency key: false  emails sent: 2
+idempotency key: true   emails sent: 1
+```
+
+You can't prevent this. Sending and writing "done" are again two systems with time in between. If you write "done" **first**, you get the opposite: a crash loses the email. So there are two choices, **at most once** (might be lost) and **at least once** (might happen twice), and almost everyone wants the second.
+
+Then make the second time harmless:
+
+- **Give every action a key** (`job-17`) and let the receiver remember it. Good payment and email providers accept an *idempotency key*, and refuse to do the same one twice.
+- **Set, don't add.** *"Status is shipped"* can run ten times. *"Stock minus one"* can't.
+- **Write the result with a unique key**, `insert … on conflict do nothing`, so the second attempt finds the first.
+
+"Exactly once" in a brochure means this: at least once, plus a receiver that ignores repeats.
+
+---
+
+## When it keeps failing
+
+```text
+attempt 1 failed, next try in 30s
+attempt 2 failed, next try in 2m0s
+attempt 3 failed, next try in 8m0s
+attempt 4 failed, next try in 32m0s
+attempt 5 failed, given up: kept for a human to look at
+```
+
+- **Wait longer each time**, and add some randomness. A provider that's down doesn't need a thousand retries a second. [Measured here](/blog/infra-reliability).
+- **Not every error deserves a retry.** A timeout does. *"This mailbox doesn't exist"* doesn't: stop at once.
+- **Keep the failed ones**, with the last error, and **tell someone**. A list of dead jobs nobody looks at is a list of angry customers.
+- **Make it easy to run them again** after the bug is fixed.
+
+---
+
+## What to put in a job
+
+- **The id, not the data.** `{"order_id": 101}`, and the worker reads the order when it runs. Otherwise it sends yesterday's address.
+- But then the order may have been **cancelled** or deleted meanwhile. Check again at the start of the job.
+- **Old jobs meet new code.** During a deploy, jobs written by the old version are read by the new one. Changing what a job contains follows the same rule as an API: [only add](/blog/backend-api-design).
+- **Small steps.** A job that emails 10,000 people and dies at 6,000 is a problem. Ten thousand jobs aren't.
+- **Which company it's for**, so that the worker applies the same [rules](/blog/backend-access-control) as the request did.
+
+And two numbers for your dashboard: how many jobs are waiting, and **how old the oldest one is**. The second is the useful one. A thousand waiting jobs may be normal; one that's been waiting an hour isn't.
+
+---
+
+## Every night at two
+
+Scheduled jobs (*cron*) have their own traps. With three servers, all three start the nightly report, so let one win: insert a row `report-2026-12-26` with a unique key, and whoever succeeds does the work. And if the server was off at two, does the report get skipped or caught up? Decide it. Finally, "two at night" in which time zone?
+
+---
+
+## Try it yourself
+
+In the lab, give the 8 workers jobs of 50 ms instead of 5 ms and compare `for update` with `skip locked` again. Then look at your own app and find a place that saves something and then calls another service. What happens if the server stops exactly between those lines?
+
+---
+
+## Remember
+
+- The customer waits for **what they asked for**. The rest is a job.
+- **Job and data in one transaction.**
+- **`for update skip locked`** makes a table a queue.
+- **At least once**: every job must survive running twice.
+- Retry with growing pauses, give up, and **tell a human**. Watch the age of the oldest job.
+
+Quite a few promises by now. How do you know the code keeps them? [Part 11: testing](/blog/backend-testing).

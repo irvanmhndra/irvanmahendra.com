@@ -1,0 +1,72 @@
+---
+title: "Backend Fundamentals: The Part Between the Browser and the Database"
+excerpt: "Most backend work isn't designing Twitter. It's endpoints, logins, permissions, caches, jobs and tests. A map of twelve parts, each with a small program that goes wrong first and then right."
+publishedAt: 2026-12-26T03:00:00Z
+readingTime: 3
+tags: ["backend", "learning"]
+series: backend
+---
+
+Here's an ordinary ticket: *"Add an endpoint so managers can refund an order."*
+
+It looks like twenty lines of code. Now count the questions hiding in it. Which URL, and which status code when the order was already refunded? How do you know who's asking? Are they a manager, and of **this** shop? What if they press the button twice? What if two managers press it at the same moment? The bank takes three seconds to answer: does the browser wait? What if the server restarts in between? How do you test any of this?
+
+None of those questions are about a framework, and none are solved by drawing boxes for a million users. They're the everyday part of backend work, and they're usually learned one bug at a time.
+
+**The short version:** this series goes through that everyday part in four stages: **the API** (what you promise to callers), **who is asking** (login, permissions, attacks), **under load** (many requests at once, caches, background work) and **keeping it good** (tests and performance). Every part has a small program that does it the obvious way, shows what goes wrong, and then fixes it. The numbers and answers in the articles come from running it.
+
+---
+
+## One request, twelve questions
+
+```mermaid
+flowchart TB
+  R["POST /orders/101/refund"] --> A["Is the request clear?<br/>parts 1–3"]
+  A --> B["Who is this, and may they?<br/>parts 4–7"]
+  B --> C["What if it happens twice,<br/>or at the same time?<br/>part 8"]
+  C --> D["Can we answer from memory?<br/>part 9"]
+  C --> E["What can wait until<br/>after the answer?<br/>part 10"]
+  D --> F["Does it work, and is it fast?<br/>parts 11–12"]
+  E --> F
+```
+
+Every request passes through these questions, whether or not anybody asked them out loud. The code answers them either way. The only choice is whether the answer was decided or happened by accident.
+
+---
+
+## The map
+
+| Stage | Parts | You'll be able to |
+|---|---|---|
+| **The API** | 1–3 | design endpoints that callers can guess; page through a million rows; choose between REST, GraphQL, gRPC and webhooks |
+| **Who is asking** | 4–7 | store passwords; choose sessions or JWTs; follow "Login with Google" step by step; keep one customer's data away from another; close the classic holes |
+| **Under load** | 8–10 | find race conditions before customers do; cache without lying; move slow work out of the request without losing it |
+| **Keeping it good** | 11–12 | write tests that catch real bugs; find out what's actually slow |
+
+You can read any part alone, but part 8 makes 9 and 10 easier, and part 4 comes before 5.
+
+---
+
+## What you need
+
+You should have written an endpoint or two, in any language, and a few SQL queries. The ideas are the same everywhere, so the articles stay with HTTP, SQL and program output, and show code only where the code is the point.
+
+Other series go deeper where this one stops:
+
+- [How databases work inside](/blog/b-trees-and-lsm-trees), for what happens after your query arrives.
+- [Infrastructure, from the ground up](/blog/infra-roadmap), for what's below your process.
+- System design, such as [a payment system](/blog/designing-a-payment-system) or [a rate limiter](/blog/designing-a-rate-limiter), for the same ideas at a larger size.
+
+---
+
+## How each part works
+
+1. A problem you'd meet at work.
+2. The obvious solution, running.
+3. What goes wrong, in the real output.
+4. The fix, and what it costs.
+5. A short list to remember.
+
+The programs run on a laptop against a local Postgres (and Redis, in one part). Where something is imitated, such as a slow network or a crash, the article says so.
+
+First: what makes an API pleasant to use. [Part 1: designing an API](/blog/backend-api-design).

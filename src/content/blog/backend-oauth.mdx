@@ -1,0 +1,203 @@
+---
+title: "OAuth and \"Login with Google\", One Redirect at a Time"
+excerpt: "The browser bounces to another site and back, and suddenly you're logged in. What actually happened? A small identity provider and an app on localhost, every parameter explained by the attack it stops."
+publishedAt: 2026-12-26T03:05:00Z
+readingTime: 7
+tags: ["backend", "security", "oauth", "authentication", "learning"]
+series: backend
+level: Who is asking
+---
+
+Years ago, some sites asked: *"Enter your Gmail password so we can find your friends."* People did. Now that site had everything: your mail, your bank's reset links, forever.
+
+OAuth exists so you never have to do that again. You tell Google, **on Google's own page**, *"let this app see my email address"*, and the app gets a key that opens only that.
+
+It has a reputation for being confusing, mostly because of its words: state, nonce, verifier, challenge, scope. Each one is there because somebody attacked the version without it. So let's go through the flow once, and then attack it.
+
+**The short version:** the app sends the browser to the provider. You log in **there**, and the provider sends the browser back with a short-lived **code**. The app's server swaps that code, directly with the provider, for tokens. **OAuth 2** gives an **access token**, a limited key to somebody's data. **OpenID Connect** adds an **ID token**, a signed note about who logged in, and that's what "Login with …" uses. **state** stops someone else's login from landing in your browser, **PKCE** makes a stolen code useless, and an exact **redirect address** keeps codes from being sent to strangers. In real life, use a library, and know what it's checking.
+
+---
+
+## A valet key
+
+![Your password is the master key to the whole house, an access token is a hotel card that opens one door until checkout](/blog/backend/oauth-hotel-key.svg)
+
+Four players:
+
+| OAuth's word | Here | Its job |
+|---|---|---|
+| resource owner | you | decides |
+| client | the shop app | wants something |
+| authorization server | the provider's login page | asks you, hands out keys |
+| resource server | the provider's API | checks keys |
+
+---
+
+## The whole flow
+
+The lab (`05-oauth`) runs a tiny provider and a tiny app on localhost and follows the browser:
+
+```text
+click: Login with Example
+browser is sent to the provider: /authorize
+    response_type   code
+    client_id       shop
+    redirect_uri    https://shop.example/callback
+    scope           openid email
+    state           On7QXq0yly...
+    nonce           EK9sjXg5Ml...
+    code_challenge  MyPM72cJXO...
+browser is sent to the app: /callback
+    state           On7QXq0yly...
+    code            m12C4-OesX...
+app answers: 200 welcome sari@example.com (user-42 at Example)
+```
+
+(The addresses are shortened; the redirect address was really a localhost one.) And here's the part the browser doesn't see:
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant A as Shop's server
+  participant P as Provider
+  B->>A: click "Login with Example"
+  Note over A: make state, nonce, verifier,<br/>keep them in this browser's session
+  A-->>B: go to the provider, with state and hash(verifier)
+  B->>P: here I am
+  Note over P: login and consent, on its own page
+  P-->>B: go back to the shop, with code and state
+  B->>A: code, state
+  Note over A: is it the state I gave this browser?
+  A->>P: code and verifier
+  Note over P: hash(verifier) right? code unused?
+  P-->>A: access token, ID token
+  Note over A: check the ID token,<br/>start a normal session
+```
+
+Two things to see:
+
+- **The shop never sees the password.** It was typed on the provider's page.
+- **The tokens never pass through the browser's address bar.** Only the code does. Addresses end up in histories, logs and screenshots, so what travels there should be worth as little as possible.
+
+That's also why there's a code at all. An older variant (the *implicit flow*) put the token straight into the address. It's no longer recommended.
+
+---
+
+## Attack 1: steal the code
+
+Somebody reads the code from a log or a malicious app on the same phone:
+
+```text
+after Sari used it:        400 invalid_grant: code unknown, used or expired
+before, without verifier:  400 invalid_grant: verifier does not match
+```
+
+A code works **once**, for about a minute. And even a fresh one is useless without the **verifier**.
+
+That's **PKCE** (say "pixy"): at the start, the app makes up a random secret, the *verifier*, and sends only its hash, the *challenge*. At the end it shows the verifier itself. Only whoever started the login can finish it.
+
+It was invented for mobile apps, which can't keep a permanent client secret (anyone can unpack an app). Today it's recommended for everybody, also for servers that do have a secret.
+
+---
+
+## Attack 2: give you my login
+
+This one is sneaky. An attacker starts a login with **their own** account, stops before the last step, and sends you the final link: `https://shop.example/callback?code=…`. You click. Now you're logged in to the shop **as them**. You add your credit card, and it's in their account.
+
+```text
+attacker's link, Sari's browser: 400 refused: state does not match this browser's login
+```
+
+**state** is a random value the app stored in *this browser's* session before leaving. If the value that comes back isn't the one it gave out, this browser didn't start this login.
+
+---
+
+## Attack 3: change the return address
+
+```text
+GET /authorize?redirect_uri=https://evil.example/callback
+400 redirect_uri is not registered
+```
+
+If the provider sent codes anywhere it was told to, attackers would simply ask for theirs. So you register the exact address beforehand, and the provider compares it **character by character**. No wildcards. That's the reason for the most common error in every OAuth setup, *"redirect_uri mismatch"*: `http` or `https`, a slash at the end, `www`. It's strict because it has to be.
+
+---
+
+## Attack 4: a real token from somewhere else
+
+You log in to a silly game with the same provider. The game's owner now has a **real** ID token that says *"this is Sari"*, properly signed. They send it to the shop.
+
+```text
+refused: this token was made for another app
+```
+
+An ID token is a JWT ([part 4](/blog/backend-login-sessions-jwt)), and checking the signature isn't enough. Check:
+
+| Claim | Question |
+|---|---|
+| signature | did the provider write this? (with its public keys, which it publishes) |
+| `iss` | is it from the provider I use? |
+| `aud` | was it made for **me**? |
+| `exp` | is it still valid? |
+| `nonce` | is it from the login I started just now? |
+
+---
+
+## Access token or ID token?
+
+This mix-up causes real security bugs:
+
+- The **ID token** is for **your app**, to learn who logged in. Read it once, start your own session, and forget it. Don't send it to APIs.
+- The **access token** is for **the provider's API**. Your app shouldn't look inside. Having one does **not** prove who somebody is: it proves that someone gave someone a key.
+
+And the key is small. The app asked for `openid email`, so:
+
+```text
+GET /contacts
+403 insufficient_scope: this token may only read the email
+```
+
+**Scopes** say what a key opens. Ask for the minimum. People do read that consent screen, and *"wants to read, send and delete your email"* makes them close it.
+
+---
+
+## After the login
+
+You know they're `user-42` at the provider. Now it's your turn:
+
+1. **Find your user by provider and `sub`** (`example`, `user-42`), not by email. Emails change, and companies hand old addresses to new people.
+2. **The first time**, create the user. If there's already an account with that email, **don't join them silently** unless the provider says the email is verified, and preferably only after the person logs in the old way once. Otherwise somebody can register a stranger's address at a careless provider and walk into their account.
+3. **Start your own session**, as in part 4. The provider's tokens aren't your session.
+4. **Still think about logout and blocking.** Someone fired from a company loses the Google account, but your 30-day session doesn't know.
+
+Companies will ask for "SSO" with their own provider (Okta, Entra ID, Google Workspace). It's the same flow with another address, or its older XML-based relative, SAML.
+
+---
+
+## Services without a person
+
+When a nightly job calls an API, nobody is there to click. The **client credentials** flow skips the browser: the service shows its id and secret and gets a short-lived access token. In the cloud, even that secret can go: see [workload identities](/blog/infra-security).
+
+---
+
+## Should you build this?
+
+The app side: use a well-known library, and use this article to check what it's configured to do. The provider side: use an existing one (a hosted service, or Keycloak if you host it yourself). The lab's provider is 60 lines and has no login page; a real one has key rotation, consent, sessions, and years of fixed mistakes.
+
+---
+
+## Try it yourself
+
+Click "Login with Google" on any site, and stop at Google's page. Look at the address bar: `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge`. You can read all of it now.
+
+---
+
+## Remember
+
+- OAuth: **a limited key instead of the password**. OpenID Connect: plus **who it is**.
+- The browser carries a one-time **code**; servers swap it for tokens.
+- **state** = this browser started it. **PKCE** = this app started it. **redirect_uri** = exact match. **aud** = meant for me.
+- ID token for you, access token for the API. Then your own session.
+- Find users by provider and `sub`, not by email.
+
+Now you know who's asking. May they? [Part 6: permissions, and many companies in one database](/blog/backend-access-control).
