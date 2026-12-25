@@ -1,0 +1,695 @@
+---
+title: "Heaps and Priority Queues: Always Know the Smallest"
+excerpt: "Finding the 10 biggest numbers among a million took 64 ms by sorting them all, and 0.6 ms with a heap. A heap is a tree squeezed into a plain array that always knows its smallest item. How it works, and four problems where it shines: top k, merging lists, and a median that updates live."
+publishedAt: 2026-12-28T01:00:00Z
+readingTime: 10
+tags: ["algorithms", "data-structures", "heaps", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+I had a million random numbers and wanted the 10 biggest.
+
+The obvious way is to sort all of them and take the last ten. That took **64 milliseconds**.
+
+A heap that only ever holds 10 numbers did it in **0.63 milliseconds**, a hundred times faster. Sorting puts all million numbers in order; the heap only cares about the ten that matter.
+
+A heap is the structure behind every "priority queue": the next job to run, the next event in a simulation, the closest unvisited city in a route planner. It answers one question very quickly: *what's the smallest item right now?* And it keeps answering it while items come and go.
+
+**The short version:** a **heap** is a binary tree where every parent is smaller than its children (a **min-heap**; a **max-heap** flips that). So the smallest item is always at the top. It's stored in a plain array: the children of index i are at 2i+1 and 2i+2. Adding an item puts it at the end and lets it **rise**; removing the top moves the last item up and lets it **sink**. Both take O(log n) steps, and looking at the top takes one. That makes heaps the tool for "the k biggest", "merge many sorted lists" and "the median so far".
+
+The code samples have a tab per language, all four versions give the same answers as an independent check on 1,200 random cases, and the tables are printed by a program that runs the real code.
+
+---
+
+## A tree in an array
+
+The search tree in [part 8](/blog/trees) kept smaller values on the left and bigger on the right. A heap has a looser rule: a parent is smaller than both its children, and that's all. Siblings can be in any order.
+
+Because of that looser rule, a heap can always stay perfectly bushy: every level full, the last one filled from the left. And a tree like that fits in an array with no pointers at all:
+
+```text
+index:  0  1  2  3  4  5
+array:  1  3  2  5  9  8
+
+         1
+       /   \
+      3     2
+     / \   /
+    5   9 8
+```
+
+The children of index i are at 2i+1 and 2i+2, and its parent is at (i−1)/2. The 3 at index 1 has children at 3 and 4: the 5 and the 9. The 8 at index 5 has its parent at index 2: the 2.
+
+Because the tree is always bushy, its depth is about log₂ n. A million items fit in 20 levels, and that's the most work any push or pop does.
+
+---
+
+## Push and pop
+
+**Push:** put the new item at the end of the array, the next free spot in the bottom row. Then, while it's smaller than its parent, swap them. It **rises** until it finds its place.
+
+**Pop:** the top is the answer. To fill the hole, move the *last* item to the top, then, while one of its children is smaller, swap it with the smaller child. It **sinks** until it finds its place.
+
+<CodeTabs>
+
+```go
+// Heap keeps the "smallest" item at index 0, where less decides what
+// smallest means. Every parent is no bigger than its children; the
+// children of i sit at 2i+1 and 2i+2, its parent at (i-1)/2.
+type Heap[T any] struct {
+	items []T
+	less  func(a, b T) bool
+}
+
+func (h *Heap[T]) Len() int { return len(h.items) }
+func (h *Heap[T]) Peek() T  { return h.items[0] }
+
+// Push adds v at the end and lets it rise while it beats its parent.
+func (h *Heap[T]) Push(v T) {
+	h.items = append(h.items, v)
+	i := len(h.items) - 1
+	for i > 0 {
+		p := (i - 1) / 2
+		if !h.less(h.items[i], h.items[p]) {
+			break // the parent is no bigger: done
+		}
+		h.items[i], h.items[p] = h.items[p], h.items[i]
+		i = p
+	}
+}
+
+// Pop removes the top: the last item takes its place and sinks while
+// a child is smaller.
+func (h *Heap[T]) Pop() T {
+	top := h.items[0]
+	last := len(h.items) - 1
+	h.items[0] = h.items[last]
+	h.items = h.items[:last]
+	i := 0
+	for {
+		small, l, r := i, 2*i+1, 2*i+2
+		if l < len(h.items) && h.less(h.items[l], h.items[small]) {
+			small = l
+		}
+		if r < len(h.items) && h.less(h.items[r], h.items[small]) {
+			small = r
+		}
+		if small == i {
+			return top // both children are bigger: done
+		}
+		h.items[i], h.items[small] = h.items[small], h.items[i]
+		i = small
+	}
+}
+```
+
+```ts
+/** Keeps the "smallest" item (by less) at index 0. */
+class Heap<T> {
+  private items: T[] = [];
+  private less: (a: T, b: T) => boolean;
+
+  constructor(less: (a: T, b: T) => boolean) {
+    this.less = less;
+  }
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  peek(): T {
+    return this.items[0];
+  }
+
+  /** Add at the end, rise while it beats its parent. */
+  push(v: T): void {
+    const a = this.items;
+    a.push(v);
+    let i = a.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!this.less(a[i], a[p])) break; // parent is no bigger
+      [a[i], a[p]] = [a[p], a[i]];
+      i = p;
+    }
+  }
+
+  /** Take the top; the last item moves up and sinks. */
+  pop(): T {
+    const a = this.items;
+    const top = a[0];
+    const last = a.pop()!;
+    if (a.length > 0) {
+      a[0] = last;
+      let i = 0;
+      for (;;) {
+        let small = i;
+        const l = 2 * i + 1;
+        const r = l + 1;
+        if (l < a.length && this.less(a[l], a[small])) small = l;
+        if (r < a.length && this.less(a[r], a[small])) small = r;
+        if (small === i) break; // both children are bigger
+        [a[i], a[small]] = [a[small], a[i]];
+        i = small;
+      }
+    }
+    return top;
+  }
+}
+```
+
+```rust
+/// Keeps the smallest item at index 0. (The standard library has
+/// BinaryHeap, a max-heap; this shows what it does inside.)
+struct MinHeap<T: Ord> {
+    items: Vec<T>,
+}
+
+impl<T: Ord> MinHeap<T> {
+    /// Add at the end, rise while it beats its parent.
+    fn push(&mut self, v: T) {
+        self.items.push(v);
+        let mut i = self.items.len() - 1;
+        while i > 0 {
+            let p = (i - 1) / 2;
+            if self.items[i] >= self.items[p] {
+                break; // the parent is no bigger
+            }
+            self.items.swap(i, p);
+            i = p;
+        }
+    }
+
+    /// Take the top; the last item moves up and sinks.
+    fn pop(&mut self) -> Option<T> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let top = self.items.swap_remove(0); // last item moves to 0
+        let n = self.items.len();
+        let mut i = 0;
+        loop {
+            let (l, r) = (2 * i + 1, 2 * i + 2);
+            let mut small = i;
+            if l < n && self.items[l] < self.items[small] {
+                small = l;
+            }
+            if r < n && self.items[r] < self.items[small] {
+                small = r;
+            }
+            if small == i {
+                return Some(top); // both children are bigger
+            }
+            self.items.swap(i, small);
+            i = small;
+        }
+    }
+}
+```
+
+```ruby
+# Keeps the "smallest" item (by the block) at index 0.
+class Heap
+  def initialize(&less)
+    @items = []
+    @less = less
+  end
+
+  def size = @items.size
+  def peek = @items[0]
+
+  # Add at the end, rise while it beats its parent.
+  def push(v)
+    @items << v
+    i = @items.size - 1
+    while i.positive?
+      p = (i - 1) / 2
+      break unless @less.call(@items[i], @items[p]) # parent no bigger
+
+      @items[i], @items[p] = @items[p], @items[i]
+      i = p
+    end
+  end
+
+  # Take the top; the last item moves up and sinks.
+  def pop
+    top = @items[0]
+    last = @items.pop
+    return top if @items.empty?
+
+    @items[0] = last
+    i = 0
+    loop do
+      small = i
+      [2 * i + 1, 2 * i + 2].each do |c|
+        small = c if c < @items.size && @less.call(@items[c], @items[small])
+      end
+      break if small == i # both children are bigger
+
+      @items[i], @items[small] = @items[small], @items[i]
+      i = small
+    end
+    top
+  end
+end
+```
+
+</CodeTabs>
+
+Every step of one run, with the array shown index 0 first:
+
+| Step | Swaps | Array after |
+|---|---|---|
+| push 5 | – | 5 |
+| push 3 | 3 ↔ 5 | 3 5 |
+| push 8 | – | 3 5 8 |
+| push 1 | 1 ↔ 5, 1 ↔ 3 | 1 3 8 5 |
+| push 9 | – | 1 3 8 5 9 |
+| push 2 | 2 ↔ 8 | 1 3 2 5 9 8 |
+| pop → 1 | last moves to the top; 8 ↔ 2 | 2 3 8 5 9 |
+| pop → 2 | last moves to the top; 9 ↔ 3, 9 ↔ 5 | 3 5 8 9 |
+
+The 1 rises two levels to the top. On the first pop, the 8 moves to the top and sinks one level, swapping with the *smaller* child, 2. Swapping with the bigger child would put the 3 above the 2 and break the rule; my tests fail when the sink looks at the wrong child.
+
+Notice the array is never fully sorted: after the pushes it's `1 3 2 5 9 8`. A heap doesn't sort, it only keeps the smallest on top. That's why it's cheaper than sorting.
+
+Pop everything one by one and the items come out in order. That's **heapsort**: O(n log n), in place, but usually slower than the built-in sorts from [part 6](/blog/sorting), because it jumps around the array.
+
+---
+
+## The k biggest: keep only the best k
+
+**The problem:** the 10 biggest numbers out of a million.
+
+Keep a min-heap of at most k numbers: the best ones seen so far. Its top is the *weakest* of them. For each new number: if there's room, push it. If it beats the weakest, pop the weakest and push the new one. Otherwise skip it.
+
+It feels backwards to use a min-heap to find the biggest numbers, but that's the trick: you need quick access to the one that's about to be thrown out.
+
+<CodeTabs>
+
+```go
+// TopK returns the k largest values, largest first. The heap holds the
+// best k so far, with the weakest of them on top, ready to be replaced.
+func TopK(nums []int, k int) []int {
+	h := &Heap[int]{less: func(a, b int) bool { return a < b }}
+	for _, v := range nums {
+		if h.Len() < k {
+			h.Push(v)
+		} else if k > 0 && v > h.Peek() { // beats the weakest
+			h.Pop()
+			h.Push(v)
+		}
+	}
+	out := make([]int, h.Len())
+	for i := len(out) - 1; i >= 0; i-- { // smallest comes out first
+		out[i] = h.Pop()
+	}
+	return out
+}
+```
+
+```ts
+/** The k largest values, largest first. */
+function topK(nums: number[], k: number): number[] {
+  const h = new Heap<number>((a, b) => a < b); // weakest on top
+  for (const v of nums) {
+    if (h.size < k) h.push(v);
+    else if (k > 0 && v > h.peek()) {
+      h.pop(); // v beats the weakest of the best k
+      h.push(v);
+    }
+  }
+  const out: number[] = [];
+  while (h.size > 0) out.unshift(h.pop()); // smallest comes out first
+  return out;
+}
+```
+
+```rust
+/// The k largest values, largest first, with the standard heap.
+/// Reverse turns its max-heap into a min-heap: weakest on top.
+fn top_k(nums: &[i64], k: usize) -> Vec<i64> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut h = BinaryHeap::new();
+    for &v in nums {
+        if h.len() < k {
+            h.push(Reverse(v));
+        } else if let Some(&Reverse(weakest)) = h.peek()
+            && v > weakest
+        {
+            h.pop(); // v beats the weakest of the best k
+            h.push(Reverse(v));
+        }
+    }
+    // into_sorted_vec is ascending by Reverse: largest value first
+    h.into_sorted_vec()
+        .into_iter()
+        .map(|Reverse(v)| v)
+        .collect()
+}
+```
+
+```ruby
+# The k largest values, largest first.
+def top_k(nums, k)
+  h = Heap.new { |a, b| a < b } # the weakest of the best k on top
+  nums.each do |v|
+    if h.size < k
+      h.push(v)
+    elsif k.positive? && v > h.peek # v beats the weakest
+      h.pop
+      h.push(v)
+    end
+  end
+  out = []
+  out.unshift(h.pop) while h.size.positive? # smallest comes out first
+  out
+end
+```
+
+</CodeTabs>
+
+The top 3 of `[4, 1, 7, 3, 8, 5, 9, 2]`:
+
+| Value | So | Heap after (smallest first) |
+|---|---|---|
+| 4 | room left: push | 4 |
+| 1 | room left: push | 1 4 |
+| 7 | room left: push | 1 4 7 |
+| 3 | beats 1: replace it | 3 4 7 |
+| 8 | beats 3: replace it | 4 7 8 |
+| 5 | beats 4: replace it | 5 7 8 |
+| 9 | beats 5: replace it | 7 8 9 |
+| 2 | not bigger than 7: skip | 7 8 9 |
+
+Each number costs at most log₂ k steps, so the whole thing is O(n log k) instead of O(n log n), and it only needs memory for k numbers. That second part matters when the numbers stream past, like the top 10 search terms of the day.
+
+| k, out of 1,000,000 | Heap of size k | Sort everything |
+|---|---|---|
+| 10 | 0.63 ms | 64 ms |
+| 1,000 | 1.1 ms | 63 ms |
+| 100,000 | 29 ms | 63 ms |
+
+The smaller k is, the bigger the win. When k is a tenth of everything, it's only twice as fast.
+
+---
+
+## Merging many sorted lists
+
+**The problem:** merge k sorted lists into one, like log files from k servers, each already in time order.
+
+[Part 4](/blog/linked-lists) merged two lists by comparing their fronts. With k lists, put all k fronts in a heap. Pop the smallest; that's the next value. Then push the next item from the same list.
+
+<CodeTabs>
+
+```go
+// MergeK merges sorted lists. The heap holds the front of every list;
+// the smallest front is the next value, and its list moves forward.
+func MergeK(lists [][]int) []int {
+	type front struct{ val, list, idx int }
+	h := &Heap[front]{less: func(a, b front) bool { return a.val < b.val }}
+	for li, l := range lists {
+		if len(l) > 0 {
+			h.Push(front{l[0], li, 0})
+		}
+	}
+	out := []int{}
+	for h.Len() > 0 {
+		f := h.Pop()
+		out = append(out, f.val)
+		if next := f.idx + 1; next < len(lists[f.list]) {
+			h.Push(front{lists[f.list][next], f.list, next})
+		}
+	}
+	return out
+}
+```
+
+```ts
+/** Merges sorted lists using a heap of their fronts. */
+function mergeK(lists: number[][]): number[] {
+  type Front = { val: number; list: number; idx: number };
+  const h = new Heap<Front>((a, b) => a.val < b.val);
+  lists.forEach((l, list) => {
+    if (l.length > 0) h.push({ val: l[0], list, idx: 0 });
+  });
+  const out: number[] = [];
+  while (h.size > 0) {
+    const f = h.pop(); // the smallest front of all lists
+    out.push(f.val);
+    const next = f.idx + 1;
+    if (next < lists[f.list].length) {
+      h.push({ val: lists[f.list][next], list: f.list, idx: next });
+    }
+  }
+  return out;
+}
+```
+
+```rust
+/// Merges sorted lists using a heap of their fronts.
+fn merge_k(lists: &[Vec<i64>]) -> Vec<i64> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    // (value, list, index), reversed so the smallest value is on top
+    let mut h = BinaryHeap::new();
+    for (li, l) in lists.iter().enumerate() {
+        if let Some(&v) = l.first() {
+            h.push(Reverse((v, li, 0)));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(Reverse((v, li, i))) = h.pop() {
+        out.push(v);
+        if let Some(&next) = lists[li].get(i + 1) {
+            h.push(Reverse((next, li, i + 1)));
+        }
+    }
+    out
+}
+```
+
+```ruby
+# Merges sorted lists using a heap of their fronts.
+def merge_k(lists)
+  h = Heap.new { |a, b| a[0] < b[0] } # [value, list, index]
+  lists.each_with_index { |l, li| h.push([l[0], li, 0]) unless l.empty? }
+  out = []
+  while h.size.positive?
+    v, li, i = h.pop # the smallest front of all lists
+    out << v
+    h.push([lists[li][i + 1], li, i + 1]) if i + 1 < lists[li].size
+  end
+  out
+end
+```
+
+</CodeTabs>
+
+Merging `[1, 5, 9]`, `[2, 3, 10]` and `[4, 6]`:
+
+| Fronts in the heap | Take | From list |
+|---|---|---|
+| 1, 2, 4 | 1 | 1 |
+| 5, 2, 4 | 2 | 2 |
+| 5, 3, 4 | 3 | 2 |
+| 5, 10, 4 | 4 | 3 |
+| 5, 10, 6 | 5 | 1 |
+| 9, 10, 6 | 6 | 3 |
+| 9, 10 | 9 | 1 |
+| 10 | 10 | 2 |
+
+The heap never holds more than k items, so each value costs log₂ k. I compared it with two alternatives, on a million values in total:
+
+| Lists | Heap | Check every front | Join everything and sort |
+|---|---|---|---|
+| 10 | 18 ms | 25 ms | 31 ms |
+| 100 | 35 ms | 172 ms | 41 ms |
+| 1,000 | 57 ms | 1,531 ms | 48 ms |
+
+Checking every front costs k per value, and at 1,000 lists that's 27 times slower than the heap. But look at the last row: simply joining everything and sorting it was a bit *faster* than the heap. The built-in sort works on one array in memory and moves through it in order, which processors like.
+
+So when does the heap win for real? When the lists don't fit in memory, or arrive as streams. A database merging sorted files from disk, or a service merging live event feeds, can't "just sort everything". The heap needs only one item per list.
+
+---
+
+## The median of a stream
+
+**The problem:** numbers arrive one at a time, and after each one you need the median: the middle value.
+
+Keeping a sorted list and inserting each number in place works, but inserting moves everything after it. The heap trick: split the numbers into two halves. The **smaller half** goes in a max-heap, so its biggest is on top. The **bigger half** goes in a min-heap, so its smallest is on top. Keep the halves the same size, or the smaller half one bigger. Then the middle is always at the tops.
+
+<CodeTabs>
+
+```go
+// Median keeps the smaller half in a heap with the biggest on top and
+// the bigger half in one with the smallest on top. The middle values
+// are always the two tops.
+type Median struct{ lo, hi *Heap[int] }
+
+func NewMedian() *Median {
+	return &Median{
+		lo: &Heap[int]{less: func(a, b int) bool { return a > b }},
+		hi: &Heap[int]{less: func(a, b int) bool { return a < b }},
+	}
+}
+
+// Add puts v in the right half, then moves one value across if the
+// halves differ by more than one (lo may hold the extra one).
+func (m *Median) Add(v int) {
+	if m.lo.Len() == 0 || v <= m.lo.Peek() {
+		m.lo.Push(v)
+	} else {
+		m.hi.Push(v)
+	}
+	if m.lo.Len() > m.hi.Len()+1 {
+		m.hi.Push(m.lo.Pop())
+	} else if m.hi.Len() > m.lo.Len() {
+		m.lo.Push(m.hi.Pop())
+	}
+}
+
+func (m *Median) Get() float64 {
+	if m.lo.Len() > m.hi.Len() {
+		return float64(m.lo.Peek()) // odd count: lo has the middle
+	}
+	return float64(m.lo.Peek()+m.hi.Peek()) / 2
+}
+```
+
+```ts
+/** The median of a stream, from two heaps that split it in half. */
+class Median {
+  private lo = new Heap<number>((a, b) => a > b); // biggest on top
+  private hi = new Heap<number>((a, b) => a < b); // smallest on top
+
+  add(v: number): void {
+    if (this.lo.size === 0 || v <= this.lo.peek()) this.lo.push(v);
+    else this.hi.push(v);
+    // keep the sizes equal, or lo one bigger
+    if (this.lo.size > this.hi.size + 1) this.hi.push(this.lo.pop());
+    else if (this.hi.size > this.lo.size) this.lo.push(this.hi.pop());
+  }
+
+  get(): number {
+    if (this.lo.size > this.hi.size) return this.lo.peek();
+    return (this.lo.peek() + this.hi.peek()) / 2;
+  }
+}
+```
+
+```rust
+/// The median of a stream, from two heaps that split it in half.
+#[derive(Default)]
+struct Median {
+    lo: std::collections::BinaryHeap<i64>, // biggest on top
+    hi: std::collections::BinaryHeap<std::cmp::Reverse<i64>>, // smallest
+}
+
+impl Median {
+    fn add(&mut self, v: i64) {
+        use std::cmp::Reverse;
+        match self.lo.peek() {
+            Some(&top) if v > top => self.hi.push(Reverse(v)),
+            _ => self.lo.push(v),
+        }
+        // keep the sizes equal, or lo one bigger
+        if self.lo.len() > self.hi.len() + 1 {
+            self.hi.push(Reverse(self.lo.pop().unwrap()));
+        } else if self.hi.len() > self.lo.len() {
+            self.lo.push(self.hi.pop().unwrap().0);
+        }
+    }
+
+    fn get(&self) -> f64 {
+        let lo = *self.lo.peek().unwrap() as f64;
+        match self.hi.peek() {
+            Some(hi) if self.lo.len() == self.hi.len() => {
+                (lo + hi.0 as f64) / 2.0
+            }
+            _ => lo, // odd count: lo has the middle
+        }
+    }
+}
+```
+
+```ruby
+# The median of a stream, from two heaps that split it in half.
+class Median
+  def initialize
+    @lo = Heap.new { |a, b| a > b } # the smaller half, biggest on top
+    @hi = Heap.new { |a, b| a < b } # the bigger half, smallest on top
+  end
+
+  def add(v)
+    @lo.size.zero? || v <= @lo.peek ? @lo.push(v) : @hi.push(v)
+    # keep the sizes equal, or @lo one bigger
+    if @lo.size > @hi.size + 1
+      @hi.push(@lo.pop)
+    elsif @hi.size > @lo.size
+      @lo.push(@hi.pop)
+    end
+  end
+
+  def get
+    return @lo.peek.to_f if @lo.size > @hi.size
+
+    (@lo.peek + @hi.peek) / 2.0
+  end
+end
+```
+
+</CodeTabs>
+
+Adding `5, 15, 1, 3, 8, 7`, with both halves read from the real heaps:
+
+| Add | Smaller half (max-heap) | Bigger half (min-heap) | Median |
+|---|---|---|---|
+| 5 | 5 | – | 5 |
+| 15 | 5 | 15 | 10 |
+| 1 | 1 5 | 15 | 5 |
+| 3 | 1 3 | 5 15 | 4 |
+| 8 | 1 3 5 | 8 15 | 5 |
+| 7 | 1 3 5 | 7 8 15 | 6 |
+
+When 3 arrives, it goes to the smaller half, which then has one too many; its biggest, 5, moves across. With an even count, the median is the average of the two tops, (3 + 5) / 2 = 4.
+
+For 100,000 numbers, the two heaps took 5.0 ms. Inserting into a sorted list took 359 ms, because each insert moves half the list on average. Forget the rebalancing rule and the halves drift apart; the tests caught that as soon as I broke it.
+
+---
+
+## How to recognise them
+
+| The problem says | Try |
+|---|---|
+| the k biggest, smallest, most frequent, closest | a heap of size k |
+| always process the most urgent / cheapest next | a priority queue |
+| merge k sorted lists or streams | a heap of the fronts |
+| median, or any middle value, as data arrives | two heaps |
+| shortest route on a map | a heap in Dijkstra's algorithm (part 10) |
+| everything in order | just sort |
+
+---
+
+## Common questions
+
+**Does my language have one?** Go has `container/heap`, which you plug your own slice type into. Rust has `BinaryHeap`, a max-heap; wrap values in `Reverse` for a min-heap, as the Rust tabs do. JavaScript and Ruby have none built in, so people write a small one like the class above or use a library.
+
+**Why is a heap faster than a sorted list for this?** A sorted list keeps *everything* in order, so inserting costs O(n). A heap only guarantees the top, so inserting costs O(log n). If you only ever need the smallest, you're paying for order you don't use.
+
+**Can I remove or change an item in the middle?** Not cheaply by default, because you'd have to find it first. Schedulers often skip that: they mark the old entry as cancelled, push a new one, and ignore cancelled entries when they reach the top.
+
+**Is a heap the same as "the heap" in memory?** No, just the same word. The memory heap is where programs allocate objects; it has nothing to do with this structure.
+
+---
+
+## Looking back
+
+A heap is a tree squeezed into an array, with one rule: parents are smaller than their children. That's enough to keep the smallest item on top, with O(log n) pushes and pops, and nothing sorted along the way.
+
+That one ability covers a lot: the k biggest of a million in under a millisecond, k sorted streams merged with one item each in memory, and a median that updates as numbers arrive. And when everything fits in memory and you need all of it in order, the measurements say what they said in part 6: just sort.
+
+Next in the series: graphs, where cities, friends and web pages become nodes and edges, searched level by level, depth first, and along the cheapest roads with the heap from this part.
