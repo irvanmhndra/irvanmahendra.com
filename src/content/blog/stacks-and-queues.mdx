@@ -1,0 +1,543 @@
+---
+title: "Stacks and Queues: Last In, First Out, and First In, First Out"
+excerpt: "A queue that moves every item forward when one leaves took 815 ms for 100,000 items. Two stacks did the same in 1.3 ms. The two simplest ways to line things up, and the problems they solve: brackets, the next warmer day, and the calls of the last few seconds."
+publishedAt: 2026-12-27T13:00:00Z
+readingTime: 9
+tags: ["algorithms", "data-structures", "stacks", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Here's a queue in the most obvious way: an array. New items go at the end. When the first one leaves, everybody else moves up one place, like people in a line.
+
+I put 100,000 numbers in and took them out again. That took **815 milliseconds**.
+
+Then I built the same queue from two piles, where nobody ever moves up. It took **1.3 milliseconds**.
+
+Lines and piles are the two simplest ways to keep things in order, and they turn up everywhere: in your browser's back button, in every program that reads brackets, in job queues and rate limiters.
+
+**The short version:** a **stack** is a pile. You put things on top and take them from the top, so the last thing in is the first one out. A **queue** is a line. Things join at the back and leave at the front, so the first in is the first out. Both do their work in one step. A stack is the right tool when the newest open item is the one you have to finish first: brackets, undo, "the next bigger value". A queue is right when things should be handled in the order they came: jobs, messages, events in a time window.
+
+The code samples have a tab per language, all four versions give the same answers on 1,200 random cases, and the step tables are printed by a program that runs the real code.
+
+---
+
+## A pile and a line
+
+```mermaid
+flowchart TB
+  subgraph S["Stack: a pile of plates"]
+    S3["3: last in, first out"] --- S2["2"] --- S1["1"]
+  end
+  subgraph Q["Queue: a line at a counter"]
+    Q1["1: first out"] --- Q2["2"] --- Q3["3: joined last"]
+  end
+```
+
+In most languages, an array already is a good stack: adding and removing at the end costs one step. `push` and `pop` in JavaScript and Ruby, `append` and slicing in Go, `push` and `pop` on a `Vec` in Rust.
+
+A queue is the tricky one, because something has to leave at the *front*. Removing the first item of an array means moving all the others forward, and that's what took 815 ms. We'll fix it at the end.
+
+---
+
+## Brackets: the newest open one closes first
+
+**The problem:** check that every bracket in a text is closed, by the right kind, in the right order. `{[()]}` is fine. `([)]` isn't: the `[` is still open when `)` arrives.
+
+Think about what a closing bracket must match: the bracket that was opened *most recently* and is still open. "Most recent first" is exactly a stack. Push every opening bracket. For every closing one, the top of the stack must be its partner, and then it's removed.
+
+<CodeTabs>
+
+```go
+// Balanced says whether every bracket is closed by the right kind, in
+// the right order. Other characters are ignored.
+func Balanced(s string) bool {
+	opener := map[rune]rune{')': '(', ']': '[', '}': '{'}
+	stack := []rune{}
+	for _, c := range s {
+		switch c {
+		case '(', '[', '{':
+			stack = append(stack, c) // push
+		case ')', ']', '}':
+			n := len(stack)
+			if n == 0 || stack[n-1] != opener[c] {
+				return false // nothing open, or the wrong kind
+			}
+			stack = stack[:n-1] // pop
+		}
+	}
+	return len(stack) == 0 // anything left was never closed
+}
+```
+
+```ts
+/** Is every bracket closed by the right kind, in the right order? */
+function balanced(s: string): boolean {
+  const opener: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+  const stack: string[] = [];
+  for (const c of s) {
+    if ("([{".includes(c)) {
+      stack.push(c);
+    } else if (c in opener) {
+      if (stack.pop() !== opener[c]) return false; // none, or wrong
+    }
+  }
+  return stack.length === 0; // anything left was never closed
+}
+```
+
+```rust
+/// Is every bracket closed by the right kind, in the right order?
+fn balanced(s: &str) -> bool {
+    let mut stack = Vec::new();
+    for c in s.chars() {
+        match c {
+            '(' | '[' | '{' => stack.push(c),
+            ')' | ']' | '}' => {
+                let opener = match c {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                if stack.pop() != Some(opener) {
+                    return false; // nothing open, or the wrong kind
+                }
+            }
+            _ => {}
+        }
+    }
+    stack.is_empty() // anything left was never closed
+}
+```
+
+```ruby
+OPENER = { ")" => "(", "]" => "[", "}" => "{" }.freeze
+
+# Is every bracket closed by the right kind, in the right order?
+def balanced?(s)
+  stack = []
+  s.each_char do |c|
+    if "([{".include?(c)
+      stack.push(c)
+    elsif OPENER.key?(c)
+      return false if stack.pop != OPENER[c] # none, or the wrong kind
+    end
+  end
+  stack.empty? # anything left was never closed
+end
+```
+
+</CodeTabs>
+
+For `{[()]}`:
+
+| Char | So | Stack after |
+|---|---|---|
+| `{` | opens: push | `{` |
+| `[` | opens: push | `{ [` |
+| `(` | opens: push | `{ [ (` |
+| `)` | matches the top: pop | `{ [` |
+| `]` | matches the top: pop | `{` |
+| `}` | matches the top: pop | (empty) |
+| end | stack empty: balanced |  |
+
+And for `([)]`, it stops at the third character:
+
+| Char | So | Stack after |
+|---|---|---|
+| `(` | opens: push | `(` |
+| `[` | opens: push | `( [` |
+| `)` | top is `[`: not balanced | `( [` |
+
+There are three ways to fail, and the code needs all of them: a closing bracket with nothing open, the wrong kind on top, and brackets still open at the end. The last one is the easiest to forget, so `(` alone counts as fine. My tests caught that at once when I left the final check out.
+
+The same stack reads nested HTML tags, evaluates formulas like `3 + 4 × 2`, and powers every "undo" button: the last change is the first one undone.
+
+---
+
+## The next warmer day: a stack that stays sorted
+
+**The problem:** for each day, how many days until it gets warmer? For `[30, 28, 27, 29, 32, 31]`, the answer is `[4, 2, 1, 1, 0, 0]`. The 28 waits two days, for the 29. The 32 never gets a warmer day.
+
+The obvious way looks ahead from every day. When temperatures fall slowly for a long time, that's O(n²).
+
+The trick is to look at it from the other side. Keep a stack of the days that are *still waiting* for a warmer day. Each new day checks the top of the stack: if that day was colder, today is its answer, so pop it and check the next one. Then today joins the waiting days.
+
+The days waiting on the stack always have falling temperatures towards the top. A warmer day can't wait under a colder one, because it would have been the colder one's answer.
+
+<CodeTabs>
+
+```go
+// WarmerIn says, for each day, how many days until a warmer one, or 0.
+// The stack holds the days still waiting for an answer.
+func WarmerIn(temps []int) []int {
+	wait := make([]int, len(temps))
+	stack := []int{} // positions; their temperatures go down to the top
+	for i, t := range temps {
+		// Today answers every waiting day that is colder.
+		for len(stack) > 0 && temps[stack[len(stack)-1]] < t {
+			day := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			wait[day] = i - day
+		}
+		stack = append(stack, i) // today waits too
+	}
+	return wait
+}
+```
+
+```ts
+/** For each day, how many days until a warmer one (0 if never). */
+function warmerIn(temps: number[]): number[] {
+  const wait = new Array<number>(temps.length).fill(0);
+  const stack: number[] = []; // days still waiting for an answer
+  temps.forEach((t, i) => {
+    // Today answers every waiting day that is colder.
+    while (stack.length > 0 && temps[stack[stack.length - 1]] < t) {
+      const day = stack.pop()!;
+      wait[day] = i - day;
+    }
+    stack.push(i); // today waits too
+  });
+  return wait;
+}
+```
+
+```rust
+/// For each day, how many days until a warmer one (0 if never).
+fn warmer_in(temps: &[i64]) -> Vec<usize> {
+    let mut wait = vec![0; temps.len()];
+    let mut stack: Vec<usize> = Vec::new(); // days still waiting
+    for (i, &t) in temps.iter().enumerate() {
+        // Today answers every waiting day that is colder.
+        while let Some(&day) = stack.last() {
+            if temps[day] >= t {
+                break;
+            }
+            stack.pop();
+            wait[day] = i - day;
+        }
+        stack.push(i); // today waits too
+    }
+    wait
+}
+```
+
+```ruby
+# For each day, how many days until a warmer one (0 if never).
+def warmer_in(temps)
+  wait = Array.new(temps.size, 0)
+  stack = [] # days still waiting for an answer
+  temps.each_with_index do |t, i|
+    # Today answers every waiting day that is colder.
+    while !stack.empty? && temps[stack.last] < t
+      day = stack.pop
+      wait[day] = i - day
+    end
+    stack.push(i) # today waits too
+  end
+  wait
+end
+```
+
+</CodeTabs>
+
+| Day | Temp | Days that found their answer | Waiting after (day: temp) |
+|---|---|---|---|
+| 0 | 30 | – | 0: 30 |
+| 1 | 28 | – | 0: 30, 1: 28 |
+| 2 | 27 | – | 0: 30, 1: 28, 2: 27 |
+| 3 | 29 | day 2 waits 1, day 1 waits 2 | 0: 30, 3: 29 |
+| 4 | 32 | day 3 waits 1, day 0 waits 4 | 4: 32 |
+| 5 | 31 | – | 4: 32, 5: 31 |
+
+Day 3 answers two days at once. Day 4 answers the rest. Every day is pushed once and popped at most once, so the whole thing is O(n), even with a loop inside a loop.
+
+It has to be *warmer*, `<` and not `<=`. With `<=`, a day with the same temperature would count as warmer. That's another mistake my tests found when I made it on purpose.
+
+| Days | Looking ahead | Stack |
+|---|---|---|
+| 1,000 | 0.19 ms | 0.002 ms |
+| 10,000 | 18 ms | 0.021 ms |
+| 100,000 | 1,740 ms | 0.49 ms |
+
+This is called a **monotonic stack**: a stack whose values only go one way. It answers "where's the next bigger (or smaller) value?" for every item in one pass: the next higher price of a stock, the next taller building, the largest rectangle in a bar chart.
+
+---
+
+## A queue made of two stacks
+
+Back to the slow queue. The goal: add at the back and remove at the front, both cheap.
+
+Use two stacks. New items go onto `in`. When someone wants the oldest item, take it from the top of `out`. If `out` is empty, pour all of `in` into it first. Pouring reverses the order, so the oldest item ends up on top.
+
+```mermaid
+flowchart TB
+  P["push 1, 2, 3"] --> I["in: 1 2 3<br/>(3 on top)"]
+  I -->|"pop, out is empty:<br/>pour everything over"| O["out: 3 2 1<br/>(1 on top)"]
+  O --> R["pop gives 1"]
+```
+
+<CodeTabs>
+
+```go
+// Queue is first in, first out, made of two stacks. New items go onto
+// in. Pop takes from out, and refills out from in only when it's empty.
+type Queue struct {
+	in, out []int
+}
+
+func (q *Queue) Push(v int) { q.in = append(q.in, v) }
+
+// Pop removes the oldest item. The queue must not be empty.
+func (q *Queue) Pop() int {
+	if len(q.out) == 0 {
+		for len(q.in) > 0 { // move everything: the oldest ends on top
+			n := len(q.in) - 1
+			q.out = append(q.out, q.in[n])
+			q.in = q.in[:n]
+		}
+	}
+	n := len(q.out) - 1
+	v := q.out[n]
+	q.out = q.out[:n]
+	return v
+}
+```
+
+```ts
+/** First in, first out, made of two stacks. */
+class Queue {
+  private in: number[] = [];
+  private out: number[] = [];
+
+  push(v: number): void {
+    this.in.push(v);
+  }
+
+  /** Removes the oldest item. The queue must not be empty. */
+  pop(): number {
+    if (this.out.length === 0) {
+      // Move everything: the oldest ends up on top of out.
+      while (this.in.length > 0) this.out.push(this.in.pop()!);
+    }
+    return this.out.pop()!;
+  }
+}
+```
+
+```rust
+/// First in, first out, made of two stacks.
+#[derive(Default)]
+struct Queue {
+    input: Vec<i64>,
+    output: Vec<i64>,
+}
+
+impl Queue {
+    fn push(&mut self, v: i64) {
+        self.input.push(v);
+    }
+
+    /// Removes the oldest item, if there is one.
+    fn pop(&mut self) -> Option<i64> {
+        if self.output.is_empty() {
+            // Move everything: the oldest ends up on top of output.
+            while let Some(v) = self.input.pop() {
+                self.output.push(v);
+            }
+        }
+        self.output.pop()
+    }
+}
+```
+
+```ruby
+# First in, first out, made of two stacks.
+class TwoStackQueue
+  def initialize
+    @in = []
+    @out = []
+  end
+
+  def push(value)
+    @in.push(value)
+  end
+
+  # Removes the oldest item, or nil.
+  def pop
+    if @out.empty?
+      # Move everything: the oldest ends up on top of @out.
+      @out.push(@in.pop) until @in.empty?
+    end
+    @out.pop
+  end
+end
+```
+
+</CodeTabs>
+
+Every step of one run (the top of each stack is on the right):
+
+| Step | in | out | Got |
+|---|---|---|---|
+| push 1 | [1] | [] | |
+| push 2 | [1 2] | [] | |
+| push 3 | [1 2 3] | [] | |
+| pop | [] | [3 2] | 1 |
+| push 4 | [4] | [3 2] | |
+| pop | [4] | [3] | 2 |
+| pop | [4] | [] | 3 |
+| pop | [] | [] | 4 |
+
+Notice the 4. It waits in `in` while `out` still has older items, and only moves over when `out` is empty. Pouring while `out` still has items would put the 4 on top of them and break the order. My tests fail when the pouring happens at the wrong time.
+
+A single pop can be expensive, when it pours everything. But each item is poured only once in its life. Spread over all operations, it's one step each. This is called **amortized O(1)**.
+
+| Items in, then out | Moving everyone forward | Two stacks |
+|---|---|---|
+| 1,000 | 0.057 ms | 0.008 ms |
+| 10,000 | 5.8 ms | 0.090 ms |
+| 100,000 | 815 ms | 1.3 ms |
+
+In real code, you'd usually use the queue your language already has: a `VecDeque` in Rust, or a ring buffer, an array whose front and back move around in a circle. In Go, taking `q[1:]` doesn't move anything either. The two stacks are a classic interview question because they show the amortized idea so clearly.
+
+---
+
+## The calls of the last three seconds
+
+Queues shine when things are handled in the order they happened. **The problem:** count how many calls arrived in the last 3,000 milliseconds, every time a new one arrives. That's the heart of a rate limiter.
+
+Calls come in time order, so the oldest call is always at the front. When a new call arrives, put it at the back, then drop calls from the front while they're too old. What's left is exactly the window.
+
+```mermaid
+flowchart TB
+  N["new call at 4600:<br/>joins at the back"] --> F["front: 100 and 1500<br/>are older than 1600"]
+  F --> D["drop them"]
+  D --> C["3 calls left in the window"]
+```
+
+<CodeTabs>
+
+```go
+// Recent counts the calls of the last window milliseconds. Calls come
+// in time order, so the oldest is always at the front of the queue.
+type Recent struct {
+	window int
+	times  []int // a queue: append at the back, take from the front
+}
+
+// Hit records a call at time t and returns the calls in the window.
+func (r *Recent) Hit(t int) int {
+	r.times = append(r.times, t)
+	for r.times[0] < t-r.window {
+		r.times = r.times[1:] // too old: drop it from the front
+	}
+	return len(r.times)
+}
+```
+
+```ts
+/** Counts the calls of the last `window` milliseconds. */
+class Recent {
+  private times: number[] = [];
+  private head = 0; // the front of the queue; shift() would move items
+  private window: number;
+
+  constructor(window: number) {
+    this.window = window;
+  }
+
+  hit(t: number): number {
+    this.times.push(t);
+    while (this.times[this.head] < t - this.window) this.head++;
+    return this.times.length - this.head;
+  }
+}
+```
+
+```rust
+use std::collections::VecDeque;
+
+/// Counts the calls of the last `window` milliseconds.
+struct Recent {
+    window: i64,
+    times: VecDeque<i64>, // a queue with fast access to both ends
+}
+
+impl Recent {
+    fn hit(&mut self, t: i64) -> usize {
+        self.times.push_back(t);
+        while self.times.front().is_some_and(|&x| x < t - self.window) {
+            self.times.pop_front(); // too old: drop it from the front
+        }
+        self.times.len()
+    }
+}
+```
+
+```ruby
+# Counts the calls of the last `window` milliseconds.
+class Recent
+  def initialize(window)
+    @window = window
+    @times = [] # a queue: push at the back, shift from the front
+  end
+
+  def hit(t)
+    @times.push(t)
+    @times.shift while @times.first < t - @window # too old: drop it
+    @times.size
+  end
+end
+```
+
+</CodeTabs>
+
+| Call at | Window starts at | Dropped | Count |
+|---|---|---|---|
+| 100 | (before 0) | 0 | 1 |
+| 1500 | (before 0) | 0 | 2 |
+| 3000 | 0 | 0 | 3 |
+| 3100 | 100 | 0 | 4 |
+| 4600 | 1600 | 2 | 3 |
+| 7000 | 4000 | 2 | 2 |
+
+At 3100, the call at 100 is exactly 3,000 ms old and still counts. At 4600, two calls leave at once.
+
+Keeping every call and counting the window each time took 1.6 seconds for 100,000 calls. The queue took 0.73 ms, because each call joins once and leaves once. It's the same idea as the window in [part 1](/blog/two-pointers-and-sliding-windows), with time instead of positions. The [rate limiter](/blog/designing-a-rate-limiter) article calls this a *sliding log* and compares it with cheaper ways to limit traffic.
+
+---
+
+## How to recognise them
+
+| The problem says | Try |
+|---|---|
+| matching pairs, nesting, undo | stack |
+| the next bigger or smaller value for every item | a stack that stays sorted |
+| handle things in the order they came | queue |
+| what happened in the last few seconds | queue of times, drop from the front |
+| search a grid or a graph level by level | queue (part 9) |
+
+---
+
+## Common questions
+
+**Why is a stack so often the answer to "nested" problems?** Because nesting means the last thing opened is the first thing closed. That's the definition of a stack. Your program's function calls work the same way: the call stack.
+
+**Is removing the first item of an array always slow?** It depends on the language. Moving everything forward is O(n). Some languages hide a trick: a Go slice `q[1:]` just starts later, and Ruby's `shift` usually doesn't move the items either. JavaScript's `shift` can move them, which is why the TypeScript version keeps an index of the front instead.
+
+**What's a deque?** A double-ended queue: you can add and remove at both ends in one step. It can act as a stack and as a queue, and it's what Rust's `VecDeque` is.
+
+**What's a priority queue?** A "queue" where the most important item leaves first, not the oldest. It's built differently, as a heap, and it gets its own part later.
+
+---
+
+## Looking back
+
+A stack remembers what's still open and hands back the newest. Brackets close the most recent opener, and the waiting days get answered from the top. A queue keeps the order of arrival, so the oldest leaves first, and a time window simply drops what has grown too old.
+
+Both do their work in one step, and both are often the difference between looking at everything again and looking at each item twice: once when it arrives, once when it leaves.
+
+Next in the series: linked lists, where every item knows only its neighbour, and a few pointer tricks find the middle or a loop without counting.
