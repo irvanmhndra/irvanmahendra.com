@@ -1,0 +1,502 @@
+---
+title: "Designing a Monitoring System: Who Wakes You Up at 3 a.m.?"
+excerpt: "Every service in the company is counted, every 15 seconds, for weeks, and it fits on one disk. Building a small Prometheus from scratch: 16 bytes squeezed into 2, counters that restart, why you can't average a p99, the one label that brings everything down, and alerts that wait a minute before waking anybody."
+publishedAt: 2026-12-26T10:40:00Z
+readingTime: 12
+tags: ["system-design", "monitoring", "observability", "reliability"]
+series: system-design
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+It's 3 a.m. and payments are failing. Who notices first: you, or an angry customer?
+
+A monitoring system makes sure that it's you. It collects numbers from every program in the company, draws them as lines on a dashboard, and calls somebody when a line goes where it shouldn't. Prometheus and Datadog are the famous ones.
+
+It sounds easy: save some numbers, draw some lines. But there are a *lot* of numbers, and this system has a special duty. It has to work exactly when everything else doesn't.
+
+I built a small one, then killed it, restarted the programs it was watching, and made them slow, to see whether it would tell the truth.
+
+**The short version:** programs only **count**, and the monitoring system **asks** each of them for its counters every 15 seconds. Not getting an answer is useful news too. Each sample is saved as the *difference* from the one before, so 16 bytes often shrink to **1 to 3**. New samples live in memory, protected by a log; old ones go into files that never change. A **rate** is calculated when somebody looks, and it has to notice when a counter started again from zero. An **alert** must be true for a while before it wakes anybody up. And the thing that kills such a system isn't too many samples. It's too many **different labels**.
+
+The Go, TypeScript, Rust and Ruby versions of the code below were all run on the same 200 random series, and give the same results as the app.
+
+---
+
+## What it has to do
+
+- Collect numbers from many programs, with labels: which service, which path, which status.
+- Answer things like "errors per second, per service, over the last 6 hours" in less than a second.
+- Say when something is wrong. Once. And say when it's over.
+
+And one thing about *how*: **it must not depend on what it watches.** If your monitoring needs the company's database, then on the day the database dies, your monitoring dies with it, silently. So this one is a single program with its own disk, and nothing else.
+
+---
+
+## The numbers
+
+Let's take 1,000 servers, each with 500 different numbers.
+
+| | |
+|---|---|
+| Series | 1,000 × 500 = 500,000 |
+| Samples | one each per 15 s = 33,000 a second |
+| Kept for two weeks | 40 billion samples |
+| At 16 bytes each | 640 GB |
+| At 2 bytes each | **80 GB** |
+
+A **sample** is a time and a value, 8 bytes each. A **series** is one line on a chart: all samples with exactly the same name and labels.
+
+Look at the last two rows. Without compression, you'd need to think about several machines. With it, everything fits on one ordinary disk. That's why Prometheus is one program and not a cluster, and why we'll spend some time on those 2 bytes.
+
+---
+
+## Counting is the program's job
+
+What does a program have to do? Very little. It keeps a few counters in memory, and shows them as text when asked:
+
+```text
+requests_total{status="200"} 1027
+requests_total{status="500"} 3
+```
+
+Every 15 seconds, the monitoring system comes by and reads them. This is called **scraping**.
+
+Why doesn't the program *send* its numbers? It could, and some systems work like that. But asking has one lovely advantage. If a program sends nothing, you don't know why: is it dead, or does it just have nothing to say? If you *ask* and nobody answers, you know. So for every program there's one more series, called `up`. It's 1 or 0, and it's the most useful series you'll ever have.
+
+It's like calling your grandmother every Sunday instead of waiting for her to call.
+
+Notice also that the program doesn't report "17 requests in the last 15 seconds". It reports the **total since it started**. If one visit is missed, nothing is lost. The next number includes it.
+
+---
+
+## The shape of it
+
+```mermaid
+flowchart TB
+  S["scraper"] -- "every 15 s" --> T["your services"]
+  S --> H["memory:<br/>newest hours"]
+  H --> L[("log, for crashes")]
+  H -- "every 2 h" --> B[("blocks that<br/>never change")]
+  Q["questions"] --> H
+  Q --> B
+  A["alert rules"] --> Q
+  A --> N["your phone"]
+```
+
+New samples go into memory, and into a log on disk, so a crash loses nothing. Every two hours, the memory is packed into a file, a **block**, and that file never changes again.
+
+Why blocks of time? Because questions are about time ("the last 6 hours"), and so is deleting. Throwing away data older than two weeks means deleting one file. Not searching through 40 billion samples for the old ones.
+
+---
+
+## 16 bytes into 2
+
+Here are the times of five samples, and what's really *new* in each of them:
+
+```text
+time       distance  change
+12:00:00
+12:00:15   15 s      +15
+12:00:30   15 s      0
+12:00:45   15 s      0
+12:01:00   15 s      0
+```
+
+The time itself takes 8 bytes. The distance to the one before is much smaller. But the *change of the distance* is best of all: it's nearly always zero. And a zero can be written with one single **bit**.
+
+For the rare other cases, a few bits at the front say how large the number is that follows: `10` means 7 bits, `110` means 9 bits, and so on.
+
+<CodeTabs>
+
+```go
+// The times of samples as bits: how much the distance between two
+// changed. Every 15 seconds means a change of 0, and that is one bit.
+func EncodeTimes(times []int64) string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "%064b", uint64(times[0]))
+	distance := int64(0)
+	for i := 1; i < len(times); i++ {
+		next := times[i] - times[i-1]
+		change := next - distance
+		distance = next
+		switch {
+		case change == 0:
+			out.WriteString("0")
+		case -64 <= change && change < 64:
+			fmt.Fprintf(&out, "10%07b", change&(1<<7-1))
+		case -256 <= change && change < 256:
+			fmt.Fprintf(&out, "110%09b", change&(1<<9-1))
+		case -2048 <= change && change < 2048:
+			fmt.Fprintf(&out, "1110%012b", change&(1<<12-1))
+		default:
+			fmt.Fprintf(&out, "1111%064b", uint64(change))
+		}
+	}
+	return out.String()
+}
+```
+
+```ts
+const bits = (n: number, size: number) =>
+  BigInt.asUintN(size, BigInt(n)).toString(2).padStart(size, "0");
+
+const fits = (n: number, size: number) =>
+  -(2 ** (size - 1)) <= n && n < 2 ** (size - 1);
+
+// The times of samples as bits: how much the distance between two
+// changed. Every 15 seconds means a change of 0, and that is one bit.
+function encodeTimes(times: number[]): string {
+  let out = bits(times[0]!, 64);
+  let distance = 0;
+  for (let i = 1; i < times.length; i++) {
+    const next = times[i]! - times[i - 1]!;
+    const change = next - distance;
+    distance = next;
+    if (change === 0) out += "0";
+    else if (fits(change, 7)) out += "10" + bits(change, 7);
+    else if (fits(change, 9)) out += "110" + bits(change, 9);
+    else if (fits(change, 12)) out += "1110" + bits(change, 12);
+    else out += "1111" + bits(change, 64);
+  }
+  return out;
+}
+```
+
+```rust
+// The times of samples as bits: how much the distance between two
+// changed. Every 15 seconds means a change of 0, and that is one bit.
+fn encode_times(times: &[i64]) -> String {
+    let mut out = format!("{:064b}", times[0]);
+    let mut distance = 0;
+    for pair in times.windows(2) {
+        let next = pair[1] - pair[0];
+        let change = next - distance;
+        distance = next;
+        out += &match change {
+            0 => "0".to_string(),
+            -64..64 => format!("10{:07b}", change & 0x7f),
+            -256..256 => format!("110{:09b}", change & 0x1ff),
+            -2048..2048 => format!("1110{:012b}", change & 0xfff),
+            _ => format!("1111{change:064b}"),
+        };
+    }
+    out
+}
+```
+
+```ruby
+def bits(n, size) = (n & (1 << size) - 1).to_s(2).rjust(size, "0")
+
+# The times of samples as bits: how much the distance between two
+# changed. Every 15 seconds means a change of 0, and that is one bit.
+def encode_times(times)
+  distance = 0
+  times.each_cons(2).reduce(bits(times[0], 64)) do |out, (before, after)|
+    change = after - before - distance
+    distance = after - before
+    out + case change
+          when 0 then "0"
+          when -64...64 then "10" + bits(change, 7)
+          when -256...256 then "110" + bits(change, 9)
+          when -2048...2048 then "1110" + bits(change, 12)
+          else "1111" + bits(change, 64)
+          end
+  end
+end
+```
+
+</CodeTabs>
+
+In real life, the bits are packed into bytes. Here, they're text, so you can look at them.
+
+The values are done in a similar way. Each one is compared with the one before, bit by bit (XOR). If they're the same, the result is all zeros, and again one bit is enough. If they're similar, the beginning and the end are mostly zeros, and only the piece in the middle is written. This trick comes from a paper by Facebook about a system called Gorilla.
+
+How small does it get? I measured it, with chunks of 120 samples:
+
+| | Exactly every 15 s | 5 ms early or late |
+|---|---|---|
+| A value that never changes | **0.46 bytes** | 1.39 |
+| Whole numbers, up and down | 1.09 | 2.03 |
+| A busy counter | 2.33 | 3.28 |
+| Numbers like 48.37 | 7.33 | 7.89 |
+| Random | 7.48 | 8.42 |
+
+There are two surprises in that table.
+
+**Being on time saves about a byte per sample.** If the scraper is a few milliseconds early or late, the change is never zero, and the one-bit trick is gone. So all samples of one round get the *same, exact* time, even if the answer took a moment.
+
+**48.37 is almost as bad as random.** For us it's a short number. In binary, it goes on for ever, like 1/3 does in decimal. If you save cents as 4837 instead of 48.37, the same information takes much less space.
+
+---
+
+## Counters that start again
+
+Now somebody looks at a chart. They don't want "1,027 requests since March". They want *requests per second*. That's how much the counter grew, divided by the time.
+
+But here's a counter from real life:
+
+```text
+100   110   120   5   15
+```
+
+A counter never goes down. So what happened? The program was restarted, and began at zero. If you simply subtract, you get 5 − 120 = **−115 requests**, and your chart shows a deep hole.
+
+The fix is one comparison. If the number got smaller, then there was a restart, and everything it shows now is new:
+
+<CodeTabs>
+
+```go
+type Sample struct {
+	Time  int64 // milliseconds
+	Value float64
+}
+
+// How much a counter grew. A value that is smaller than the one before
+// means that the program restarted and began at zero.
+func Increase(samples []Sample) float64 {
+	total := 0.0
+	for i := 1; i < len(samples); i++ {
+		before, after := samples[i-1].Value, samples[i].Value
+		if after < before {
+			total += after
+		} else {
+			total += after - before
+		}
+	}
+	return total
+}
+
+func Rate(samples []Sample) (perSecond float64, ok bool) {
+	if len(samples) < 2 {
+		return 0, false
+	}
+	ms := samples[len(samples)-1].Time - samples[0].Time
+	return Increase(samples) / float64(ms) * 1000, true
+}
+```
+
+```ts
+type Sample = { time: number; value: number }; // time in milliseconds
+
+// How much a counter grew. A value that is smaller than the one before
+// means that the program restarted and began at zero.
+function increase(samples: Sample[]): number {
+  let total = 0;
+  for (let i = 1; i < samples.length; i++) {
+    const before = samples[i - 1]!.value;
+    const after = samples[i]!.value;
+    total += after < before ? after : after - before;
+  }
+  return total;
+}
+
+function rate(samples: Sample[]): number | undefined {
+  if (samples.length < 2) return undefined;
+  const ms = samples.at(-1)!.time - samples[0]!.time;
+  return (increase(samples) / ms) * 1000;
+}
+```
+
+```rust
+struct Sample {
+    time: i64, // milliseconds
+    value: f64,
+}
+
+// How much a counter grew. A value that is smaller than the one before
+// means that the program restarted and began at zero.
+fn increase(samples: &[Sample]) -> f64 {
+    let mut total = 0.0;
+    for pair in samples.windows(2) {
+        let (before, after) = (pair[0].value, pair[1].value);
+        total += if after < before {
+            after
+        } else {
+            after - before
+        };
+    }
+    total
+}
+
+fn rate(samples: &[Sample]) -> Option<f64> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let ms = samples[samples.len() - 1].time - samples[0].time;
+    Some(increase(samples) / ms as f64 * 1000.0)
+}
+```
+
+```ruby
+# samples: [[milliseconds, value], ...]
+
+# How much a counter grew. A value that is smaller than the one before
+# means that the program restarted and began at zero.
+def increase(samples)
+  samples.each_cons(2).sum(0.0) do |(_, before), (_, after)|
+    after < before ? after : after - before
+  end
+end
+
+def rate(samples)
+  return if samples.size < 2
+
+  ms = samples.last[0] - samples.first[0]
+  increase(samples) / ms * 1000.0
+end
+```
+
+</CodeTabs>
+
+The growth here is 10 + 10 + 5 + 10 = 35.
+
+There's a famous trap right behind this one. You have two servers, B restarts, and you want the total. Do you add the counters first and then calculate the rate, or the other way round?
+
+```text
+server A   100   110   120
+server B   500     0    10
+sum        600   110   130
+```
+
+In the sum, it looks as if *everything* had started again from zero, and you'd count 130 new requests. In truth, there were 30. So: **first the rate of each one, then the sum.** Always.
+
+---
+
+## You can't average a p99
+
+"Our p99 is 200 ms" means: 99 of 100 requests were faster than that. It's a good number, because it shows what your unluckiest users feel.
+
+Say you have ten servers, and each tells you its own p99. How do you get the p99 of the whole service? The average?
+
+No. Imagine nine servers with a million fast requests each, and one with ten requests, all slow. In the average, those ten requests count as much as a million others. The result isn't the p99 of anything.
+
+You can't repair that afterwards. What you need are numbers that *can* be added up. So the program counts into buckets:
+
+```text
+at most 0.1 s     990
+at most 1 s      1000
+all              1000
+```
+
+This is a **histogram**. The buckets of ten servers can simply be added. And at the very end, you look for the bucket where the 99th percentile falls: here, 990 of 1,000 is exactly 99%, so it's 0.1 s.
+
+The price is precision. Inside a bucket, we only guess. If a request took "between 0.1 and 1 second", nobody knows where exactly. So choose the borders around what matters to you.
+
+---
+
+## The label that kills it
+
+Now the most common way to destroy a monitoring system. It looks harmless. Somebody wants to know *which user* has slow requests, and adds a label:
+
+```text
+requests_total{user_id="4711"} 5
+```
+
+Remember: a series is one combination of name and labels. Every new user is a **new series**, with its own place in memory and in the index.
+
+I measured it with 100,000 users and 5 samples each:
+
+| | Series | Extra memory |
+|---|---|---|
+| Without the label | 1 | 64 MB |
+| With `user_id` | 100,000 | **228 MB** |
+
+(One series doesn't need 64 MB, of course. That's the test itself, making its data. The difference is what counts.)
+
+And labels *multiply*. 100 paths × 5 statuses × 20 servers is 10,000 series, which is fine. Times 100,000 users, it's a billion.
+
+So the rule is: a label is for things with **few possible values**. Status, path, region: yes. User, order number, email: no. Those belong in the logs.
+
+What if somebody does it anyway? My scraper refuses programs with more than 5,000 series, completely, and marks them as down. Why so strict? Taking only half of the numbers would be worse: the chart would look like a quiet day. This way, one team sees an error, and everybody else keeps their monitoring.
+
+---
+
+## Waking somebody up
+
+An alert rule is a question with a limit: *errors per second > 5*. Every 15 seconds, all rules are checked. But one bad check shouldn't wake anybody:
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> Pending: too many errors
+  Pending --> [*]: fine again
+  Pending --> Firing: still, after 60 s
+  Firing --> [*]: fine again
+```
+
+Only the step to *firing* sends a message, and so does the way out of it: "it's over". What happens in *pending* stays there. Somebody who's woken up for nothing three times will switch off their phone the fourth time.
+
+Some details that turned out to matter:
+
+- **Remember it on disk.** If the monitoring restarts, the 60 seconds shouldn't begin again. And an alert that was already sent shouldn't be sent twice.
+- **First send, then write down that it was sent.** If it dies in between, you get the message twice. The other way round, you might never get it. Twice is better than never.
+- **No data isn't good news.** The rule "errors > 5" finds nothing when the service is *gone*. No errors! All quiet! That's why you need a rule on `up` as well.
+
+And who watches the watcher? If the monitoring itself dies, there's silence, which looks just like a good day. The usual trick is funny: an alert that is **always** firing, sent to a small service somewhere else. When that message stops coming, *that* service calls you.
+
+---
+
+## Breaking it on purpose
+
+Three little shops, asked every second. First I kill the monitoring itself for two seconds. Then a shop restarts. Then all shops get slow, and finally one of them dies:
+
+```text
+longest gap in the data: 4 s
+sold 16769, counted 15852 (94.5%)
+firing    Slow      (all shops)
+firing    ShopDown  (only shop 3)
+resolved  Slow
+every alert was sent once
+```
+
+Every alert was right, and each came once. But look at the second line: 5.5% of the sales are missing!
+
+That's not a bug. What a shop sold *before the first visit*, *after the last visit*, or *between the last visit and a restart*, nobody ever saw. My shops only lived for half a minute each, so it's a lot. For a program that runs for weeks, it's next to nothing. But it's never exactly zero.
+
+So remember what these numbers are for. They tell you that something is wrong, and roughly how much. **Don't write invoices with them.**
+
+### The request that took 100 seconds
+
+There was a real bug, and the tests found it in a strange way: they all passed, but suddenly took two minutes.
+
+A chart may have at most 2,000 points. Anything larger is refused. One test asks for 30 years in steps of one second, and expects a "no". It got one. After 100 seconds.
+
+My code made the list of all points first, *a billion of them*, and then counted whether there were more than 2,000. A few requests like that, and the alerts are late. Now it calculates the number first, which takes no time at all. A limit is only a limit if you check it **before** doing the work.
+
+---
+
+## When things break
+
+| What | What happens |
+|---|---|
+| A service doesn't answer | its `up` is 0; the others are asked at the same time |
+| The monitoring restarts | a small gap; the counters went on counting |
+| A service restarts | the rate notices |
+| The phone service is down | tried again every round |
+| The disk is full | nothing new is saved, so set an alert long before |
+| The whole machine dies | silence, so run two of them |
+
+For the last one, the solution is refreshingly simple. Run two copies that don't know about each other. Both ask everybody, both save everything. If one dies, the other has it all. The only extra work is throwing away the second copy of each alert.
+
+---
+
+## Questions you might get
+
+**Why not just use Postgres?** For a few hundred series, do it. With 33,000 inserts a second, each row brings a 23-byte header and an index entry, to store about 2 bytes of news.
+
+**What about data from last year?** Nobody needs 15-second steps for that. Keep the minimum, maximum, sum and count of every 5 minutes or every hour, and put them in cheap [object storage](/blog/designing-object-storage). Blocks that never change are perfect for it.
+
+**What if the program only lives for two seconds?** Then nobody will come by in time. Such jobs have to send their numbers to something that stays.
+
+**What if one machine isn't enough?** Split by team or by region, one system each. A small one on top collects only the sums.
+
+**What should I set alerts on?** On what users feel: errors and waiting. A processor at 90% that annoys nobody is simply good value for money.
+
+---
+
+## Looking back
+
+Nothing here is complicated on its own. A counter, a subtraction, a comparison. The interesting part is how easily *correct-looking* numbers lie: a restart that looks like a hole, an average of p99s that means nothing, a dead service with zero errors.
+
+If you take one idea from this, take the last one. **Silence isn't health.** Whatever you build to warn you, ask what it does when it has nothing to say. And then make sure that somebody would notice.
