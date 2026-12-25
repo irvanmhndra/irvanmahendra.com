@@ -31,6 +31,11 @@ export const SERIES = {
     description:
       'For when your English is around B2 and you want to study abroad: IELTS or TOEFL, the scholarship essay and the interview.',
   },
+  infra: {
+    title: 'Infrastructure, From the Ground Up',
+    description:
+      'From how a computer runs a program to Kubernetes in production: networking, Linux, containers, the cloud and operations, one layer at a time. Lots of diagrams, and an experiment you can run in every part.',
+  },
 } as const
 
 export type SeriesKey = keyof typeof SERIES
