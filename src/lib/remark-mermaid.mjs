@@ -3,6 +3,7 @@
 // theme; global.css shows the one that matches `data-theme`.
 import mermaid from 'mermaid'
 import logos from './logos.json' with { type: 'json' }
+import awsIcons from './aws-icons.json' with { type: 'json' }
 
 const THEMES = { light: 'default', dark: 'dark' }
 
@@ -18,19 +19,22 @@ let count = 0
 // Mermaid accepts `A@{ icon: "si:docker", form: "square", label: "Docker" }` but its
 // headless renderer leaves the square empty. Draw the logo (from simple-icons, CC0;
 // only the ones in logos.json) into that square ourselves, on a white tile so
-// brand colours stay readable in both themes.
-const ICON_NODE = /([\w-]+)@\{\s*icon:\s*"si:([a-z0-9]+)"/g
+// brand colours stay readable in both themes. `aws:ec2` draws an icon from the official
+// AWS Architecture Icons (aws-icons.json), which AWS provides for diagrams like these.
+const ICON_NODE = /([\w-]+)@\{\s*icon:\s*"(si|aws):([a-z0-9]+)"/g
 
 export function addLogos(svg, source) {
-  for (const [, id, slug] of source.matchAll(ICON_NODE)) {
-    const logo = logos[slug]
-    if (!logo) throw new Error(`No logo "${slug}" in src/lib/logos.json`)
+  for (const [, id, pack, slug] of source.matchAll(ICON_NODE)) {
+    const logo = (pack === 'aws' ? awsIcons : logos)[slug]
+    if (!logo) throw new Error(`No logo "${pack}:${slug}" in src/lib`)
+    const viewBox = logo.viewBox ?? '0 0 24 24'
+    const body = logo.body ?? `<path fill="#${logo.hex}" d="${logo.path}"/>`
     const node = new RegExp(`(<g class="node[^"]*" data-id="${id}"[^>]*>)<rect x="([-\\d.]+)" y="([-\\d.]+)" width="([\\d.]+)" height="([\\d.]+)" fill="[^"]*"`)
     const m = svg.match(node)
     if (!m) throw new Error(`Logo node "${id}" needs form: "square"`)
     const [x, y, w, h] = m.slice(2).map(Number)
-    const pad = w * 0.18
-    const icon = `<svg x="${x + pad}" y="${y + pad}" width="${w - 2 * pad}" height="${h - 2 * pad}" viewBox="0 0 24 24" role="img" aria-label="${logo.title}"><path fill="#${logo.hex}" d="${logo.path}"/></svg>`
+    const pad = w * (pack === 'aws' ? 0.06 : 0.18)
+    const icon = `<svg x="${x + pad}" y="${y + pad}" width="${w - 2 * pad}" height="${h - 2 * pad}" viewBox="${viewBox}" role="img" aria-label="${logo.title}">${body}</svg>`
     svg = svg.replace(node, (all) => all.replace(/fill="[^"]*"$/, 'fill="#ffffff"')).replace(new RegExp(`(<g class="node[^"]*" data-id="${id}"[^>]*><rect [^>]*/>)`), `$1${icon}`)
   }
   return svg
