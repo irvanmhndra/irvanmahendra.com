@@ -1,0 +1,492 @@
+---
+title: "Greedy Algorithms and Intervals: Take the Best Step, If You Can Prove It"
+excerpt: "Fit the most meetings into one room: take the one that ends first, and you're done. Take the one that starts first, and on 10,000 random days you'll be wrong 2,437 times. Greedy algorithms, interval problems, and prefix sums, which turned a 20-second job into 5 milliseconds."
+publishedAt: 2026-12-28T11:00:00Z
+readingTime: 9
+tags: ["algorithms", "greedy", "intervals", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+You have one meeting room and a pile of meeting requests. You want to fit in as many as possible.
+
+There's an obvious-sounding rule: take the meeting that starts first, then the next one that still fits, and so on. Another one: take the shortest meetings first, they leave the most room. And a third: take the meeting that **ends** first.
+
+I tried all three on 10,000 random days of eight meetings, and compared them with trying every combination. Earliest start was wrong on **2,437** days. Shortest first was wrong on **377**. Earliest end was never wrong, and it can't be: there's a one-paragraph proof.
+
+That's what greedy algorithms are about. A **greedy algorithm** makes the best-looking choice at each step and never reconsiders. When it works, it's the simplest and fastest solution there is. When it doesn't, it's wrong in a way that looks right.
+
+**The short version:** a greedy algorithm picks one choice at a time by a simple rule and never goes back. It's only correct if you can argue that the greedy choice is never worse than any other (usually by "swapping" an optimal answer's choice for the greedy one). Interval problems are the classic home of greedy: **sort first**, by start to merge overlaps, by end to fit the most. Count rooms by walking **starts and ends** in order. And for "sum of a range", precompute **prefix sums** once, so every range costs one subtraction.
+
+This is the last bonus part after the [main series](/blog/dynamic-programming). The code samples have a tab per language, all four versions give the same answers as an independent check on 1,600 random cases, and the tables are printed by a program that runs the real code.
+
+---
+
+## Merging overlapping intervals
+
+**The problem:** a list of busy times, `1–3, 8–10, 2–6, 15–18, 6–7`. Combine the ones that overlap or touch, to see the actual busy blocks.
+
+Sort by start time. Now an interval can only overlap the **last** block you've built, never an earlier one: everything earlier ended before the last block started. So for each interval, either extend the last block, or start a new one.
+
+<CodeTabs>
+
+```go
+type Interval struct{ Start, End int }
+
+// Merge joins intervals that overlap or touch. Sorted by start, an
+// interval can only overlap the last merged one, never an earlier one.
+func Merge(in []Interval) []Interval {
+	a := slices.Clone(in)
+	slices.SortFunc(a, func(x, y Interval) int { return x.Start - y.Start })
+	out := []Interval{}
+	for _, x := range a {
+		if n := len(out); n > 0 && x.Start <= out[n-1].End {
+			out[n-1].End = max(out[n-1].End, x.End) // extend the last
+		} else {
+			out = append(out, x) // a gap: start a new one
+		}
+	}
+	return out
+}
+```
+
+```ts
+type Interval = [start: number, end: number];
+
+/** Joins intervals that overlap or touch. */
+function merge(intervals: Interval[]): Interval[] {
+  const sorted = [...intervals].sort((x, y) => x[0] - y[0]);
+  const out: Interval[] = [];
+  for (const [start, end] of sorted) {
+    const last = out.at(-1);
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else out.push([start, end]); // a gap: start a new one
+  }
+  return out;
+}
+```
+
+```rust
+/// Joins intervals (start, end) that overlap or touch.
+fn merge(intervals: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut sorted = intervals.to_vec();
+    sorted.sort_by_key(|&(start, _)| start);
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for (start, end) in sorted {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)), // a gap: start a new one
+        }
+    }
+    out
+}
+```
+
+```ruby
+# Joins intervals [start, end] that overlap or touch.
+def merge(intervals)
+  intervals.sort_by(&:first).each_with_object([]) do |(start, ending), out|
+    if !out.empty? && start <= out.last[1]
+      out.last[1] = [out.last[1], ending].max # extend the last one
+    else
+      out << [start, ending] # a gap: start a new one
+    end
+  end
+end
+```
+
+</CodeTabs>
+
+| Next (sorted by start) | Overlaps the last? | Merged so far |
+|---|---|---|
+| 1–3 | no: start a new one | 1–3 |
+| 2–6 | yes: 2 ≤ 3, extend | 1–6 |
+| 6–7 | yes: 6 ≤ 6, extend | 1–7 |
+| 8–10 | no: start a new one | 1–7, 8–10 |
+| 15–18 | no: start a new one | 1–7, 8–10, 15–18 |
+
+Watch the extension: it takes the **bigger** end, `max(6, 7)`. An interval inside the last block, like 2–4 inside 1–6, mustn't shrink it. My tests fail when that `max` is replaced with just the new end.
+
+Sorting is the expensive part, so this is O(n log n). A million intervals took 224 ms.
+
+---
+
+## How many rooms?
+
+**The problem:** the meetings 9–10, 9–12, 10–11, 11–13 and 12–14. How many rooms do you need so that none of them clash? A meeting that ends at 10 frees its room for one that starts at 10.
+
+You don't need to track which meeting is in which room. You only need, at each moment, how many are running. Sort the start times and the end times separately. Walk through the starts; before each, free the rooms of every meeting that has already ended.
+
+<CodeTabs>
+
+```go
+// Rooms returns how many rooms the meetings need. A meeting [Start, End)
+// frees its room at End, so another can start right then. Walk the
+// starts in order; before each, free every room whose meeting ended.
+func Rooms(in []Interval) int {
+	starts, ends := []int{}, []int{}
+	for _, x := range in {
+		starts, ends = append(starts, x.Start), append(ends, x.End)
+	}
+	slices.Sort(starts)
+	slices.Sort(ends)
+	busy, most, e := 0, 0, 0
+	for _, s := range starts {
+		for e < len(ends) && ends[e] <= s {
+			busy-- // that meeting is over: its room is free
+			e++
+		}
+		busy++
+		most = max(most, busy)
+	}
+	return most
+}
+```
+
+```ts
+/** Rooms needed for meetings [start, end); a room frees at end. */
+function rooms(meetings: Interval[]): number {
+  const starts = meetings.map((m) => m[0]).sort((a, b) => a - b);
+  const ends = meetings.map((m) => m[1]).sort((a, b) => a - b);
+  let busy = 0;
+  let most = 0;
+  let e = 0;
+  for (const s of starts) {
+    while (e < ends.length && ends[e] <= s) {
+      busy--; // that meeting is over: its room is free
+      e++;
+    }
+    busy++;
+    most = Math.max(most, busy);
+  }
+  return most;
+}
+```
+
+```rust
+/// Rooms needed for meetings [start, end); a room frees at end.
+fn rooms(meetings: &[(i64, i64)]) -> usize {
+    let mut starts: Vec<i64> = meetings.iter().map(|m| m.0).collect();
+    let mut ends: Vec<i64> = meetings.iter().map(|m| m.1).collect();
+    starts.sort();
+    ends.sort();
+    let (mut busy, mut most, mut e) = (0, 0, 0);
+    for s in starts {
+        while e < ends.len() && ends[e] <= s {
+            busy -= 1; // that meeting is over: its room is free
+            e += 1;
+        }
+        busy += 1;
+        most = most.max(busy);
+    }
+    most
+}
+```
+
+```ruby
+# Rooms needed for meetings [start, end); a room frees at end.
+def rooms(meetings)
+  starts = meetings.map(&:first).sort
+  ends = meetings.map(&:last).sort
+  busy = most = e = 0
+  starts.each do |s|
+    while e < ends.size && ends[e] <= s
+      busy -= 1 # that meeting is over: its room is free
+      e += 1
+    end
+    busy += 1
+    most = [most, busy].max
+  end
+  most
+end
+```
+
+</CodeTabs>
+
+| Meeting starts at | Ended by then | Rooms in use | Most so far |
+|---|---|---|---|
+| 9 | – | 1 | 1 |
+| 9 | – | 2 | 2 |
+| 10 | the one ending at 10 | 2 | 2 |
+| 11 | the one ending at 11 | 2 | 2 |
+| 12 | the one ending at 12 | 2 | 2 |
+
+Two rooms. The comparison `ends[e] <= s` matters: with `<`, the meeting ending at 10 would still count as running when the next starts at 10, and you'd be told you need three. The tests caught that change too.
+
+A million meetings took 200 ms. (The same answer comes from a [min-heap of end times](/blog/heaps-and-priority-queues), one entry per room in use; the two sorted lists are a little simpler.)
+
+---
+
+## The most meetings in one room
+
+Back to the opening problem. Earliest end first:
+
+<CodeTabs>
+
+```go
+// MostMeetings returns how many meetings [Start, End) one room can
+// hold. Greedy: always take the meeting that ends first, which leaves
+// the most time for the rest.
+func MostMeetings(in []Interval) int {
+	a := slices.Clone(in)
+	slices.SortFunc(a, func(x, y Interval) int { return x.End - y.End })
+	count, free := 0, math.MinInt // the room is free from the start
+	for _, x := range a {
+		if x.Start >= free {
+			count++
+			free = x.End
+		}
+	}
+	return count
+}
+```
+
+```ts
+/** How many meetings [start, end) one room holds: earliest end first. */
+function mostMeetings(meetings: Interval[]): number {
+  const byEnd = [...meetings].sort((x, y) => x[1] - y[1]);
+  let count = 0;
+  let free = -Infinity; // the room is free from the start
+  for (const [start, end] of byEnd) {
+    if (start >= free) {
+      count++;
+      free = end;
+    }
+  }
+  return count;
+}
+```
+
+```rust
+/// How many meetings [start, end) one room holds: earliest end first.
+fn most_meetings(meetings: &[(i64, i64)]) -> usize {
+    let mut by_end = meetings.to_vec();
+    by_end.sort_by_key(|&(_, end)| end);
+    let mut free = i64::MIN; // the room is free from the start
+    let mut count = 0;
+    for (start, end) in by_end {
+        if start >= free {
+            count += 1;
+            free = end;
+        }
+    }
+    count
+}
+```
+
+```ruby
+# How many meetings [start, end) one room holds: earliest end first.
+def most_meetings(meetings)
+  free = -Float::INFINITY # the room is free from the start
+  meetings.sort_by(&:last).count do |start, ending|
+    next false if start < free
+
+    free = ending
+    true
+  end
+end
+```
+
+</CodeTabs>
+
+The day `1–10, 2–4, 3–5, 4–6, 6–8, 9–11`, sorted by end:
+
+| Meeting (by end) | Room free from | Take? |
+|---|---|---|
+| 2–4 | start | yes |
+| 3–5 | 4 | no: overlaps |
+| 4–6 | 4 | yes |
+| 6–8 | 6 | yes |
+| 1–10 | 8 | no: overlaps |
+| 9–11 | 8 | yes |
+
+Four meetings. On the same day, earliest start takes 1–10 first, which blocks everything until 10, and ends with **one**.
+
+Shortest first fails more rarely, but it does. With `1–5, 4–7, 6–10`, the shortest is 4–7, which overlaps both others: one meeting, when 1–5 and 6–10 make two.
+
+| Rule | Wrong on 10,000 random days |
+|---|---|
+| earliest start first | 2,437 |
+| shortest first | 377 |
+| earliest end first | 0 |
+
+**Why earliest end can't be wrong.** Take any best schedule. Its first meeting ends at some time. The meeting that ends earliest of all ends no later, so swap it in: nothing after it is disturbed, and the count is the same. Repeat for the rest. So the greedy schedule is as good as the best one. That "swap the optimal choice for the greedy one" argument is how almost every greedy algorithm is proven.
+
+Trying every subset of 22 meetings took 3.7 seconds; greedy did a million in 233 ms.
+
+**When greedy fails, use what's left.** [Part 11's coins](/blog/dynamic-programming) were the counterexample: taking the biggest coin first fails for 1, 3, 4. The test for every greedy idea is the same: try to break it on small examples, or compare it with brute force, before trusting it.
+
+---
+
+## Prefix sums: any range in one subtraction
+
+**The problem:** a million numbers and 100,000 questions like "what's the sum from position 2,000 to 870,000?"
+
+Adding each range up costs up to a million steps per question. Instead, compute the running total once: `p[i]` is the sum of the first i numbers. The sum of a range is then the running total at its end, minus the running total at its start.
+
+```text
+nums     3 -1  4  1 -5  9
+p     0  3  2  6  7  2 11
+
+nums[1..4) = p[4] - p[1]
+           = 7 - 3 = 4
+check: -1 + 4 + 1 = 4
+```
+
+| 100,000 range sums over 1,000,000 numbers | Time |
+|---|---|
+| add up each range | 20.3 s |
+| prefix sums | 4.9 ms |
+
+Four thousand times faster, for one extra array.
+
+### Counting subarrays that add up to k
+
+A favourite follow-up: how many contiguous pieces of the list add up to exactly k?
+
+A piece from i to j sums to k when `p[j] − p[i] = k`, that is, when an **earlier running sum equals the current one minus k**. So walk once, keep a [hash map](/blog/hash-maps-and-sets) of how many times each running sum has appeared, and add up the matches.
+
+<CodeTabs>
+
+```go
+// Prefix returns p where p[i] is the sum of nums[:i]. Then the sum of
+// nums[l:r] is p[r] - p[l]: one subtraction, however long the range.
+func Prefix(nums []int) []int {
+	p := make([]int, len(nums)+1)
+	for i, v := range nums {
+		p[i+1] = p[i] + v
+	}
+	return p
+}
+
+// CountSumK counts the subarrays that add up to k. One ending here sums
+// to k exactly when an earlier running sum equals (this sum - k).
+func CountSumK(nums []int, k int) int {
+	seen := map[int]int{0: 1} // the empty start, before any number
+	sum, count := 0, 0
+	for _, v := range nums {
+		sum += v
+		count += seen[sum-k]
+		seen[sum]++
+	}
+	return count
+}
+```
+
+```ts
+/** p[i] = sum of nums[0..i); sum of nums[l..r) is p[r] - p[l]. */
+function prefix(nums: number[]): number[] {
+  const p = [0];
+  for (const v of nums) p.push(p[p.length - 1] + v);
+  return p;
+}
+
+/** How many subarrays add up to k. */
+function countSumK(nums: number[], k: number): number {
+  const seen = new Map<number, number>([[0, 1]]); // the empty start
+  let sum = 0;
+  let count = 0;
+  for (const v of nums) {
+    sum += v;
+    count += seen.get(sum - k) ?? 0; // earlier sums that leave k
+    seen.set(sum, (seen.get(sum) ?? 0) + 1);
+  }
+  return count;
+}
+```
+
+```rust
+/// p[i] = sum of nums[..i]; the sum of nums[l..r] is p[r] - p[l].
+fn prefix(nums: &[i64]) -> Vec<i64> {
+    let mut p = vec![0];
+    for v in nums {
+        p.push(p[p.len() - 1] + v);
+    }
+    p
+}
+
+/// How many subarrays add up to k.
+fn count_sum_k(nums: &[i64], k: i64) -> usize {
+    let mut seen = std::collections::HashMap::from([(0, 1)]); // empty
+    let (mut sum, mut count) = (0, 0);
+    for v in nums {
+        sum += v;
+        count += seen.get(&(sum - k)).copied().unwrap_or(0);
+        *seen.entry(sum).or_insert(0) += 1;
+    }
+    count
+}
+```
+
+```ruby
+# p[i] = sum of nums[0...i]; the sum of nums[l...r] is p[r] - p[l].
+def prefix(nums) = nums.each_with_object([0]) { |v, p| p << p.last + v }
+
+# How many subarrays add up to k.
+def count_sum_k(nums, k)
+  seen = Hash.new(0)
+  seen[0] = 1 # the empty start, before any number
+  sum = count = 0
+  nums.each do |v|
+    sum += v
+    count += seen[sum - k] # earlier sums that leave exactly k
+    seen[sum] += 1
+  end
+  count
+end
+```
+
+</CodeTabs>
+
+For `3, -1, 4, 1, -5, 9` and k = 4:
+
+| Value | Running sum | Looking for sum − 4 | Seen that many times | Count |
+|---|---|---|---|---|
+| 3 | 3 | -1 | 0 | 0 |
+| -1 | 2 | -2 | 0 | 0 |
+| 4 | 6 | 2 | 1 | 1 |
+| 1 | 7 | 3 | 1 | 2 |
+| -5 | 2 | -2 | 0 | 2 |
+| 9 | 11 | 7 | 1 | 3 |
+
+The three pieces are `4`, `-1, 4, 1` and `-5, 9`. The map starts with `0: 1`, the empty start, so that a piece beginning at position 0 counts too. Without it, the tests fail.
+
+This works with negative numbers, where a [sliding window from part 1](/blog/two-pointers-and-sliding-windows) breaks down: with negatives, making the window longer can make its sum smaller, so you can't tell which end to move. On 20,000 numbers it took 1.8 ms, against 158 ms checking every pair, and the gap grows with the square of the length.
+
+---
+
+## How to recognise them
+
+| The problem says | Try |
+|---|---|
+| overlapping, merge, busy blocks, free time | sort by start, extend the last |
+| how many at the same time, rooms, servers, platforms | sorted starts and ends (or a heap) |
+| the most that fit, non-overlapping, remove the fewest | sort by end, take what fits |
+| sum, count or average of a range, many queries | prefix sums |
+| subarray adds up to k, with negative numbers | prefix sums + hash map |
+| "always take the biggest / smallest / closest" | greedy, if you can prove it; else DP |
+
+---
+
+## Common questions
+
+**How do I know if greedy works?** Try to break it: small examples by hand, or compare it with brute force on random inputs, as the tests here do. If you can't break it, look for the swap argument. If you can, dynamic programming is usually the fix.
+
+**Are intervals open or closed?** Decide before coding, because it changes one comparison. Here, merging treats touching intervals (`3–6` and `6–7`) as one block, and rooms treat a meeting ending at 10 as gone by 10. Both are a single `<` against `<=`, and both are easy to get wrong.
+
+**Can prefix sums handle updates?** Not cheaply: changing one number changes every running total after it. For many updates and many range queries, there are structures like Fenwick trees and segment trees that do both in O(log n).
+
+**Is Dijkstra greedy?** Yes. It always settles the closest node next, and the proof is a swap argument too. Kruskal's spanning tree from [the union-find part](/blog/union-find) is greedy as well. Both are greedy algorithms that were proven correct.
+
+---
+
+## Looking back
+
+A greedy algorithm takes the best-looking step and never looks back. For intervals, the steps are usually "sort, then sweep": by start to merge, by end to fit the most, starts and ends together to count what's running. Each turns a problem that looks like it needs combinations into one sort and one loop.
+
+The warning came from the same measurements: two out of three natural-sounding rules were simply wrong, on hundreds or thousands of days. The rule that works is the one you can prove, or at least the one that survives a brute-force comparison.
+
+And prefix sums, one array of running totals, turned 20 seconds of range sums into 5 milliseconds.
+
+That's the end of the series: eleven main parts and three bonus parts. Thanks for reading along.
