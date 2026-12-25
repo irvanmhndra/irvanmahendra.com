@@ -45,7 +45,7 @@ Left out on purpose: the payment itself (that's the [payment system](/blog/desig
 | | Calculation | Result |
 |---|---|---:|
 | Stock rows | 5,000 hotels × 20 room types × 365 nights | 36.5 million |
-| Size | 36.5M × ~60 bytes, with the index | ~4 GB |
+| Size | 36.5M × ~105 bytes (60 for the row, 45 for its index) | ~4 GB |
 | Bookings | 100,000 rooms, 70% full, 2 nights each, per day | under 1 per second; perhaps 50/s in a sale |
 | Searches | 100 to 1,000 per booking | ~100/s, thousands in a sale |
 

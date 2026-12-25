@@ -596,7 +596,7 @@ I measured both against looking at everybody. 50,000 drivers, find the 10 neares
 | Grid | 1 | 65 | 500 | **3,500** |
 | Quadtree | 7 | 62 | 63 | 77 |
 
-The airport column is the interesting one. In the "city" test, one driver in ten waits at the airport, 3,000 cars inside one 300 m square. The grid reads that cell and has to look at all 3,000 drivers in it. The quadtree had already cut that spot into tiny squares, so it barely notices.
+The airport column is the interesting one. In the "city" test, one driver in ten waits at the airport: 5,000 cars inside a 300 m square, 3,000 of them in the same cell. The grid reads that cell and has to look at every driver in it. The quadtree had already cut that spot into tiny squares, so it barely notices.
 
 So the quadtree wins? On speed, yes. But it's a data structure in **one process's memory**. Every one of the 250,000 updates a second has to reach that process, and if it dies, the tree has to be rebuilt. A grid cell is just a **key**. Any API process can write it, Redis can be split by it, and there's nothing to rebuild.
 
