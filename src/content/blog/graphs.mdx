@@ -1,0 +1,686 @@
+---
+title: "Graphs: Islands, Mazes and the Cheapest Road"
+excerpt: "Maps, friendships, course prerequisites and web links are all graphs: things connected to other things. Four walks cover most graph problems: depth first, breadth first, Dijkstra's cheapest path, and putting tasks in order. On 100,000 towns, Dijkstra with a heap took 30 ms; without it, 42 seconds."
+publishedAt: 2026-12-28T03:00:00Z
+readingTime: 9
+tags: ["algorithms", "data-structures", "graphs", "interviews"]
+series: dsa
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A map app, a social network and a university's course list have something in common. Each is a bunch of things (towns, people, courses) with connections between them (roads, friendships, "you must pass this first").
+
+That shape is called a **graph**, and a surprising number of problems are graph problems in disguise. Is there a path from here to there? What's the shortest one? The cheapest? In what order can I do these tasks?
+
+The good news: four ways of walking a graph answer almost all of them. The bad news, measured: picking the wrong one is the difference between 30 milliseconds and 42 seconds.
+
+**The short version:** a graph is **nodes** joined by **edges**. To visit everything reachable, walk **depth first** with a stack (go as far as you can, then back up) or **breadth first** with a queue (everything one step away, then two steps, …). Breadth first gives the **shortest path** when every step costs the same. When roads have different costs, **Dijkstra's algorithm** uses a heap to always extend the cheapest path so far. And when edges mean "this before that", **topological order** finds a valid sequence, or tells you there's a circle. In every case, mark nodes as **seen**, or you'll walk in circles forever.
+
+The code samples have a tab per language, all four versions give the same answers as an independent check on 1,200 random cases, and the tables are printed by a program that runs the real code.
+
+---
+
+## What a graph looks like in code
+
+The [trees in part 8](/blog/trees) were graphs with strict rules: one root, every node with one parent, no loops. A general graph drops all of that. Any node can connect to any other, and you can go round in circles.
+
+Two common ways to store one:
+
+- **A grid.** Each cell is a node, connected to its neighbours up, down, left and right. Mazes, game maps and images look like this. You don't store the edges at all; you compute the neighbours.
+- **An adjacency list.** For every node, a list of the nodes it connects to: `adj[3]` is everything you can reach from node 3 in one step. Road maps and social networks look like this.
+
+The one rule that every graph walk needs: **remember which nodes you've already seen.** A tree can't lead you back to where you started. A graph can, and without a "seen" mark you'd go round forever.
+
+---
+
+## Depth first: counting islands
+
+**The problem:** a map of land (`#`) and water (`.`). How many islands are there? Cells belong to the same island if they touch up, down, left or right.
+
+Go over every cell. When you find land that no one has reached yet, that's a new island: count it, then **flood** it, marking every land cell connected to it as seen, so you don't count it again.
+
+Flooding is a depth-first walk. Put the first cell on a stack ([part 3](/blog/stacks-and-queues)). Pop a cell, push its unseen land neighbours, repeat until the stack is empty.
+
+<CodeTabs>
+
+```go
+var dirs = [4][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}
+
+// Islands counts groups of '#' cells that touch up, down, left or
+// right. Each new island is flooded depth first with its own stack, so
+// one huge island can't overflow the call stack.
+func Islands(grid []string) int {
+	h, w := len(grid), len(grid[0])
+	seen := make([][]bool, h)
+	for i := range seen {
+		seen[i] = make([]bool, w)
+	}
+	count := 0
+	for r := range h {
+		for c := range w {
+			if grid[r][c] != '#' || seen[r][c] {
+				continue
+			}
+			count++ // land nobody reached yet: a new island
+			seen[r][c] = true
+			stack := [][2]int{{r, c}}
+			for len(stack) > 0 {
+				p := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				for _, d := range dirs {
+					nr, nc := p[0]+d[0], p[1]+d[1]
+					if nr < 0 || nr >= h || nc < 0 || nc >= w {
+						continue // off the map
+					}
+					if grid[nr][nc] == '#' && !seen[nr][nc] {
+						seen[nr][nc] = true // mark when pushed
+						stack = append(stack, [2]int{nr, nc})
+					}
+				}
+			}
+		}
+	}
+	return count
+}
+```
+
+```ts
+const DIRS = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+
+/** Counts groups of '#' cells that touch up, down, left or right. */
+function islands(grid: string[]): number {
+  const h = grid.length;
+  const w = grid[0].length;
+  const seen = grid.map(() => new Array<boolean>(w).fill(false));
+  let count = 0;
+  for (let r = 0; r < h; r++) {
+    for (let c = 0; c < w; c++) {
+      if (grid[r][c] !== "#" || seen[r][c]) continue;
+      count++; // land nobody reached yet: a new island
+      seen[r][c] = true;
+      const stack = [[r, c]];
+      while (stack.length > 0) {
+        const [pr, pc] = stack.pop()!;
+        for (const [dr, dc] of DIRS) {
+          const nr = pr + dr;
+          const nc = pc + dc;
+          if (nr < 0 || nr >= h || nc < 0 || nc >= w) continue;
+          if (grid[nr][nc] === "#" && !seen[nr][nc]) {
+            seen[nr][nc] = true; // mark when pushed
+            stack.push([nr, nc]);
+          }
+        }
+      }
+    }
+  }
+  return count;
+}
+```
+
+```rust
+const DIRS: [(i64, i64); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+
+/// Counts groups of '#' cells that touch up, down, left or right.
+fn islands(grid: &[&[u8]]) -> usize {
+    let (h, w) = (grid.len() as i64, grid[0].len() as i64);
+    let mut seen = vec![vec![false; w as usize]; h as usize];
+    let mut count = 0;
+    for r in 0..h {
+        for c in 0..w {
+            let (ru, cu) = (r as usize, c as usize);
+            if grid[ru][cu] != b'#' || seen[ru][cu] {
+                continue;
+            }
+            count += 1; // land nobody reached yet: a new island
+            seen[ru][cu] = true;
+            let mut stack = vec![(r, c)];
+            while let Some((pr, pc)) = stack.pop() {
+                for (dr, dc) in DIRS {
+                    let (nr, nc) = (pr + dr, pc + dc);
+                    if nr < 0 || nr >= h || nc < 0 || nc >= w {
+                        continue; // off the map
+                    }
+                    let (nu, ncu) = (nr as usize, nc as usize);
+                    if grid[nu][ncu] == b'#' && !seen[nu][ncu] {
+                        seen[nu][ncu] = true; // mark when pushed
+                        stack.push((nr, nc));
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+```
+
+```ruby
+DIRS = [[-1, 0], [1, 0], [0, -1], [0, 1]].freeze
+
+# Counts groups of '#' cells that touch up, down, left or right.
+def islands(grid)
+  h = grid.size
+  w = grid[0].size
+  seen = Array.new(h) { Array.new(w, false) }
+  count = 0
+  h.times do |r|
+    w.times do |c|
+      next if grid[r][c] != "#" || seen[r][c]
+
+      count += 1 # land nobody reached yet: a new island
+      seen[r][c] = true
+      stack = [[r, c]]
+      until stack.empty?
+        pr, pc = stack.pop
+        DIRS.each do |dr, dc|
+          nr = pr + dr
+          nc = pc + dc
+          next if nr.negative? || nr >= h || nc.negative? || nc >= w
+          next unless grid[nr][nc] == "#" && !seen[nr][nc]
+
+          seen[nr][nc] = true # mark when pushed
+          stack.push([nr, nc])
+        end
+      end
+    end
+  end
+  count
+end
+```
+
+</CodeTabs>
+
+The program labels each island with a letter in the order it finds them:
+
+```text
+input      labelled
+
+##..#      AA..B
+#...#      A...B
+..#..      ..C..
+##.##      DD.EE
+```
+
+Five islands. C touches D and E only at its corners, diagonally, so they count as separate islands.
+
+**Why a stack and not recursion?** The recursive version is shorter: "flood this cell, then flood each neighbour". But [part 7](/blog/recursion-and-backtracking) measured how deep recursion can go before the program crashes: about 10,000 calls in Ruby and Node. One island of a million cells needs a million calls deep. With its own stack, my Go version flooded that island in 24 ms, and the stack is just a slice that grows.
+
+A whole 1000×1000 map, half land, took 31 ms and found 66,692 islands.
+
+---
+
+## Breadth first: the shortest way out of a maze
+
+**The problem:** a maze of open cells (`.`) and walls (`#`). What's the fewest steps from the top-left corner to the bottom-right?
+
+Depth first finds *a* path, but it wanders: it follows one corridor to the end before trying another. Breadth first uses a queue instead of a stack. It visits every cell one step from the start, then every cell two steps away, then three. Like ripples in a pond.
+
+So the first time it reaches a cell, it got there the shortest way. Write that distance down and never change it.
+
+<CodeTabs>
+
+```go
+// MazeDistance returns the fewest steps from the top-left to the
+// bottom-right through '.' cells, or -1. Breadth first: the queue hands
+// out every cell at distance d before any cell at d+1.
+func MazeDistance(grid []string) int {
+	h, w := len(grid), len(grid[0])
+	if grid[0][0] != '.' || grid[h-1][w-1] != '.' {
+		return -1
+	}
+	dist := make([][]int, h)
+	for i := range dist {
+		dist[i] = make([]int, w)
+		for j := range dist[i] {
+			dist[i][j] = -1 // not reached yet
+		}
+	}
+	dist[0][0] = 0
+	queue := [][2]int{{0, 0}}
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		for _, d := range dirs {
+			nr, nc := p[0]+d[0], p[1]+d[1]
+			if nr < 0 || nr >= h || nc < 0 || nc >= w {
+				continue
+			}
+			if grid[nr][nc] == '.' && dist[nr][nc] < 0 {
+				dist[nr][nc] = dist[p[0]][p[1]] + 1
+				queue = append(queue, [2]int{nr, nc})
+			}
+		}
+	}
+	return dist[h-1][w-1]
+}
+```
+
+```ts
+/** Fewest steps from top-left to bottom-right through '.', or -1. */
+function mazeDistance(grid: string[]): number {
+  const h = grid.length;
+  const w = grid[0].length;
+  if (grid[0][0] !== "." || grid[h - 1][w - 1] !== ".") return -1;
+  const dist = grid.map(() => new Array<number>(w).fill(-1));
+  dist[0][0] = 0;
+  const queue = [[0, 0]];
+  // a head index instead of shift(), which can move every item
+  for (let head = 0; head < queue.length; head++) {
+    const [pr, pc] = queue[head];
+    for (const [dr, dc] of DIRS) {
+      const nr = pr + dr;
+      const nc = pc + dc;
+      if (nr < 0 || nr >= h || nc < 0 || nc >= w) continue;
+      if (grid[nr][nc] === "." && dist[nr][nc] < 0) {
+        dist[nr][nc] = dist[pr][pc] + 1;
+        queue.push([nr, nc]);
+      }
+    }
+  }
+  return dist[h - 1][w - 1];
+}
+```
+
+```rust
+/// Fewest steps from top-left to bottom-right through '.', or -1.
+fn maze_distance(grid: &[&[u8]]) -> i64 {
+    let (h, w) = (grid.len(), grid[0].len());
+    if grid[0][0] != b'.' || grid[h - 1][w - 1] != b'.' {
+        return -1;
+    }
+    let mut dist = vec![vec![-1i64; w]; h];
+    dist[0][0] = 0;
+    let mut queue = std::collections::VecDeque::from([(0i64, 0i64)]);
+    while let Some((pr, pc)) = queue.pop_front() {
+        for (dr, dc) in DIRS {
+            let (nr, nc) = (pr + dr, pc + dc);
+            if nr < 0 || nr >= h as i64 || nc < 0 || nc >= w as i64 {
+                continue;
+            }
+            let (nu, ncu) = (nr as usize, nc as usize);
+            if grid[nu][ncu] == b'.' && dist[nu][ncu] < 0 {
+                dist[nu][ncu] = dist[pr as usize][pc as usize] + 1;
+                queue.push_back((nr, nc));
+            }
+        }
+    }
+    dist[h - 1][w - 1]
+}
+```
+
+```ruby
+# Fewest steps from top-left to bottom-right through '.', or -1.
+def maze_distance(grid)
+  h = grid.size
+  w = grid[0].size
+  return -1 if grid[0][0] != "." || grid[h - 1][w - 1] != "."
+
+  dist = Array.new(h) { Array.new(w, -1) }
+  dist[0][0] = 0
+  queue = [[0, 0]]
+  until queue.empty?
+    pr, pc = queue.shift
+    DIRS.each do |dr, dc|
+      nr = pr + dr
+      nc = pc + dc
+      next if nr.negative? || nr >= h || nc.negative? || nc >= w
+      next unless grid[nr][nc] == "." && dist[nr][nc].negative?
+
+      dist[nr][nc] = dist[pr][pc] + 1
+      queue.push([nr, nc])
+    end
+  end
+  dist[h - 1][w - 1]
+end
+```
+
+</CodeTabs>
+
+The distance the program wrote in each cell (`#` is a wall):
+
+```text
+maze       distance from top-left
+
+...#.       0  1  2  #  6
+.#...       1  #  3  4  5
+.#.#.       2  #  4  #  6
+...#.       3  4  5  #  7
+```
+
+The exit is 7 steps away. Look at the top-right cell: 6, because the only way there is round through the middle and up, not through the wall next to the 2.
+
+On a 1000×1000 maze, breadth first found the shortest path, 2,002 steps, in 42 ms. A depth-first walk through the same maze also reached the exit, but its path was 3,446 steps long. Both are "correct" walks; only one gives the shortest path.
+
+**Mark cells when you add them to the queue, not when you take them out.** Otherwise the same cell can be queued many times, by each neighbour that sees it before it's processed.
+
+---
+
+## Dijkstra: when roads have different costs
+
+Breadth first assumes every step costs the same. Real roads don't: one takes 4 minutes, another 1. The path with the fewest roads isn't always the fastest.
+
+**Dijkstra's algorithm** fixes that with one change: instead of a queue, use a **min-heap** of "node, cost so far" ([part 9](/blog/heaps-and-priority-queues)). Always take out the cheapest. The first time a node comes out of the heap, you've found its cheapest cost. Then look at its roads: if a road gives a neighbour a cheaper cost than it had, write it down and push it.
+
+The Go, TypeScript and Ruby samples reuse the `Heap` class from part 9; Rust uses the standard `BinaryHeap`.
+
+<CodeTabs>
+
+```go
+// Edge is a road to node To that costs Cost.
+type Edge struct{ To, Cost int }
+
+// Dijkstra returns the cheapest cost from src to every node, -1 when
+// unreachable. Costs must not be negative. The heap from part 9 hands
+// out the closest node that isn't settled yet.
+func Dijkstra(adj [][]Edge, src int) []int {
+	type entry struct{ dist, node int }
+	dist := make([]int, len(adj))
+	for i := range dist {
+		dist[i] = -1
+	}
+	dist[src] = 0
+	h := &Heap[entry]{less: func(a, b entry) bool { return a.dist < b.dist }}
+	h.Push(entry{0, src})
+	for h.Len() > 0 {
+		e := h.Pop()
+		if e.dist > dist[e.node] {
+			continue // an old entry: a shorter way was found later
+		}
+		for _, road := range adj[e.node] {
+			nd := e.dist + road.Cost
+			if dist[road.To] < 0 || nd < dist[road.To] {
+				dist[road.To] = nd // a cheaper way to road.To
+				h.Push(entry{nd, road.To})
+			}
+		}
+	}
+	return dist
+}
+```
+
+```ts
+type Road = { to: number; cost: number };
+
+/** Cheapest cost from src to every node, -1 when unreachable. */
+function dijkstra(adj: Road[][], src: number): number[] {
+  const dist = new Array<number>(adj.length).fill(-1);
+  dist[src] = 0;
+  // [distance, node] pairs, closest first (Heap from part 9)
+  const h = new Heap<[number, number]>((a, b) => a[0] < b[0]);
+  h.push([0, src]);
+  while (h.size > 0) {
+    const [d, u] = h.pop();
+    if (d > dist[u]) continue; // an old entry: a shorter way was found
+    for (const { to, cost } of adj[u]) {
+      const nd = d + cost;
+      if (dist[to] < 0 || nd < dist[to]) {
+        dist[to] = nd; // a cheaper way to `to`
+        h.push([nd, to]);
+      }
+    }
+  }
+  return dist;
+}
+```
+
+```rust
+/// Cheapest cost from src to every node, None when unreachable.
+/// adj[u] lists (to, cost) roads; costs must not be negative.
+fn dijkstra(adj: &[Vec<(usize, u64)>], src: usize) -> Vec<Option<u64>> {
+    use std::cmp::Reverse;
+    let mut dist = vec![None; adj.len()];
+    dist[src] = Some(0);
+    let mut h = std::collections::BinaryHeap::from([Reverse((0, src))]);
+    while let Some(Reverse((d, u))) = h.pop() {
+        if dist[u].is_some_and(|best| d > best) {
+            continue; // an old entry: a shorter way was found later
+        }
+        for &(to, cost) in &adj[u] {
+            let nd = d + cost;
+            if dist[to].is_none_or(|best| nd < best) {
+                dist[to] = Some(nd); // a cheaper way to `to`
+                h.push(Reverse((nd, to)));
+            }
+        }
+    }
+    dist
+}
+```
+
+```ruby
+# Cheapest cost from src to every node, -1 when unreachable.
+# adj[u] lists [to, cost] roads; costs must not be negative.
+def dijkstra(adj, src)
+  dist = Array.new(adj.size, -1)
+  dist[src] = 0
+  h = Heap.new { |a, b| a[0] < b[0] } # [distance, node], from part 9
+  h.push([0, src])
+  while h.size.positive?
+    d, u = h.pop
+    next if d > dist[u] # an old entry: a shorter way was found later
+
+    adj[u].each do |to, cost|
+      nd = d + cost
+      next unless dist[to].negative? || nd < dist[to]
+
+      dist[to] = nd # a cheaper way to `to`
+      h.push([nd, to])
+    end
+  end
+  dist
+end
+```
+
+</CodeTabs>
+
+Five towns, A to E, with these roads (one way, cost in minutes): A→B 4, A→C 1, C→B 2, B→D 1, C→D 5, D→E 3.
+
+```text
+      4
+  A -----> B
+  |        ^ \
+ 1|      2/   \1
+  v      /     v
+  C ----'      D ---> E
+   \     5     ^   3
+    '----------'
+```
+
+Settling them one by one from A ("settle" means taking the cheapest out of the heap):
+
+| Settle | Cost | Roads checked | Costs after |
+|---|---|---|---|
+| A | 0 | B: 4, better; C: 1, better | A 0, B 4, C 1, D ∞, E ∞ |
+| C | 1 | B: 3, better; D: 6, better | A 0, B 3, C 1, D 6, E ∞ |
+| B | 3 | D: 4, better | A 0, B 3, C 1, D 4, E ∞ |
+| D | 4 | E: 7, better | A 0, B 3, C 1, D 4, E 7 |
+| E | 7 | – | A 0, B 3, C 1, D 4, E 7 |
+
+The direct road A→B costs 4, but going through C costs 1 + 2 = 3. Dijkstra finds that because it settles C (cost 1) before B. The cost of D also drops twice: 6 through C, then 4 through B.
+
+In the heap version, a node can sit in the heap several times with different costs. When an old, more expensive entry comes out later, the code just skips it. That's simpler than updating entries inside the heap.
+
+How much does the heap matter? I compared it with picking the closest node by scanning all of them, and with Bellman-Ford, a simpler algorithm that re-checks every road over and over:
+
+| Towns (4 roads each) | With a heap | Scan for the closest | Bellman-Ford |
+|---|---|---|---|
+| 1,000 | 0.18 ms | 4.9 ms | 7.1 ms |
+| 10,000 | 2.3 ms | 567 ms | 1.4 s |
+| 100,000 | 30 ms | 41.9 s | too slow to run |
+
+At 100,000 towns, the heap version is about 1,400 times faster. Scanning costs n steps for each of the n towns, so n²; the heap costs log n per road.
+
+**The catch:** Dijkstra needs costs that are never negative. A negative road could make an already-settled node cheaper, and Dijkstra never looks back. For negative costs, slow Bellman-Ford is the answer, and it can even detect a loop that keeps getting cheaper.
+
+---
+
+## Topological order: what to do first
+
+**The problem:** courses with prerequisites. Intro before Data; Data before Algorithms and before Databases; both of those before Systems. In what order can you take them?
+
+Edges here mean "this before that". An order that respects every edge is called a **topological order**. Kahn's algorithm finds one by asking: what has nothing left waiting?
+
+Count, for every node, how many requirements it still waits on. Put everything waiting on nothing in a queue. Take one out, and for each node that depended on it, subtract one. When a node reaches zero, its last requirement is done, so it joins the queue.
+
+<CodeTabs>
+
+```go
+// TopoOrder returns the nodes 0..n-1 in an order where every edge u→v
+// has u first, or nil when the edges form a cycle. Start with the nodes
+// nothing points to; taking one frees the nodes waiting only on it.
+func TopoOrder(n int, edges [][2]int) []int {
+	next := make([][]int, n)
+	waitingOn := make([]int, n) // edges still pointing into each node
+	for _, e := range edges {
+		next[e[0]] = append(next[e[0]], e[1])
+		waitingOn[e[1]]++
+	}
+	queue := []int{}
+	for v := range n {
+		if waitingOn[v] == 0 {
+			queue = append(queue, v)
+		}
+	}
+	order := []int{}
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		order = append(order, u)
+		for _, v := range next[u] {
+			waitingOn[v]--
+			if waitingOn[v] == 0 { // its last requirement is done
+				queue = append(queue, v)
+			}
+		}
+	}
+	if len(order) < n {
+		return nil // the rest wait on each other in a circle
+	}
+	return order
+}
+```
+
+```ts
+/** An order where every edge u→v has u first, or null for a cycle. */
+function topoOrder(n: number, edges: [number, number][]): number[] | null {
+  const next: number[][] = Array.from({ length: n }, () => []);
+  const waitingOn = new Array<number>(n).fill(0);
+  for (const [u, v] of edges) {
+    next[u].push(v);
+    waitingOn[v]++;
+  }
+  const queue: number[] = [];
+  for (let v = 0; v < n; v++) if (waitingOn[v] === 0) queue.push(v);
+  const order: number[] = [];
+  for (let head = 0; head < queue.length; head++) {
+    const u = queue[head];
+    order.push(u);
+    for (const v of next[u]) {
+      if (--waitingOn[v] === 0) queue.push(v); // last requirement done
+    }
+  }
+  return order.length < n ? null : order; // short: there's a cycle
+}
+```
+
+```rust
+/// An order where every edge u→v has u first, or None for a cycle.
+fn topo_order(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
+    let mut next = vec![Vec::new(); n];
+    let mut waiting_on = vec![0; n];
+    for &(u, v) in edges {
+        next[u].push(v);
+        waiting_on[v] += 1;
+    }
+    let mut queue: std::collections::VecDeque<usize> =
+        (0..n).filter(|&v| waiting_on[v] == 0).collect();
+    let mut order = Vec::new();
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        for &v in &next[u] {
+            waiting_on[v] -= 1;
+            if waiting_on[v] == 0 {
+                queue.push_back(v); // its last requirement is done
+            }
+        }
+    }
+    (order.len() == n).then_some(order) // short: there's a cycle
+}
+```
+
+```ruby
+# An order where every edge u→v has u first, or nil for a cycle.
+def topo_order(n, edges)
+  nxt = Array.new(n) { [] }
+  waiting_on = Array.new(n, 0)
+  edges.each do |u, v|
+    nxt[u] << v
+    waiting_on[v] += 1
+  end
+  queue = (0...n).select { |v| waiting_on[v].zero? }
+  order = []
+  until queue.empty?
+    u = queue.shift
+    order << u
+    nxt[u].each do |v|
+      waiting_on[v] -= 1
+      queue << v if waiting_on[v].zero? # its last requirement is done
+    end
+  end
+  order.size < n ? nil : order # short: there's a cycle
+end
+```
+
+</CodeTabs>
+
+| Take | Now free to take | Waiting list after |
+|---|---|---|
+| Intro | Data | Data |
+| Data | Algorithms, Databases | Algorithms, Databases |
+| Algorithms | – | Databases |
+| Databases | Systems | Systems |
+| Systems | – | – |
+
+Systems waits on two courses, so taking Algorithms alone doesn't free it. Only after Databases does its count reach zero.
+
+**The free bonus: cycle detection.** If A needs B and B needs A, neither ever reaches zero, and the order comes out short. That's exactly how build tools, package managers and spreadsheet formulas report "circular dependency".
+
+---
+
+## How to recognise them
+
+| The problem says | Try |
+|---|---|
+| connected, groups, islands, regions, reachable | depth first (or breadth first) with a seen mark |
+| fewest steps, moves, hops, all the same cost | breadth first |
+| cheapest, fastest, with different costs | Dijkstra (no negative costs) |
+| before, after, depends on, prerequisites, order of tasks | topological order |
+| is there a circular dependency? | topological order comes out short |
+| a grid, a map, a board | a graph where neighbours are computed |
+
+---
+
+## Common questions
+
+**Depth first or breadth first?** If you only need to visit everything (count, colour, find groups), either works; depth first with a stack is often less code. If you need the *shortest* number of steps, breadth first.
+
+**What's a "weighted" or "directed" graph?** Weighted means edges have costs, like the road minutes. Directed means edges go one way, like the roads and prerequisites above. A friendship is undirected: it goes both ways, so you'd add the edge to both nodes' lists.
+
+**Why does Dijkstra fail with negative costs?** It settles a node the moment it's the cheapest in the heap and never revisits it. A negative road found later could make that node cheaper still, and Dijkstra would never notice.
+
+**What about A\*?** Dijkstra with a hint: it also adds a guess of the remaining distance (like the straight-line distance on a map), so it heads toward the goal instead of spreading in every direction. Games and map apps use it.
+
+---
+
+## Looking back
+
+A graph is things and connections. Most problems on it come down to walking it the right way:
+
+- a **stack** goes deep, which is enough to find everything connected;
+- a **queue** goes wide, which finds the fewest steps;
+- a **heap** goes cheap, which finds the lowest cost;
+- **counting what each node waits on** finds a valid order, and notices circles.
+
+And all of them share one rule: mark what you've seen.
+
+Next in the series, and the last part: dynamic programming, where a problem that would take years to brute-force is solved in a moment by remembering the answers to smaller problems.
