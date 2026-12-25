@@ -51,11 +51,11 @@ flowchart TB
   B --> L3["leaf: 50 … 59"]
   C --> L4["leaf: 95 … 99"]
   L1 -.->|next| L2
-  L2 -.->|next| L3
-  L3 -.->|next| L4
+  L2 -.->|"next …"| L3
+  L3 -.->|"next …"| L4
 ```
 
-The **leaves** hold the keys and their values, in order. The **inner pages** hold only separator keys: "keys below 40 are on the left". Finding a key means reading the root, picking a child, and repeating until you reach a leaf. The leaves also point at the next leaf, so a range scan finds its first key and then walks sideways. (That's the B+tree variant, which is what databases mean when they say B-tree.)
+(Only four of the leaves are drawn; "…" stands for the ones in between.) The **leaves** hold the keys and their values, in order. The **inner pages** hold only separator keys: "keys below 40 are on the left". Finding a key means reading the root, picking a child, and repeating until you reach a leaf. The leaves also point at the next leaf, so a range scan finds its first key and then walks sideways. (That's the B+tree variant, which is what databases mean when they say B-tree.)
 
 Because an inner page holds hundreds of separators, the tree is very flat. With 8 KB pages and short keys, three levels cover millions of rows and four cover billions. My engine, with 4 KB pages, stored a million keys in a tree four levels high. Every lookup read exactly four pages.
 

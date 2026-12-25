@@ -163,16 +163,14 @@ Amounts are whole numbers in the smallest unit: 1000 is ten dollars. Not `10.00`
 
 ## The data model
 
+First, what merchants ask for and what we ask the provider:
+
 ```mermaid
 erDiagram
     merchants ||--o{ payments : takes
-    payments ||--o{ operations : "charge, capture, refund"
-    merchants ||--o{ operations : "payout"
-    idempotency_keys |o--|| operations : "stands for"
-    entries ||--|{ postings : "add up to zero"
-    accounts ||--o{ postings : ""
-    merchants ||--o{ accounts : "pending, available"
     merchants ||--o{ events : "is told"
+    payments ||--o{ operations : "charge, refund …"
+    idempotency_keys |o--|| operations : "stands for"
     payments {
         text status "only what is certain"
         bigint amount
@@ -180,15 +178,26 @@ erDiagram
         bigint refunded_amount
     }
     operations {
-        text uid "also the key at the provider"
+        text uid "key at the provider"
         text kind
         text status "pending, succeeded, failed"
         int attempts
-        timestamp next_attempt_at "lease, or when to ask again"
+        timestamp next_attempt_at
     }
+```
+
+`next_attempt_at` is both a lease and the time to ask again. A payout is an operation too, one that belongs to a merchant and not to a payment.
+
+Then the books:
+
+```mermaid
+erDiagram
+    merchants ||--o{ accounts : "pending, available"
+    accounts ||--o{ postings : ""
+    entries ||--|{ postings : "add up to zero"
     entries {
         text kind
-        text reference "unique together"
+        text reference "unique with kind"
     }
     postings {
         bigint amount "plus or minus"

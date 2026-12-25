@@ -618,7 +618,7 @@ LIMIT 800;
 The SQL is the read itself. Celebrities are left out, because they're merged in on every read anyway:
 
 ```mermaid
-flowchart LR
+flowchart TB
     F["follows<br/>(follower_id = me)"] --> U{followers_count<br/>under 10,000?}
     U -- yes --> A[authors]
     M[me] --> A

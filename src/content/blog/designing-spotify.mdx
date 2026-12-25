@@ -161,24 +161,21 @@ Three details carry most of the design:
 
 ## The data model
 
+The first half is about money: who gets paid for which play.
+
 ```mermaid
 erDiagram
-    rights_holders ||--o{ artists : represents
-    artists ||--o{ tracks : makes
     users ||--o{ plays : reports
     tracks ||--o{ plays : ""
-    statements ||--o{ plays : "settles"
-    statements ||--|{ statement_lines : "one per rights holder"
-    recommendation_runs ||--o{ track_neighbors : "one week"
-    recommendation_runs ||--o{ discover_weekly : "one week"
-    users ||--o{ offline_licenses : "per device and track"
-    users ||--o{ playlists : owns
-    playlists ||--o{ playlist_items : ""
+    statements ||--o{ plays : settles
+    artists ||--o{ tracks : makes
+    rights_holders ||--o{ artists : represents
+    statements ||--|{ statement_lines : "per rights holder"
     plays {
-        uuid event_id "made by the app, unique per user"
+        uuid event_id "made by the app"
         timestamp started_at
         int ms_played
-        text reason "finished, skipped, stopped"
+        text reason "finished, skipped …"
         bigint statement_id "empty until settled"
         boolean counted
         text not_counted_because
@@ -188,10 +185,22 @@ erDiagram
         bigint pool_idr
         bigint late_streams
     }
+```
+
+The second half is what listeners see: Discover Weekly, playlists and offline songs.
+
+```mermaid
+erDiagram
+    recommendation_runs ||--o{ track_neighbors : "one week"
+    recommendation_runs ||--o{ discover_weekly : "one week"
+    users ||--o{ discover_weekly : gets
+    users ||--o{ playlists : owns
+    users ||--o{ offline_licenses : "per device, track"
+    playlists ||--o{ playlist_items : ""
     recommendation_runs {
         date week
         text status "building, done"
-        bigint next_user_id "where to go on"
+        bigint next_user_id "go on here"
     }
     playlist_items {
         text rank "the order"

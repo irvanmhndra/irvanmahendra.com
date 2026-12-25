@@ -475,15 +475,14 @@ end
 
 Five towns, A to E, with these roads (one way, cost in minutes): A→B 4, A→C 1, C→B 2, B→D 1, C→D 5, D→E 3.
 
-```text
-      4
-  A -----> B
-  |        ^ \
- 1|      2/   \1
-  v      /     v
-  C ----'      D ---> E
-   \     5     ^   3
-    '----------'
+```mermaid
+flowchart LR
+  A((A)) -->|4| B((B))
+  A -->|1| C((C))
+  C -->|2| B
+  B -->|1| D((D))
+  C -->|5| D
+  D -->|3| E((E))
 ```
 
 Settling them one by one from A ("settle" means taking the cheapest out of the heap):

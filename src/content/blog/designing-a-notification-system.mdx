@@ -190,41 +190,40 @@ The `422` deserves a word. A login code template that needs `code` and doesn't g
 erDiagram
     clients ||--o{ notifications : sends
     users ||--o{ notifications : receives
-    users ||--o{ preferences : ""
     templates ||--o{ notifications : ""
     campaigns ||--o{ notifications : "fans out to"
+    users ||--o{ preferences : ""
     notifications ||--|{ deliveries : "one per channel"
     notifications {
-        text idempotency_key "unique per client"
+        text idempotency_key
         jsonb data "fills the template"
     }
     deliveries {
         text status
         timestamp due_at "not before"
         timestamp expires_at "not after"
-        timestamp leased_until "presumed dead after"
+        timestamp leased_until "then: dead"
         int claims "fencing token"
         int failures
         text provider "whom to ask again"
     }
     campaigns {
-        bigint cursor "last user handled"
+        bigint cursor
     }
     templates {
-        text category "security, transactional, marketing"
-        text priority "critical, default, bulk"
+        text category
+        text priority
         text_array channels
-        int ttl_seconds "a code is useless after 5 minutes"
+        int ttl_seconds
     }
     users {
-        text email
-        text phone
-        text push_token
         text time_zone
-        int quiet_from "hour, in their zone"
+        int quiet_from
         int quiet_to
     }
 ```
+
+A few columns need a word. The `idempotency_key` is unique per client. A campaign's `cursor` is the last user it has handled. A template's `category` is security, transactional or marketing, its `priority` critical, default or bulk, and `ttl_seconds` is there because a login code is useless after five minutes. Quiet hours are hours in the user's own time zone.
 
 There's **one delivery row per channel**, because the email can fail while the push succeeds, and each needs its own state.
 

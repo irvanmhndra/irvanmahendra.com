@@ -113,6 +113,7 @@ Your own history is a separate request on purpose. One personal line in the shar
 
 ```mermaid
 erDiagram
+    direction LR
     PHRASES ||--o{ PHRASE_COUNTS : "per hour"
     SNAPSHOTS |o--o| SERVING : "active, previous, target"
     PHRASE_COUNTS {
