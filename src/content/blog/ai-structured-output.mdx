@@ -1,0 +1,164 @@
+---
+title: "Prompts a Program Can Read: Schemas Beat Asking Nicely"
+excerpt: "Thirty messages to a coffee shop. Asking for JSON in words gave 1 usable answer. A schema gave 30. A clearer prompt and six examples took it from 29 right to 30, and showed that my grader was the one making mistakes."
+publishedAt: 2026-12-28T13:02:00Z
+readingTime: 7
+tags: ["ai", "llm", "prompts", "learning"]
+series: ai
+level: Talking to it
+---
+
+A coffee shop gets orders by chat. *"2 lattes, actually make that 3."* *"A croissant and an espresso. Oh, no croissant, sorry."* *"Great, another lukewarm latte. Well done."* The plan: let a model read each message and return what the customer wants, so the program can put the order in.
+
+The first prompt is the obvious one: *"Read the customer's message and return JSON with the intent and the items."* It looks fine in a demo. Then the program tries to read the answers.
+
+**The short version:** a model returns text, and a program needs fields. Asking for JSON in words gives you text that *looks* like JSON, in whatever shape the model feels like that day. A **schema** (a list of allowed fields and values that the model is forced to follow) makes every answer readable. After that, the wording of the prompt and a few examples decide whether the answers are *right*. And to know that, you need a test set and a grader you trust.
+
+---
+
+## Thirty messages, five ways
+
+The lab has 30 messages with the answer written next to each: 15 orders (with corrections, "half a dozen", typos), 5 complaints, 5 questions, 5 cancellations. Each message is sent five ways, and a little program checks the result.
+
+| Prompt | Readable by the program | Intent right | Everything right |
+| --- | --- | --- | --- |
+| vague, answer as text | 1 | 0 | 0 |
+| vague, text, remove the ``` fence | 7 | 0 | 0 |
+| vague, with a schema | 30 | 29 | 29 |
+| clear, with a schema | 30 | 30 | 29 |
+| clear, six examples, with a schema | 30 | 30 | 30 |
+
+Two big jumps and one small one. Let's go through them.
+
+---
+
+## Asking for JSON in words
+
+The vague prompt, as text, returned this for *"Hi, 2 lattes and a brownie please"*:
+
+````text
+```json
+{
+  "intent": "order_drinks",
+  "items": ["2 lattes", "1 brownie"]
+}
+```
+````
+
+That's a good answer for a human, and useless for a program, in three ways.
+
+1. **It's wrapped in a Markdown fence** (the ```json lines), because that's how JSON usually appears in the text the model learned from. A JSON parser rejects it. Only 1 of 30 answers could be read as it came.
+2. **The names are invented.** Removing the fence first, 7 answers could be read, and they used **six different names** for the intent: `Order`, `place_order`, `order_drinks`, `Order_Beverage`, `cancel_order`, `query_price`… Not one matched the program's `order`, so the intent was right 0 times.
+3. **The shape is invented.** `"2 lattes"` is a string, not a product and a quantity. Another answer would have used `{"name": "latte", "count": 2}`.
+
+You can fight this with more words: "Return only JSON. No Markdown. Intent must be one of…". It helps, mostly. "Mostly" is the problem: a program that reads 990 out of 1,000 orders still loses ten customers a day.
+
+---
+
+## A schema
+
+Most model APIs, the laptop one included, let you pass a **schema** along with the prompt: which fields there are, their types, and for some fields the only allowed values. The model can then only produce tokens that fit. It can't write a fence, can't invent `order_drinks`, can't leave a field out.
+
+```mermaid
+flowchart LR
+  P["prompt + message"] --> M["model"]
+  S["schema:<br/>intent ∈ order, complaint,<br/>question, cancel<br/>items: product ∈ menu, qty: int"] --> M
+  M --> J["always valid JSON"]
+  J --> C["program"]
+```
+
+The schema in the lab is small:
+
+```json
+{
+  "intent": "order | complaint | question | cancel",
+  "items": [{ "product": "latte | espresso | iced tea | croissant | brownie", "qty": "integer" }]
+}
+```
+
+With the same vague prompt, readable answers went from 1 to **30**, and right ones from 0 to **29**. Nothing about the prompt changed. The schema did the work that "please return JSON" was hoping for.
+
+How it works under the hood: at every step, tokens that would break the schema get a probability of zero, so the model picks among what's allowed. That's why it's reliable: it isn't asking, it's taking options away.
+
+Two things a schema can't do:
+
+- **It can't make the answer true.** `intent: "cancel"` for *"a croissant and an espresso, oh, no croissant"* is perfectly valid and wrong. The vague prompt made that exact mistake.
+- **It can't check rules between fields.** "Items only for an order", "quantity above zero", "the order id exists": that's still your code's job, after parsing. Treat the parsed answer like a form a user filled in: validate it.
+
+---
+
+## Then the words matter
+
+With a schema, the prompt's job changes. It no longer has to beg for a format. It has to explain **what you mean**. The clear prompt in the lab says, in plain words:
+
+```text
+You read messages that customers send to a coffee shop.
+
+Return the intent of the message:
+- order: the customer wants something now or later
+- complaint: something went wrong with an earlier order
+- question: the customer wants to know something, even if a product is named
+- cancel: the customer no longer wants what they ordered
+
+For an order, also return the items, with the final quantity after any
+correction. For every other intent, return no items.
+```
+
+Every line is there because of a real case. "Even if a product is named" because *"What's in the brownie? I'm allergic to nuts"* names a product and isn't an order. "The final quantity after any correction" because of *"2 lattes, actually make that 3"*. Writing a good prompt is mostly this: **look at what went wrong, and write down the rule a new colleague would need.**
+
+The last step, **examples**, gives the model six short cases with their answers, the hard kinds in particular:
+
+```text
+"3 espressos. no wait, 2"           -> order, espresso 2
+"tea and a latte, but skip the tea" -> order, latte 1
+"what does a brownie cost?"         -> question, no items
+```
+
+Examples work because of [part 1](/blog/ai-how-llms-work): a model continues patterns. Showing the pattern is often clearer than describing it. With them, the lab got **30 of 30**.
+
+```mermaid
+flowchart TB
+  A["1. a schema"] --> B["2. say what you mean,<br/>rules from real mistakes"]
+  B --> C["3. a few examples<br/>of the hard cases"]
+  C --> D["4. check the result<br/>in code"]
+```
+
+---
+
+## The grader was wrong
+
+The first version of the checking program gave different numbers: 23, 26 and 27 instead of 29, 29 and 30.
+
+Looking at the "wrong" answers one by one, many weren't wrong. For *"One latte for me and one for my wife"*, the model returned `latte 1, latte 1`. The grader expected `latte 2` and called it a mistake. But for a shop it's the same order. The model was right and the **test** was too strict.
+
+That's a lesson I'll come back to in [part 5](/blog/ai-evals): when a score moves, read the cases. Half the time the fix belongs in the grader, the expected answer or the test set, not in the prompt. The fixed grader adds up the same product before comparing.
+
+It's also why the schema has `items` as a list, and the program, not the model, adds them up. Let the model read; let code count.
+
+---
+
+## When there's no schema
+
+Sometimes you can't use one: an old API, a tool that only returns text. Then:
+
+- **Ask for the smallest thing.** One word from a fixed list is easier than nested JSON.
+- **Parse leniently, validate strictly.** Strip fences and text around the JSON, then check every field as if a stranger typed it.
+- **Retry once with the error.** "Your answer wasn't valid: missing field `qty`. Answer again." usually works the second time. Don't retry forever.
+- **Keep the failures** and look at them every week. They tell you what to add to the prompt.
+
+---
+
+## Try it yourself
+
+Run `go run ./02-prompts`. Then add five messages of your own that you think will break the clear prompt: two orders in one message, a price question that sounds like an order ("is a latte 25k?"), a message in Indonesian. Add their expected answers to the test set first, and only then look at what the model says.
+
+---
+
+## Remember
+
+- A model returns **text**. Asking for JSON in words gets you JSON-looking text in a shape of the model's choosing.
+- A **schema** makes every answer readable. It doesn't make it right, so still **validate** it.
+- With a schema, the prompt's job is to **say what you mean**: rules from real mistakes, and a few **examples** of the hard cases.
+- **Check the grader** when the score looks wrong. Let code count.
+
+The model now reads orders well. But ask it about your shop's opening hours, and it'll make them up. [Part 3: answering from your own documents](/blog/ai-rag).

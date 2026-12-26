@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 550" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">One word at a time</title>
+<desc id="d">The sentence The cat sat on the, followed by a gap. Below it a bar chart of possible next words: mat 42 percent, sofa 21, floor 14, bed 9, roof 3. On the right a temperature dial from 0, always the most likely word, to 1, sometimes a less likely one.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="550" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">One word at a time</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">what a language model actually does</text>
+<rect x="40" y="110" width="560" height="70" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="66" y="154" font-size="26" font-weight="700" fill="#1f2937" text-anchor="start">The cat sat on the</text>
+<rect x="330" y="124" width="100" height="42" rx="6" fill="#e8dcc8" stroke="#1f2937" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="380" y="153" font-size="24" font-weight="700" fill="#6b7280" text-anchor="middle">?</text>
+<text x="150" y="244" font-size="19" font-weight="700" fill="#1f2937" text-anchor="end">mat</text>
+<rect x="170" y="220" width="378" height="34" rx="5" fill="#2a9d8f" stroke="#1f2937" stroke-width="1.5"/>
+<text x="558" y="244" font-size="16" font-weight="600" fill="#1f2937" text-anchor="start">42%</text>
+<text x="150" y="294" font-size="19" font-weight="700" fill="#1f2937" text-anchor="end">sofa</text>
+<rect x="170" y="270" width="189" height="34" rx="5" fill="#457b9d" stroke="#1f2937" stroke-width="1.5"/>
+<text x="369" y="294" font-size="16" font-weight="600" fill="#1f2937" text-anchor="start">21%</text>
+<text x="150" y="344" font-size="19" font-weight="700" fill="#1f2937" text-anchor="end">floor</text>
+<rect x="170" y="320" width="126" height="34" rx="5" fill="#457b9d" stroke="#1f2937" stroke-width="1.5"/>
+<text x="306" y="344" font-size="16" font-weight="600" fill="#1f2937" text-anchor="start">14%</text>
+<text x="150" y="394" font-size="19" font-weight="700" fill="#1f2937" text-anchor="end">bed</text>
+<rect x="170" y="370" width="81" height="34" rx="5" fill="#457b9d" stroke="#1f2937" stroke-width="1.5"/>
+<text x="261" y="394" font-size="16" font-weight="600" fill="#1f2937" text-anchor="start">9%</text>
+<text x="150" y="444" font-size="19" font-weight="700" fill="#1f2937" text-anchor="end">roof</text>
+<rect x="170" y="420" width="27" height="34" rx="5" fill="#6b7280" stroke="#1f2937" stroke-width="1.5"/>
+<text x="207" y="444" font-size="16" font-weight="600" fill="#1f2937" text-anchor="start">3%</text>
+<text x="330" y="486" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">made-up numbers: in reality every possible token gets a share</text>
+<rect x="640" y="110" width="320" height="360" rx="12" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="800" y="150" font-size="19" font-weight="700" fill="#1f2937" text-anchor="middle">temperature</text>
+<path d="M680 330 A120 120 0 0 1 920 330" fill="none" stroke="#e8dcc8" stroke-width="26"/>
+<path d="M680 330 A120 120 0 0 1 740 226" fill="none" stroke="#2a9d8f" stroke-width="26"/>
+<path d="M800 330 L742 236" stroke="#1f2937" stroke-width="5" stroke-linecap="round"/><circle cx="800" cy="330" r="12" fill="#1f2937"/>
+<text x="680" y="362" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">0</text>
+<text x="920" y="362" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">1</text>
+<text x="800" y="398" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">0: always “mat”</text>
+<text x="800" y="422" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">1: sometimes “sofa”,</text>
+<text x="800" y="444" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">once in a while “roof”</text>
+<text x="500" y="522" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">A model doesn’t look up the answer. It picks the next word, then the one after that.</text>
+</svg>

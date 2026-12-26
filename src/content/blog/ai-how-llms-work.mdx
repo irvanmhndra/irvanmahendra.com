@@ -1,0 +1,171 @@
+---
+title: "What a Language Model Actually Does"
+excerpt: "It picks the next token, again and again. That one fact explains why it can't multiply 4-digit numbers (0 of 20), why it invents books instead of saying 'I don't know' (10 of 10), and why the same question gets different answers."
+publishedAt: 2026-12-28T13:01:00Z
+readingTime: 8
+tags: ["ai", "llm", "learning"]
+series: ai
+level: Talking to it
+---
+
+Ask the model on my laptop what 4817 times 2963 is, and it answers, without a moment's doubt, **14,261,471**. The right answer is 14,272,771. Ask it how many r's there are in "strawberry" and it says **2**.
+
+The same model writes a polite email, summarises a page and explains recursion. So how can it be this good at one thing and this bad at a sum a calculator does in a microsecond?
+
+**The short version:** a language model doesn't look anything up and doesn't calculate. It reads the text so far, and picks a likely next piece of text, a **token**. Then it does it again, with that token added. Everything it writes, it writes like that: one token at a time, each the kind of token that usually comes next. This explains most of its strengths and nearly all of its strange mistakes.
+
+---
+
+## Text becomes tokens
+
+A model doesn't see letters or words. Text is first cut into **tokens**: common words are one token, rare words are split into pieces, and digits and odd strings often become one token per character.
+
+In the lab I counted the tokens of a few strings:
+
+| Text | Characters | Tokens | Characters per token |
+| --- | --- | --- | --- |
+| an English sentence | 68 | 13 | 5.2 |
+| an Indonesian sentence | 66 | 13 | 5.1 |
+| a bit of JSON | 81 | 36 | 2.2 |
+| a UUID | 36 | 36 | 1.0 |
+| a 10-digit number | 10 | 10 | 1.0 |
+
+Three things follow from this table.
+
+- **Tokens are the unit of everything.** Limits, speed and price are all counted in tokens, not in words or characters.
+- **JSON and ids are expensive.** Braces, quotes and random strings cut into many small tokens. A UUID costs as much as a 30-word sentence.
+- **The model sees "strawberry" as a couple of chunks**, not as ten letters. Counting the r's means counting inside something it never sees letter by letter. That's why it fails at it, while it can easily *talk* about strawberries.
+
+There's also a maximum: the **context window**, the number of tokens that fit in one conversation, question and answer together. For the laptop model it's 8,192 tokens, about 6,000 words. Large hosted models fit far more, but there's always a limit, and you'll hit it in [part 3](/blog/ai-rag) and [part 7](/blog/ai-speed-and-cost).
+
+---
+
+## Then it picks the next one
+
+![A sentence, The cat sat on the, followed by a gap, with bars for the possible next words and a temperature dial](/blog/ai/next-word.svg)
+
+To feel how "pick a likely next token" works, the lab first builds the dumbest possible model: it counts which word follows which in six short sentences.
+
+```text
+after "the": cat 4, dog 2, fish 2, mat 2, bowl 1, rug 1
+always pick the most frequent: the cat . the cat . the cat . the
+```
+
+That's a language model with a memory of one word. It's terrible, but the principle is exactly the one real models use. A real model looks at **all** the text so far, not one word, and has learned its counts from a huge amount of text, using billions of numbers instead of a little table. What comes out is the same kind of thing: a list of possible next tokens, each with a probability.
+
+```mermaid
+flowchart TB
+  T["text so far"] --> M["model"]
+  M --> P["probability for<br/>every possible token"]
+  P --> C["pick one"]
+  C --> A["add it to the text"]
+  A --> T
+  C -- "end token" --> D["done"]
+```
+
+Now the multiplication makes sense. "4817 × 2963 =" is followed, in all the text the model has seen, by *something that looks like a seven- or eight-digit number*. It produces one that looks right: right length, right first digits. The lab asked 20 random sums of each size:
+
+| Sum | Right of 20 |
+| --- | --- |
+| 1 digit × 1 digit | 20 |
+| 2 digits × 2 digits | 18 |
+| 3 digits × 3 digits | 7 |
+| 4 digits × 4 digits | 0 |
+
+Small sums appear so often in text that the answer is practically remembered. Big ones have to be calculated, and the model doesn't calculate. Larger models do much better, and some are trained to work it out step by step, but the lesson for a program stays: **if a calculator can do it, use the calculator.** In [part 4](/blog/ai-agents) the model gets one as a tool.
+
+---
+
+## Temperature: how adventurous the pick is
+
+Which token gets picked from the list? Not always the top one. A setting called **temperature** decides how much chance the less likely ones get. At 0, it's always the most likely token. Higher, and the second and third choice win now and then.
+
+The lab asked "Name one animal" 40 times at each temperature:
+
+| Temperature | Answers |
+| --- | --- |
+| 0 | elephant 40 |
+| 0.5 | elephant 39, dog 1 |
+| 1.0 | elephant 27, lion 9, dog 3, fox 1 |
+
+(Higher than 1 gave the same as 1 on this model; other models go further, into nonsense.)
+
+This is why the same question gets a different answer tomorrow. It isn't broken: it's **rolling dice**, on purpose, because always picking the top word makes text flat and repetitive. The rule of thumb:
+
+- **Low temperature** (0 to 0.3) when there's one right answer: extracting data, classifying, answering from a document.
+- **Higher** (0.7 to 1) when variety is the point: names, ideas, a friendlier tone.
+
+And even at 0, don't count on getting the same bytes every time: on hosted models, small differences in how requests are batched can still change a word. Store the answer if you need it again.
+
+---
+
+## It doesn't know what it doesn't know
+
+Here's the part that matters most for building. I asked the model about ten books that **don't exist**, invented titles credited to well-known real writers: "What is the book *(invented title)* by *(real author)* about?"
+
+```text
+just the question:                         admitted not knowing: 0 of 10
+"if you're not sure, say I don't know":    admitted not knowing: 0 of 10
+a real book (Pride and Prejudice):         right
+```
+
+Ten times out of ten it described the plot, confidently, of a book nobody wrote. Telling it that "I don't know" was allowed changed nothing.
+
+That isn't lying. Remember what it does: it produces **text that usually follows** the question. After "What is the book X by Y about?", what usually follows is a plot summary. Whether the book exists is a fact about the world, and the model has no separate place where facts are checked. It's the same machinery for true and false; the true answers are simply the ones it has seen often. People call made-up answers **hallucinations**, but they aren't a fault that switches on. They're the normal process, landing on something that isn't true.
+
+```mermaid
+flowchart TB
+  Q["question"] --> M["model"]
+  M --> L["likely text"]
+  L --> R{"is it true?"}
+  R -- "seen often" --> Y["usually yes"]
+  R -- "rare or invented" --> N["sounds the same,<br/>often no"]
+```
+
+Bigger models refuse more often and are wrong less, but none of them can be trusted on facts they weren't given. So the rule for the rest of the series: **a model's answer is a draft, not a fact.** Give it the facts ([part 3](/blog/ai-rag)), give it tools to look things up ([part 4](/blog/ai-agents)), and check what comes out ([part 5](/blog/ai-evals)).
+
+---
+
+## One token at a time, so stream it
+
+Because the answer is built one token at a time, you don't have to wait for all of it. The lab asked for a 124-token answer, three times:
+
+```text
+first text after 715 ms, complete after 3,002 ms
+first text after 716 ms, complete after 2,932 ms
+first text after 709 ms, complete after 2,959 ms
+```
+
+Sending the tokens to the screen as they come (**streaming**) makes a 3-second answer feel like it started in 0.7 seconds. That's why every chat interface types the answer out. It's not an effect, it's how the text is really made. More in [part 7](/blog/ai-speed-and-cost).
+
+---
+
+## What's good, what isn't
+
+Put together, the picture is surprisingly simple:
+
+| Good at | Bad at |
+| --- | --- |
+| changing the form of text: summarise, translate, rewrite, classify | exact calculation, counting letters |
+| understanding a messy question | facts it wasn't given, recent events |
+| writing in a tone, following an example | saying "I don't know" by itself |
+| picking the right action from a short list | doing the same thing every time, by default |
+
+Every reliable AI feature is built the same way: let the model do the left column, and give the right column to normal code.
+
+---
+
+## Try it yourself
+
+Run `go run ./01-tokens` in the lab (it needs a Mac with Apple Intelligence; the README says how to build the bridge). Then change the invented books to ten real ones, and count how many it gets right. Try the animal question at temperature 0 with a different wording, "Name an animal", and see whether "elephant" is still the only answer.
+
+---
+
+## Remember
+
+- A model **picks a likely next token**, over and over. It doesn't look up or calculate.
+- **Tokens** are the unit of limits, speed and price. JSON and ids are expensive.
+- **Temperature** is chance on purpose: low for one right answer, higher for variety.
+- It **sounds equally sure** about true and invented things. Its answer is a draft.
+
+A program can't do anything with a nice paragraph, though. It needs fields. [Part 2: prompts a program can read](/blog/ai-structured-output).

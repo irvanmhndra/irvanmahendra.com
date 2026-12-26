@@ -1,0 +1,194 @@
+---
+title: "Speed and Cost: Where the Seconds and the Money Go"
+excerpt: "Each token of the answer took 21 ms, each token of the question 1 ms. A chat that sends its whole history sent 37,929 tokens in 30 turns; keeping the last six exchanges, 13,551. A cache answered 270 of 300 questions, and showed why Saturday and Sunday are a trap."
+publishedAt: 2026-12-28T13:07:00Z
+readingTime: 9
+tags: ["ai", "llm", "performance", "learning"]
+series: ai
+level: Trusting it
+---
+
+The chat box works. It answers from the articles, it uses tools, it refuses the sneaky emails. Then two complaints come in on the same day. Customers say it's slow: some answers take eight seconds. And the bill for the model is bigger than the bill for the servers.
+
+Both have the same cause, and it's the unit from [part 1](/blog/ai-how-llms-work): **tokens**. Time and money are spent per token, and not all tokens cost the same.
+
+**The short version:** tokens **out** are slow and expensive, tokens **in** are fast and cheap, but there are usually many more of them. So: keep answers short, stream them, don't resend what you don't need (old history, too many documents), and don't ask the model what you already asked. Pick the smallest model that passes your [eval](/blog/ai-evals), and measure tokens per request like you measure response times.
+
+---
+
+## Output is the slow part
+
+The lab asked for answers of different lengths, three times each (median):
+
+| Asked for | Tokens out | First text after | Complete after |
+| --- | --- | --- | --- |
+| about 10 words | 11 | 468 ms | 500 ms |
+| about 50 words | 40 | 756 ms | 1,054 ms |
+| about 150 words | 151 | 762 ms | 3,813 ms |
+| about 300 words | 313 | 789 ms | 7,433 ms |
+
+Then the same short question with more and more text in front of it:
+
+| Tokens in | Complete after |
+| --- | --- |
+| 7 | 367 ms |
+| 972 | 972 ms |
+| 1,937 | 1,705 ms |
+| 3,867 | 4,141 ms |
+
+Per token, that's about **21 ms for each token out** and **1 ms for each token in**. The reason is how the answer is made: the question can be read all at once, in parallel, but the answer is written one token at a time, each waiting for the one before.
+
+```mermaid
+flowchart TB
+  subgraph in["reading the question"]
+    A["all tokens<br/>at once"]
+  end
+  subgraph out["writing the answer"]
+    B["token 1"] --> C["token 2"] --> D["token 3"] --> E["…"]
+  end
+  in --> out
+```
+
+A hosted model on big hardware is many times faster than one on a laptop, but the shape is the same, and you can see it in every price list: tokens out typically cost about **four to five times** as much as tokens in.
+
+What it means in practice:
+
+- **Ask for short answers.** "In two or three sentences" is a speed setting. Set a maximum number of output tokens too, as a hard limit.
+- **Stream.** The first text came after about 0.8 s even for the long answer. Showing it as it comes makes 7 seconds feel like 1.
+- **Don't make the model write what code can.** A list of 20 orders in a table is rendered by your page, not written token by token by the model.
+
+---
+
+## What a conversation costs
+
+A chat model remembers nothing between requests. To keep a conversation going, the app sends the **whole history** every time. The lab had a 30-turn conversation with the shop assistant and counted the tokens sent per turn:
+
+| Turn | Send everything | Send the last 6 exchanges |
+| --- | --- | --- |
+| 1 | 13 | 13 |
+| 10 | 794 | 599 |
+| 20 | 1,663 | 534 |
+| 30 | 2,499 | 349 |
+| **total, 30 turns** | **37,929** | **13,551** |
+
+Sending everything grows every turn, so the total grows with the square of the length: turn 30 alone sends three times as much as turn 10. On the laptop model, with room for 8,192 tokens, this conversation would hit the wall at around turn 100. On a big model it wouldn't hit the wall, it would just get slower and more expensive with every message.
+
+Keeping the last six exchanges cut the total to about a third. Other ways to do it:
+
+- **Summarise the old part**: replace turns 1 to 20 with a short summary the model writes once.
+- **Keep facts, not words**: the order number and the customer's name, in a small structured note, instead of every message about them.
+- **Start fresh** when the topic changes.
+
+The risk is forgetting something that matters ("as I said at the start, I'm allergic to nuts"). That's what the eval is for: add long conversations to it.
+
+---
+
+## Turning tokens into money
+
+Prices change every few months, so here's the calculation with **example prices**, roughly what a big and a small model of one provider cost per million tokens in December 2026:
+
+| | Per million in | Per million out |
+| --- | --- | --- |
+| a large model | $4 | $20 |
+| a small model | $0.10 | $0.50 |
+
+One 30-turn conversation, with answers of about 60 tokens (1,800 tokens out):
+
+| | Large model | Small model |
+| --- | --- | --- |
+| send everything (37,929 in) | $0.152 + $0.036 = **$0.19** | $0.0047 |
+| last 6 exchanges (13,551 in) | $0.054 + $0.036 = **$0.09** | $0.0023 |
+
+Times 10,000 conversations a day: **$1,880 against about $900** a day on the large model, and **$47 against $23** on the small one.
+
+Two things stand out. Trimming history halves the bill. And the choice of **model** is a factor of 40. That's why the most important cost decision is: **what's the smallest model that passes the eval?** Often the answer is "a small one for most requests, a large one for the hard ones", picked by a rule or by a small model deciding which kind of question it is.
+
+Two more discounts most providers offer, which I didn't measure in the lab:
+
+- **Prompt caching.** If the beginning of a request is the same as one a few minutes ago (the instructions, the same articles), many providers charge a fraction for that part, often around a tenth. It only works on the **beginning**: put the parts that never change first and the question last.
+- **Batch.** Work that can wait (summarising yesterday's reviews, tagging old tickets) can often be sent as a batch, answered within hours, at about half the price.
+
+---
+
+## Don't ask twice
+
+Many guests ask the same few questions. The lab made 300 questions from 34 base questions, the way real traffic looks (a few asked very often), each dressed differently: lowercase, ALL CAPS, without the question mark, with "hi," in front or "thanks!" after. Then it put a cache in front of the model:
+
+| Cache key | Answered from the cache | Wrong answers |
+| --- | --- | --- |
+| the exact text | 184 of 300 | 0 |
+| the text cleaned up (lowercase, no "hi"/"thanks", no punctuation) | 270 of 300 | 0 |
+| similar meaning, similarity ≥ 0.95 | 235 of 300 | 0 |
+| similar meaning, ≥ 0.85 | 267 of 300 | 0 |
+
+Every hit is an answer without calling the model at all: no waiting, no tokens. And plain cleaning beat the clever version: a similarity cache (embed the question, reuse the answer of a close enough earlier one) found fewer hits than lowercasing and stripping punctuation.
+
+It's also dangerous, and the lab shows why. It measured how similar a few pairs are:
+
+| Pair | Similarity | Same answer? |
+| --- | --- | --- |
+| "Do you open at 8 on Saturday?" / "…on Sunday?" | **0.987** | no |
+| "Can I pay with a card?" / "…with a cheque?" | 0.898 | no |
+| "Are you hiring?" / "ARE YOU HIRING? thanks!" | 0.842 | yes |
+| "Can I pay with a card?" / "…by bank transfer?" | 0.684 | no |
+
+Saturday and Sunday are *closer* than a question and its own shouted version. Any similarity limit low enough to catch the shout will give Saturday's answer to someone asking about Sunday. In this run it never happened, only because the Sunday question didn't come up after the Saturday one. With real traffic it would.
+
+So: **cache on cleaned-up text**, and keep similarity caching for answers where a near miss doesn't matter. And put the version of your articles and prompt in the key, so a change to the opening hours empties the cache.
+
+---
+
+## The rest of production
+
+The usual rules for calling a slow, shared service, with a few twists:
+
+- **Timeouts and retries** with backoff and jitter. Providers return "too many requests" and "overloaded" under load; retry those, not "invalid request".
+- **A fallback**: another model or another provider when the first is down, or a plain "the assistant is unavailable, here are the help articles".
+- **Limits per customer**: tokens per minute and per day, so one tenant's script can't spend the month's budget.
+- **Log tokens in and out per request**, per feature and per tenant. Without that, the bill is a surprise. With it, you know which feature costs what.
+- **Check after a model update.** A new version can write longer answers, which means slower and more expensive, with the same prompt.
+
+```mermaid
+flowchart TB
+  Q["question"] --> C{"cache?"}
+  C -- hit --> A["answer"]
+  C -- miss --> L{"within the<br/>tenant's limit?"}
+  L -- no --> X["polite refusal"]
+  L -- yes --> R["router: small<br/>or large model"]
+  R --> M["model, streamed,<br/>max tokens, timeout"]
+  M -- "fails" --> F["retry, then<br/>fallback"]
+  M --> G["log tokens,<br/>store in cache"]
+  G --> A
+```
+
+---
+
+## Try it yourself
+
+Run `go run ./07-production`. Then change the history limit from 6 exchanges to 3 and to 12, and look at the total. Add a question to the conversation at turn 25 that depends on turn 2 ("what was the first thing I asked?"), and see which limits still answer it.
+
+---
+
+## Remember
+
+- **Tokens out** are slow (21 ms each here) and expensive. Keep answers short and stream them.
+- **Tokens in** are cheap one by one, but **history and documents** add up. Trim, summarise, start fresh.
+- The **model choice** is the biggest cost lever: the smallest model that passes the eval.
+- **Cache** on cleaned-up text. Similar meaning isn't the same question: Saturday isn't Sunday.
+- Log **tokens per request**, set limits per tenant, and have a fallback.
+
+---
+
+## Looking back
+
+Seven parts, one idea: a language model is a part that **guesses well**. Everything that makes a feature reliable is around it, and it's ordinary engineering:
+
+1. It [picks likely tokens](/blog/ai-how-llms-work), so its answers are drafts, not facts.
+2. A [schema](/blog/ai-structured-output) makes its answers readable. Validation makes them safe to use.
+3. [Search](/blog/ai-rag) gives it your facts, and the right to say "I don't know".
+4. [Tools](/blog/ai-agents) let it look things up and act, with the rules in the code.
+5. [Evals](/blog/ai-evals) tell you whether a change helped, if the grader is right.
+6. [Injection](/blog/ai-prompt-injection) can't be prevented by words, only made harmless by code.
+7. And every token costs time and money, so [send fewer](/blog/ai-speed-and-cost).
+
+Back to [the start of the series](/blog/ai-roadmap).

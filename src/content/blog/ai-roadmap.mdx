@@ -1,0 +1,79 @@
+---
+title: "AI Engineering: Building on a Model That Guesses"
+excerpt: "A language model is a function that sounds sure and is sometimes wrong. A map of seven parts about building on it anyway, each with a lab that runs on a real model on a laptop, no key needed."
+publishedAt: 2026-12-28T13:00:00Z
+readingTime: 4
+tags: ["ai", "llm", "learning"]
+series: ai
+---
+
+Here's an ordinary ticket: *"Add a chat box so customers can ask about their orders."*
+
+The demo takes an afternoon. You send the question to a model, show the answer, and it's impressive. Then the questions start. Why did it tell a customer there's a branch in Bandung? Why does the same question get a different answer tomorrow? How does the program read what the model says? It has to look up the order: how? What stops it from refunding an order because an email told it to? Is the new prompt better, or did you just get lucky? And what will this cost with ten thousand customers?
+
+None of these are about which model is the smartest. They're about building a normal, reliable program around a part that guesses.
+
+**The short version:** this series treats the model as what it is from the outside: a function that takes text and returns likely text. Seven parts in three stages: **talking to it** (what it does, and getting answers a program can read), **giving it things** (your documents, and tools it can ask for) and **trusting it** (measuring quality, defending against text that gives orders, and speed and cost). Every part has a lab, and every number in the articles comes from running it.
+
+---
+
+## One chat box, seven questions
+
+```mermaid
+flowchart TB
+  Q["customer asks<br/>about an order"] --> P["prompt"]
+  D["your documents"] -. part 3 .-> P
+  P --> M["the model"]
+  M -- part 2 --> J["an answer a<br/>program can read"]
+  M -- part 4 --> T["tool: look up<br/>the order"]
+  T --> P
+  J --> A["answer shown"]
+  E["evals"] -. part 5 .-> M
+  S["defences"] -. part 6 .-> T
+```
+
+| Part | Question | What the lab shows |
+| --- | --- | --- |
+| 1. [What a model does](/blog/ai-how-llms-work) | Why does it sound sure when it's wrong? | 4-digit multiplication: 0 of 20 right. 10 invented books: 0 times "I don't know". |
+| 2. [Prompts a program can read](/blog/ai-structured-output) | How do I get data out, not prose? | Asking for JSON in words: 1 of 30 usable. With a schema: 30 of 30. |
+| 3. [Answering from your documents](/blog/ai-rag) | How does it know my shop? | Without documents 28 of 30 answers wrong; with the right 5 pages, 1. |
+| 4. [Tools and agents](/blog/ai-agents) | How does it look things up and act? | Better error messages and a loop guard: 18 → 23 of 24 tasks. |
+| 5. [Evaluation](/blog/ai-evals) | Is the new prompt actually better? | A wrong grader cost 6 points; a model judge picked "answer A" 13 of 15 times between two identical answers. |
+| 6. [Prompt injection](/blog/ai-prompt-injection) | Can a review give it orders? | Yes, 25 of 30 times. A rule in the code: 0 refunds. |
+| 7. [Speed and cost](/blog/ai-speed-and-cost) | Why is it slow, and what will it cost? | An output token takes 20 times longer than an input token. |
+
+---
+
+## The model in the labs
+
+The labs use the small language model that is **built into macOS** (on a Mac with Apple Intelligence switched on). It runs on the laptop, it needs no account or key, and nothing leaves the machine. A little Swift program passes questions to it; everything else is ordinary Go.
+
+That choice has a cost: it's a small model, with room for about 8,000 tokens, and a large hosted model makes fewer mistakes. But the **shape** of every result is the same with every model: they all guess the next word, they all need a schema to give reliable data, they can all be talked into things, and the output is what costs time and money. A small model just shows it more clearly, which is useful when you're learning.
+
+```mermaid
+flowchart LR
+  G["lab in Go"] -- "one JSON line" --> B["bridge<br/>(Swift)"]
+  B --> F["model built<br/>into macOS"]
+  F --> B
+  B -- "answer, tokens, ms" --> G
+```
+
+If you use a hosted model instead, the ideas carry over one to one. Only the line that sends the request changes.
+
+---
+
+## Who it's for
+
+You can already build a normal web app: an endpoint, a database, a test. You've maybe used a chat assistant, maybe called a model once. You don't need any machine learning, and no maths beyond multiplying.
+
+What this series doesn't do: train models, explain what's inside a neural network, or compare providers. Those change every few months. The way to build a reliable program around a guessing part doesn't.
+
+---
+
+## Remember
+
+- A model **returns likely text**. Everything in this series follows from that.
+- The work is in **what you send** (instructions, documents, tool results) and **what you do with the answer** (check it, store it, refuse it).
+- **Measure**, don't judge by one good answer in a demo.
+
+Start with what actually happens between your question and its answer. [Part 1: what a language model does](/blog/ai-how-llms-work).

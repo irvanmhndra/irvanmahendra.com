@@ -41,6 +41,11 @@ export const SERIES = {
     description:
       'The everyday work between the browser and the database: designing an API, logging people in, keeping tenants apart, surviving concurrency, caching, background jobs, testing and performance. Every part has a small program that breaks first and then works.',
   },
+  ai: {
+    title: 'AI Engineering',
+    description:
+      'Building software on top of a language model: what it really does, prompts that a program can read, answering from your own documents, tools and agents, measuring quality, prompt injection, and speed and cost. Every number comes from a real model running on a laptop.',
+  },
 } as const
 
 export type SeriesKey = keyof typeof SERIES

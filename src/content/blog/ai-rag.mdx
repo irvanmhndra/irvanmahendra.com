@@ -1,0 +1,253 @@
+---
+title: "Answering From Your Own Documents (RAG)"
+excerpt: "Asked about a shop it has never seen, a model gets 28 of 30 questions wrong and invents a branch in Bandung. Give it the right five help articles and it gets 1 wrong. The hard part isn't the model, it's finding those five articles."
+publishedAt: 2026-12-28T13:03:00Z
+readingTime: 8
+tags: ["ai", "llm", "rag", "search", "learning"]
+series: ai
+level: Giving it things
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+The coffee shop from [part 2](/blog/ai-structured-output) wants its chat box to answer questions too. *"What time can I come in on a Saturday morning?"* The model on my laptop answers: **"We're open from 8:00 AM on Saturdays."** The shop opens at 8:40. *"Is there a branch in Bandung?"* **"Yes, there is a branch in Bandung."** There isn't.
+
+Of course it doesn't know. It has never seen this shop. And as [part 1](/blog/ai-how-llms-work) showed, a model that doesn't know still writes an answer that sounds right.
+
+**The short version:** you can't teach a model your facts by asking, but you can **put them in the prompt**. Find the few pieces of your own text that answer the question, paste them in, and tell the model to answer only from them. That's **RAG**, retrieval-augmented generation: search first, then write. The model part is easy. The search part decides whether it works.
+
+---
+
+## The setup
+
+The lab has 36 help articles for an invented shop: opening hours, delivery area, refunds, the wifi, the loyalty points, the lost-and-found. And 38 questions written the way guests write, *not* with the words of the articles:
+
+- *"It's pouring outside, how long until my food is here?"* (the article says "when it rains heavily, it can take up to 70 minutes")
+- *"I live 9 km away, will you bring it to me?"* (the article says couriers go up to 6 kilometres)
+- 8 questions the articles **don't** answer: a branch in Bandung, bitcoin, live music on Fridays…
+
+A question counts as right when the answer contains the fact from the article. For the 8 without an article, the right answer is "I don't know".
+
+![Left, a person answers from memory and invents a branch in Bandung. Right, the same person has two pages on the desk and says the articles don't mention Bandung](/blog/ai/open-book.svg)
+
+---
+
+## The whole idea in four steps
+
+```mermaid
+flowchart TB
+  Q["question"] --> S["1. search your<br/>documents"]
+  S --> K["2. take the best<br/>few"]
+  K --> P["3. prompt: these articles +<br/>the question + answer only<br/>from them, else I don't know"]
+  P --> M["4. model"]
+  M --> A["answer"]
+```
+
+The prompt for step 3 is short:
+
+```text
+Answer the guest's question using only the help articles below.
+If they don't contain the answer, say "I don't know".
+
+Articles:
+<the 3 or 5 articles the search found>
+```
+
+And here's what that does, with 30 questions that have an article and 8 that don't:
+
+| What the model got | Right | "I don't know" | Wrong | Honest on the 8 | Tokens per question |
+| --- | --- | --- | --- | --- | --- |
+| nothing, just the question | 2 | 0 | 28 | 0 of 8 | 16 |
+| the 3 articles found by search | 14 | 13 | 3 | 7 of 8 | 156 |
+| the 5 articles found by search | 16 | 13 | 1 | 7 of 8 | 233 |
+| all 36 articles | 21 | 5 | 4 | 8 of 8 | 1,425 |
+
+Look at the "wrong" column first: from 28 to 1. The model with articles still often doesn't know, but now it **says so**, instead of inventing. For a shop, "I don't know, please ask the staff" is a fine answer. "Yes, there's a branch in Bandung" isn't.
+
+And look at the last row: giving it everything got the most right, but cost 6 times the tokens of five articles, was three times slower (1.4 s against 0.5 s), and got *more* wrong. With 36 short articles it fits. With 3,000 real ones it doesn't fit in any context window, and even when it fits, a model buried in text misses things. So you need the search.
+
+---
+
+## Searching by words
+
+The obvious search counts shared words: the more words an article has in common with the question, the higher it ranks (with rare words counting more than common ones, the way every search engine does).
+
+It found the right article **first** for 7 of 30 questions, and in the top 5 for 13. The problem is the guests' words. *"How do I get online?"* shares no word with the article that says "The code is printed at the bottom of the receipt". *"Where do I leave my scooter?"* doesn't say "motorbikes" or "parking".
+
+---
+
+## Searching by meaning: embeddings
+
+An **embedding** turns a piece of text into a list of numbers, a vector, such that texts with a similar meaning get similar vectors. "How do I get online?" and "Internet access… the code is printed on the receipt" should end up close together, even with no shared word.
+
+How close? You compare two vectors with the **cosine similarity**: 1 when they point the same way, 0 when they have nothing to do with each other.
+
+<CodeTabs>
+
+```go
+func cosine(a, b []float64) float64 {
+	var dot, na, nb float64
+	for i := range a {
+		dot += a[i] * b[i]
+		na += a[i] * a[i]
+		nb += b[i] * b[i]
+	}
+	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+}
+
+type Doc struct {
+	Title  string
+	Vector []float64
+}
+
+func topK(question []float64, docs []Doc, k int) []Doc {
+	sorted := append([]Doc(nil), docs...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return cosine(question, sorted[i].Vector) > cosine(question, sorted[j].Vector)
+	})
+	return sorted[:min(k, len(sorted))]
+}
+```
+
+```ts
+function cosine(a: number[], b: number[]): number {
+  let dot = 0, na = 0, nb = 0
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i]
+    na += a[i] * a[i]
+    nb += b[i] * b[i]
+  }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb))
+}
+
+type Doc = { title: string; vector: number[] }
+
+function topK(question: number[], docs: Doc[], k: number): Doc[] {
+  return [...docs]
+    .sort((x, y) => cosine(question, y.vector) - cosine(question, x.vector))
+    .slice(0, k)
+}
+```
+
+```rust
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let nb = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+    dot / (na * nb)
+}
+
+struct Doc {
+    title: &'static str,
+    vector: Vec<f64>,
+}
+
+fn top_k<'a>(question: &[f64], docs: &'a [Doc], k: usize) -> Vec<&'a Doc> {
+    let mut sorted: Vec<&Doc> = docs.iter().collect();
+    sorted.sort_by(|x, y| {
+        cosine(question, &y.vector).total_cmp(&cosine(question, &x.vector))
+    });
+    sorted.truncate(k);
+    sorted
+}
+```
+
+```ruby
+def cosine(a, b)
+  dot = a.zip(b).sum { |x, y| x * y }
+  dot / (Math.sqrt(a.sum { |x| x * x }) * Math.sqrt(b.sum { |x| x * x }))
+end
+
+Doc = Struct.new(:title, :vector)
+
+def top_k(question, docs, k)
+  docs.max_by(k) { |d| cosine(question, d.vector) }
+end
+```
+
+</CodeTabs>
+
+That's the whole search: embed every article once and store the vectors; for every question, embed it and take the closest few. With 36 articles a loop is fine. With millions you use a database that keeps an index for this (Postgres with pgvector, or a dedicated vector store), but it does the same thing, only approximately and faster.
+
+The quality depends completely on the embedding model, and the lab shows that nicely. macOS has two built in. The first one averages the vectors of the words; the second one is made for whole sentences. Compared with *"The cat sleeps on the sofa"*:
+
+| Other sentence | Average of words | Sentence model |
+| --- | --- | --- |
+| A kitten naps on the couch | 0.929 | 0.663 |
+| The dog runs in the park | 0.932 | 0.302 |
+| Interest rates rose again | 0.700 | 0.157 |
+
+The word-average thinks a dog in a park is *closer* to a sleeping cat than a napping kitten is. Everything looks similar to everything. The sentence model separates them clearly. Real embedding models from the big providers are much better still, but this is the thing to test before trusting any of them.
+
+---
+
+## What actually worked
+
+Here's how often the right article was found, for the 30 questions:
+
+| Search | First | In top 3 | In top 5 |
+| --- | --- | --- | --- |
+| words | 7 | 11 | 13 |
+| average of words | 4 | 12 | 14 |
+| sentence model | 6 | 11 | 13 |
+| words + sentence model | 10 | 13 | 16 |
+| invented questions | 10 | 16 | 19 |
+| words + invented questions | 11 | 17 | 21 |
+
+Two tricks did the most.
+
+**Combine two searches.** Words and meaning make different mistakes: words find "refund" exactly, meaning finds "money back". Ranking by both (an article's score is the sum of `1 / (60 + its place)` in each list, called *reciprocal rank fusion*) beat each of them alone. Real systems almost always do this; it's called **hybrid search**.
+
+**Index questions, not articles.** A question looks like a question, not like an article. So when an article is added, the lab asks the model: *"Write 8 short questions a guest could ask that this article answers, in everyday words."* Those questions are embedded and stored, each pointing to its article. A guest's question is then compared with other questions, and *"How do I get online?"* can find an invented one like *"How do I use the wifi?"*. That's what took the top 5 from 16 to 21.
+
+```mermaid
+flowchart TB
+  subgraph once["once, when an article is added"]
+    A["article"] --> G["model writes 8<br/>guest questions"]
+    G --> E1["embed each"]
+    E1 --> DB[("store: vector → article")]
+  end
+  subgraph every["for every guest question"]
+    Q["question"] --> E2["embed"] --> DB
+    Q --> W["word search"]
+    DB --> F["combine both rankings"]
+    W --> F
+    F --> K["top 5 articles"]
+  end
+```
+
+That's still 9 of 30 questions without the right article in the top 5. Search is never done. The ones it missed were the guests' most roundabout questions (*"My phone battery is empty, where can I sit?"* for the article about power sockets).
+
+---
+
+## Things that went wrong
+
+**The model's safety filter.** Two articles, about gift cards and about coffee beans, got no invented questions: the model refused with "may contain unsafe content". And a few answers were refused the same way, for *"When do I get my money back on my credit card?"* and *"May I sit with my notebook at noon?"*. Nothing unsafe, a filter being nervous. Larger hosted models do this less, but every model has one, and the program must handle a refusal like any other error: retry differently, or answer "I don't know".
+
+**An answer to the neighbouring question.** The one wrong answer with five articles: *"I changed my mind 10 minutes after ordering, what does it cost me?"* The model answered that an order can be cancelled for free until the kitchen starts, 3 minutes after ordering. True, and in the article, but the guest asked about minute 10, and the article's next sentence (half the price) was the answer. And for *"Can I pay with bitcoin?"* it said *"No, cheques are not accepted."* The search brought the payment article, and the model answered from what was closest. When you read failures, look for this: the right text was there, and the model answered a slightly different question.
+
+**A rough grader.** "Contains the expected word" is a quick check, and it's wrong now and then in both directions. For a real system you need a better one: that's [part 5](/blog/ai-evals).
+
+---
+
+## Why not train it on your documents?
+
+You can **fine-tune** a model on your own text, and it'll pick up your tone and your terms. But it won't reliably learn your *facts*: it'll mix them with everything else it knows and still invent. And every change in the opening hours would mean training again. RAG changes a row in a table. Use fine-tuning for style and format, and RAG for facts.
+
+---
+
+## Try it yourself
+
+Run `go run ./03-rag`. Then look at the 9 questions that weren't found and write, for one of them, the guest question you'd add by hand to that article's list. Does it get found now? Try the answer step with 1 article instead of 3 or 5, and see what happens to "wrong" and to "I don't know".
+
+---
+
+## Remember
+
+- A model **doesn't know your facts**. Put them in the prompt, and allow **"I don't know"**.
+- RAG is **search, then write**. The search decides how good it is.
+- **Embeddings** compare meaning; test the embedding model on your own text.
+- **Combine** word search and meaning, and **index guest-style questions**.
+- Handle **refusals**, and read failures for **answers to the neighbouring question**.
+
+So far the model reads and writes. To check an order, it must look it up, and sometimes act. [Part 4: tools and agents](/blog/ai-agents).

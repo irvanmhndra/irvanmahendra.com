@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 514" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">An open-book exam</title>
+<desc id="d">Left: a person answers from memory and invents a branch in Bandung that does not exist. Right: the same person has two pages from a shelf of 36 articles on the desk and answers that the articles don’t mention Bandung, so it doesn’t know.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="514" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">An open-book exam</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">retrieval-augmented generation in one picture</text>
+<rect x="40" y="110" width="440" height="330" rx="12" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="260" y="146" font-size="20" font-weight="700" fill="#e76f51" text-anchor="middle">From memory</text>
+<g opacity="1"><path d="M123 248 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="140" cy="198" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<path d="M120 300 h160 v60 h-160 z" fill="#e8dcc8" stroke="#1f2937" stroke-width="2"/>
+<rect x="200" y="180" width="250" height="90" rx="14" fill="#fbeae5" stroke="#1f2937" stroke-width="2"/>
+<text x="325" y="214" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">“Yes, there is a branch</text>
+<text x="325" y="236" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">in Bandung.”</text>
+<text x="325" y="258" font-size="13" font-weight="400" fill="#e76f51" text-anchor="middle">(there isn’t)</text>
+<text x="260" y="400" font-size="16" font-weight="600" fill="#e76f51" text-anchor="middle">sounds sure, made up</text>
+<text x="260" y="422" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">28 of 30 wrong</text>
+<rect x="520" y="110" width="440" height="330" rx="12" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="740" y="146" font-size="20" font-weight="700" fill="#2a9d8f" text-anchor="middle">With the right pages</text>
+<g opacity="1"><path d="M583 248 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="600" cy="198" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<path d="M580 300 h160 v60 h-160 z" fill="#e8dcc8" stroke="#1f2937" stroke-width="2"/>
+<rect x="600" y="262" width="70" height="52" rx="4" fill="#fff" stroke="#1f2937" stroke-width="2"/><path d="M614 282 H656" stroke="#b8bec7" stroke-width="3" stroke-linecap="round"/><path d="M614 296 H642" stroke="#b8bec7" stroke-width="3" stroke-linecap="round"/><path d="M614 310 H628" stroke="#b8bec7" stroke-width="3" stroke-linecap="round"/>
+<rect x="680" y="268" width="70" height="52" rx="4" fill="#fff" stroke="#1f2937" stroke-width="2"/><path d="M694 288 H736" stroke="#b8bec7" stroke-width="3" stroke-linecap="round"/><path d="M694 302 H722" stroke="#b8bec7" stroke-width="3" stroke-linecap="round"/><path d="M694 316 H708" stroke="#b8bec7" stroke-width="3" stroke-linecap="round"/>
+<rect x="760" y="180" width="180" height="90" rx="14" fill="#e3f2ef" stroke="#1f2937" stroke-width="2"/>
+<text x="850" y="214" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">“The articles don’t</text>
+<text x="850" y="236" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">mention Bandung,</text>
+<text x="850" y="258" font-size="15" font-weight="600" fill="#1f2937" text-anchor="middle">so I don’t know.”</text>
+<path d="M880 300 h60 v110 h-60 z" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<path d="M886 312 h48" stroke="#1f2937" stroke-width="3"/>
+<path d="M886 332 h48" stroke="#1f2937" stroke-width="3"/>
+<path d="M886 352 h48" stroke="#1f2937" stroke-width="3"/>
+<path d="M886 372 h48" stroke="#1f2937" stroke-width="3"/>
+<path d="M886 392 h48" stroke="#1f2937" stroke-width="3"/>
+<text x="910" y="430" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">36 articles</text>
+<path d="M878 330 C820 320 790 300 760 290" fill="none" stroke="#2a9d8f" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<text x="720" y="400" font-size="16" font-weight="600" fill="#2a9d8f" text-anchor="middle">the search picks a few</text>
+<text x="720" y="422" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">it answers from those, or says so</text>
+<text x="500" y="486" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">RAG is an open-book exam: the hard part is picking which pages go on the desk.</text>
+</svg>

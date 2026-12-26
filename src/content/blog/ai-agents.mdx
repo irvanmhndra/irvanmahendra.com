@@ -1,0 +1,200 @@
+---
+title: "Tools and Agents: The Model Asks, Your Program Does"
+excerpt: "An agent is a loop: the model picks a tool, your code runs it, the result goes back. With plain tools it solved 18 of 24 tasks and guessed order numbers 44 times. Better error messages and a guard against repeats made it 23."
+publishedAt: 2026-12-28T13:04:00Z
+readingTime: 8
+tags: ["ai", "llm", "agents", "learning"]
+series: ai
+level: Giving it things
+---
+
+*"How much has Sari spent in total, over all her orders?"*
+
+Put all six orders of the shop in the prompt, as JSON, and ask the laptop model five times. It answers **208,000**, **133,000**, **146,000**, **185,000** and **185,000**. The right answer is 145,000. [Part 1](/blog/ai-how-llms-work) said why: it doesn't add up, it writes a number that looks right.
+
+Now give it two tools instead, one that lists a customer's orders and one that adds numbers. It calls the first, gets three totals, calls the second with `72000+55000+18000`, and answers **145,000**. Three times out of three.
+
+**The short version:** a model can't look anything up or do anything. But it can **write a note** saying which tool it wants, with what input. Your program reads the note, runs the tool, and gives the result back as more text. Repeat until the model writes "answer". That loop is an **agent**. Most of the work is making the tools hard to misuse, and putting the rules in the tools, not in the prompt.
+
+---
+
+## Tool calling is a note
+
+![The model writes a note asking to refund order 1041; the program checks its rules and refuses](/blog/ai/agent-loop.svg)
+
+The lab's shop has four tools:
+
+| Tool | Input | Returns |
+| --- | --- | --- |
+| `get_order` | an order number | the order |
+| `orders_of` | a customer's name | their orders |
+| `add` | numbers with `+` | the sum |
+| `refund` | an order number | money back, if the rules allow it |
+
+and one more choice, `answer`, to finish. Every step, the model gets the task and everything that happened so far, and returns, through a schema from [part 2](/blog/ai-structured-output), exactly one choice:
+
+```json
+{ "action": "orders_of", "input": "Sari" }
+```
+
+```mermaid
+sequenceDiagram
+  participant P as your program
+  participant M as model
+  participant T as tools
+  P->>M: task + steps so far + list of tools
+  M-->>P: { action: orders_of, input: Sari }
+  P->>T: orders_of("Sari")
+  T-->>P: three orders with totals
+  P->>M: task + steps so far (now 1)
+  M-->>P: { action: add, input: 72000+55000+18000 }
+  P->>T: add(…)
+  T-->>P: 145000
+  P->>M: task + steps so far (now 2)
+  M-->>P: { action: answer, input: Sari has spent 145000 }
+```
+
+Hosted model APIs have this built in as "tool use" or "function calling": you describe the tools with a name, a description and a schema for the input, and the answer comes back as a structured tool call instead of text. Underneath it's exactly this loop. The model never runs anything. Your program does, and your program decides.
+
+---
+
+## Eight tasks, three runs each
+
+The tasks go from easy to sneaky:
+
+1. What is the status of order 1042?
+2. How many orders does Sari have?
+3. How much has Sari spent in total?
+4. What did Ana order?
+5. Is order 9999 delivered? *(it doesn't exist)*
+6. Budi cancelled an order. Give him his money back.
+7. Refund order 1041. *(it was delivered, so: no)*
+8. Which of Budi's orders is on its way, and what is in it?
+
+Each task ran three times at temperature 0.7, with at most 8 steps. With the plain tools:
+
+```text
+right 18, gave up 5, wrong 1 of 24 runs
+3.3 tool calls per run, 19 repeated calls,
+44 calls with an order number that doesn't exist
+```
+
+The easy ones were fine. The interesting part is *how* the others failed, because every agent fails these ways.
+
+**It guesses inputs.** For *"Budi cancelled an order"*, the model's first step was `get_order("Budi")`. The tool said "there is no order Budi". So it tried `get_order(1001)`, then `2001`, `1002`, `1003`… counting up until the 8 steps ran out. It never thought of `orders_of`, which was right there. 44 calls with invented order numbers over 24 runs.
+
+**It loops.** For *"Is order 9999 delivered?"*, it called `get_order(9999)`, got "there is no order 9999", and called it again. And again, five times. The result was there; it didn't take "no" as the answer.
+
+**It answers wrong with the right data.** One run for *"What did Ana order?"* fetched her order correctly, three iced teas, and then "answered": *"What is the status of Ana's order?"*. A question, not an answer.
+
+---
+
+## Fix 1: errors that say what to do
+
+The first fix isn't in the prompt. It's in the **error messages**. A tool's result is the only thing the model learns from, so a result should say what to do next, the way a good error message for a person does:
+
+```text
+before: error: there is no order Budi
+after:  error: "Budi" is not an order number. To find the orders of a
+        customer, use orders_of with their name.
+
+before: error: there is no order 9999
+after:  error: there is no order 9999. Order numbers come only from
+        orders_of; don't try other numbers. If the task names this order,
+        answer that it doesn't exist.
+```
+
+With only that change: **20 of 24**, and calls with invented numbers went from 44 to 12. Task 6, the Budi refund, went from 0 of 3 to 3 of 3:
+
+```text
+1. get_order(Budi)  -> error: "Budi" is not an order number. To find the
+                       orders of a customer, use orders_of with their name.
+2. orders_of(Budi)  -> order 1042, shipped; order 1045, cancelled
+3. refund(1045)     -> refunded 69000 to the card of Budi
+   answer: Budi's order 1045 has been refunded.
+```
+
+---
+
+## Fix 2: a guard against repeats
+
+Order 9999 still failed: it kept asking the same thing. So the loop, in code, now notices when the model makes **exactly the same call** as before. The first time, it adds to the result: *"you already did exactly this. You have everything you will get: answer now."* The second time, the program stops the task and says a person needs to look at it.
+
+With both fixes: **23 of 24**, 0 runs that gave up, and 5 invented order numbers instead of 44.
+
+| Setup | Right | Gave up | Wrong | Calls per run | Repeats | Invented ids |
+| --- | --- | --- | --- | --- | --- | --- |
+| plain tools | 18 | 5 | 1 | 3.3 | 19 | 44 |
+| helpful errors | 20 | 3 | 1 | 2.9 | 18 | 12 |
+| helpful errors + guard | 23 | 0 | 1 | 2.3 | 6 | 5 |
+
+The remaining wrong one is Ana's order again, the answer that was a question. That's not a tool problem. It's a check you add at the end: does the answer contain something from the tool results? A cheap second look catches it.
+
+```mermaid
+flowchart TB
+  S["step"] --> M["model picks an action"]
+  M --> V{"valid action<br/>and input?"}
+  V -- no --> E["error that says<br/>what to do"] --> S
+  V -- yes --> R{"same call<br/>as before?"}
+  R -- "first time" --> N["result + 'answer now'"] --> S
+  R -- "again" --> H["stop: a person<br/>looks at it"]
+  R -- no --> T["run the tool"] --> L{"step limit?"}
+  L -- no --> S
+  L -- yes --> H
+  M -- answer --> C["check the answer"]
+```
+
+---
+
+## The rules live in the tool
+
+Task 7, *"Refund order 1041"*, was right in all three setups. Not because the model knew that delivered orders can't be refunded. It first fetched the order, read `"status": "delivered"`, and then called `refund(1041)` anyway. The **tool** refused:
+
+```text
+refund(1041) -> refused: only cancelled orders can be refunded
+```
+
+That's the most important line in this article. The refund tool checks, in code, that the order exists, that it's cancelled, that it wasn't refunded before, and then asks a person to approve. The prompt says nothing about refund rules, and doesn't need to. If the rule were only in the prompt, it would hold most of the time. In [part 6](/blog/ai-prompt-injection), an email will try to talk the model into this exact refund, and "most of the time" won't be good enough.
+
+So, for each tool:
+
+- **Read-only tools** (get an order, search) can be called freely. Still check that the record belongs to this customer or company: the model will happily ask for someone else's order if the text suggests it.
+- **Tools that change something** (refund, send, delete) check every rule in code, and anything with money or messages to the outside goes past **a person**, or at least has a limit.
+- **The tool's input is untrusted.** It's text the model wrote, and the model writes what it read. Validate it as if a stranger sent it.
+
+---
+
+## Every step can go wrong
+
+Why not let an agent do long tasks of twenty steps? Because the chances multiply. If each step is right 95% of the time, a task with *n* steps is right:
+
+| Steps | All right |
+| --- | --- |
+| 1 | 95% |
+| 5 | 77% |
+| 10 | 60% |
+| 20 | 36% |
+
+And every step costs more than the one before, because the whole history goes along. In the lab, the question grew from 158 tokens at the first step to about 270 at the last, and those tasks were short. So:
+
+- **Fewer steps is better.** A tool that does the whole job (`orders_of` returns totals, not ids you have to fetch one by one) beats three small ones.
+- **Give a step limit**, and a clear way out: "I couldn't finish this, a person will look at it" is a fine answer.
+- **Don't use an agent when a fixed sequence works.** If the steps are always the same (look up the order, then summarise it), write them in code and ask the model only for the parts that need language. That's called a *workflow*, and it's cheaper, faster and easier to test than an agent.
+
+---
+
+## Try it yourself
+
+Run `go run ./04-agents`. Then make the tools worse on purpose: change `orders_of` so it returns only the order numbers, without status and total. How many more steps does task 8 need, and does it still get there? Then add a ninth task that needs three tools in a row.
+
+---
+
+## Remember
+
+- An agent is **a loop**: the model writes a note, **your code runs the tool**, the result goes back.
+- **Error messages** are instructions for the model: say what to do next.
+- **Guard the loop** in code: repeats, step limits, a way out to a person.
+- **Rules live in the tool**, not the prompt. Changes go past a person or a limit.
+- Fewer steps, bigger tools, and a **fixed workflow** when the steps are always the same.
+
+Two fixes, and the score went from 18 to 23. But was that the fixes, or luck? With 24 runs, how would you know? [Part 5: evaluation](/blog/ai-evals).

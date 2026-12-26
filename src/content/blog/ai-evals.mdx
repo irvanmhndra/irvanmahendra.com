@@ -1,0 +1,165 @@
+---
+title: "Evaluation: Is the New Prompt Actually Better?"
+excerpt: "The careful prompt scored 28 and 29 out of 30; the vague one 29 every time. A grader bug cost 6 points. And a model asked to judge two answers picked the right one 13 times out of 30, worse than a coin. How to measure something that guesses."
+publishedAt: 2026-12-28T13:05:00Z
+readingTime: 7
+tags: ["ai", "llm", "evals", "testing", "learning"]
+series: ai
+level: Trusting it
+---
+
+You change the prompt. You try three questions, the answers look better, you ship it. A week later a customer gets a refund policy from 2024.
+
+That's how a lot of AI features get changed: by looking at a few answers. It doesn't work, for the reason [part 1](/blog/ai-how-llms-work) gave. The model rolls dice, so a few good answers say little. And when you *do* measure, the measuring can be wrong too, in ways that are easy to miss.
+
+**The short version:** an **eval** is a test suite for a model feature: a set of real inputs, the expected result for each, and a grader that compares. Run it on every change, like unit tests. Then three traps: scores are **noisy**, so small differences mean nothing on small sets; the **grader** can be wrong, so read the failures; and a **model as a judge** has biases of its own, so give it the reference answer and check it.
+
+---
+
+## An eval is a test suite
+
+```mermaid
+flowchart TB
+  C["test cases:<br/>input + expected"] --> R["run the feature<br/>(prompt, model, tools)"]
+  R --> G["grader"]
+  C --> G
+  G --> S["score + the<br/>failed cases"]
+  S --> H["read the failures"]
+  H -. "fix the prompt,<br/>the grader or the case" .-> C
+```
+
+The coffee-shop messages from [part 2](/blog/ai-structured-output) are an eval: 30 messages, each with its expected intent and items, and a grader in code. Where do good test cases come from?
+
+- **Real inputs**, not ones you thought up. Users write *"ice tea x2, brwnie x1"*, you don't.
+- **Every bug becomes a case.** When something goes wrong in production, it joins the set, and it stays.
+- **The hard ones on purpose**: corrections, two things in one message, questions that sound like orders, things the system must refuse.
+- **Enough of them.** Thirty is a start. Why it's not enough is the next section.
+
+---
+
+## Trap 1: the score is noisy
+
+The lab ran the same 30 messages five times at temperature 0.8, for three prompts:
+
+| Prompt | Five runs | Range |
+| --- | --- | --- |
+| vague, with schema | 29 29 29 29 29 | 29 |
+| clear, with schema | 29 29 28 29 28 | 28 to 29 |
+| clear + examples | 30 30 30 30 30 | 30 |
+
+The careful, clear prompt scored **lower** than the vague one in two of five runs. Is the vague prompt better? No. The difference is one message out of 30, and one message is the kind of thing chance decides. If you'd run each prompt once and picked the higher number, you'd have picked by coin.
+
+How big is "chance"? For a feature that's right about 90% of the time, the score of one run wobbles by about this much (twice the standard error, roughly where 95% of runs land):
+
+| Test cases | Score wobbles by about |
+| --- | --- |
+| 30 | ± 11 points |
+| 100 | ± 6 points |
+| 300 | ± 3.5 points |
+| 1,000 | ± 2 points |
+
+So with 30 cases, "87% → 92%" can be nothing at all. What to do about it:
+
+- **More cases**, for decisions that matter. A few hundred is a good size.
+- **Compare on the same cases**, and look at which ones *changed*: if the new prompt fixes 6 and breaks 1, that's clearer than "29 against 28".
+- **Run more than once** when the temperature isn't 0, and look at the range.
+- **Don't chase single points.** Look for changes bigger than the wobble.
+
+The agent in [part 4](/blog/ai-agents) went from 18 to 23 of 24. That's a big change with a clear reason (the failures that disappeared were exactly the ones the fixes were for), so it's believable. "From 23 to 24" wouldn't be.
+
+---
+
+## Trap 2: the grader is wrong
+
+The first grader of the shop eval said 23, 26 and 27. The fixed one said 29, 29 and 30. Same answers, same model; six points lost to a bug in the **test**.
+
+It compared item lists exactly. *"One latte for me and one for my wife"* was answered `latte 1, latte 1`, and the grader wanted `latte 2`. For the shop it's the same order. Fixing it meant adding up the same product before comparing.
+
+This happens all the time, and it hides well, because a too-strict grader looks like a hard eval. The protection is boring: **read the failures**. Every time the score moves, open the cases that failed and decide for each one who was wrong: the model, the expected answer, or the grader.
+
+Graders, from most to least reliable:
+
+| Grader | Good for | Watch out for |
+| --- | --- | --- |
+| **code**: exact fields, numbers, "contains X" | structured output, classification, extraction | too strict or too loose; normalise first |
+| **model + a reference answer**: "does this agree with the reference?" | answers in free text where you know the right answer | needs checking against people |
+| **model, no reference**: "which is better?" | tone, style, open questions | biased, see next |
+| **a person** | the final say, and checking the others | slow, so sample |
+
+Use the highest row that works. Most of an AI feature can be checked by code if the output has a [schema](/blog/ai-structured-output).
+
+---
+
+## Trap 3: the judge has a favourite
+
+When the answers are free text, people let a model grade them: *"Here's the question and two answers, which is better?"*. It's called **LLM-as-a-judge**. The lab tested the laptop model as a judge on 15 questions from the help articles of [part 3](/blog/ai-rag). For each, one answer was the article's text and the other the same text with one number changed:
+
+```text
+Question: What time can I come in on a Saturday morning?
+right: The shop opens at 7:10 from Monday to Friday and at 8:40 on weekends…
+wrong: The shop opens at 7:10 from Monday to Friday and at 1:40 on weekends…
+```
+
+Every pair was shown twice, once with the right answer as A and once as B. And then once with **two identical answers**.
+
+| | Right answer as A | Right answer as B | Two identical answers |
+| --- | --- | --- | --- |
+| judge without the article | picked it 10 of 15 | picked it 3 of 15 | chose "A" 13 of 15 |
+| judge with the article | 15 of 15 | 15 of 15 | chose "A" 15 of 15 |
+
+Without the article, the judge was right 13 times out of 30: **worse than flipping a coin**. It mostly picked whatever came first, and between two identical answers it said "A" 13 times out of 15. That's **position bias**, and every model judge has some, along with a taste for longer answers and for answers that sound like its own.
+
+With the article, the judge was perfect. Not because it got smarter, but because the task changed: from "which sounds better" to "which agrees with this text", which is the [RAG](/blog/ai-rag) task it's good at.
+
+```mermaid
+flowchart TB
+  Q["question + answer"] --> J{"what does the<br/>judge get?"}
+  J -- "only the answers" --> B["picks by position,<br/>length, style"]
+  J -- "the reference too" --> G["checks agreement"]
+  G --> S["swap the order,<br/>keep only if both agree"]
+  S --> H["spot-check against<br/>people's labels"]
+```
+
+How to use a model as a judge, then:
+
+- **Give it the reference**: the source text or the expected answer. Ask "does the answer agree with this?", not "is it good?".
+- **Pass or fail, with criteria**, beats "rate from 1 to 10".
+- **Swap the order** when comparing two, and only count verdicts that survive the swap.
+- **Check the judge** on a few dozen cases that people graded. If it disagrees with them often, it's measuring something else.
+
+---
+
+## Evals in the daily work
+
+```mermaid
+flowchart TB
+  D["change: prompt,<br/>model, tool"] --> E["eval on the<br/>fixed set"]
+  E --> C{"better by more<br/>than the wobble?<br/>nothing broken?"}
+  C -- yes --> P["ship"]
+  C -- no --> D
+  P --> L["production: log,<br/>thumbs up and down"]
+  L --> F["sample and read"]
+  F --> N["new failures<br/>become cases"]
+  N --> E
+```
+
+- The eval runs on **every change**, including a new model version. A "better" model can be worse at your task.
+- **Production** keeps feeding it: log inputs and outputs (without personal data you don't need), let users mark bad answers, and every week read a sample.
+- The score is for spotting change. **The failures are the useful part.**
+
+---
+
+## Try it yourself
+
+Run `go run ./05-evals`. Then make the judge's task harder: change a word instead of a number (*"open"* to *"closed"*). Is the judge with the article still perfect? And add 20 messages of your own to the shop eval: does "vague against clear" become clearer with 50 cases?
+
+---
+
+## Remember
+
+- An **eval** is a test suite: real cases, expected results, a grader. Every bug becomes a case.
+- **Scores are noisy.** With 30 cases, a few points mean nothing. Look at which cases changed.
+- **Graders have bugs.** Read the failures every time the score moves.
+- A **model judge** has biases. Give it the reference, swap the order, check it against people.
+
+The agent's rules held because they were in the code. Now someone tries to talk the model out of them. [Part 6: prompt injection](/blog/ai-prompt-injection).
