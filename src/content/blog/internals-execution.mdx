@@ -1,0 +1,140 @@
+---
+title: "Compiled, Interpreted and JIT: How Code Runs"
+excerpt: "The same loop took 26 ms in Rust and 1.1 seconds in Ruby. Node started slow and got twice as fast after one chunk. Ruby's JIT did nothing at all, until the method was called more than 30 times. And a version manager shim added 42 ms to every Ruby start."
+publishedAt: 2026-12-28T17:08:00Z
+readingTime: 7
+tags: ["languages", "internals", "performance", "learning"]
+series: internals
+level: Running code
+---
+
+Language speed debates usually compare one number. But "how fast is it?" is really three questions: how long does the program take to **start**, how fast is it **at first**, and how fast is it **once warmed up**? The answers depend on how the code is turned into something the CPU runs, and the four languages in this series cover all the main ways.
+
+The lab ran the same loop (totals for 20 million order lines, with a "every third one free" rule) in every runtime, in 20 chunks of a million lines, and also timed starting each program with no work at all.
+
+**The short version:** **ahead-of-time compiled** languages (Go, Rust) turn source into machine code before the program runs: fast start, full speed from the first line, and the optimizer's settings matter (Rust's debug build was 8× slower). **Interpreters** (Ruby without a JIT, Node with `--jitless`) run bytecode one instruction at a time: flexible, but 20–40× slower on loops like this. **JIT compilers** (V8 in Node, YJIT in Ruby) start interpreting, watch which code is hot, and compile it to machine code while the program runs: close to compiled speed after **warm-up**, and only for code that has been called often enough.
+
+---
+
+## Three ways to run code
+
+```mermaid
+flowchart TB
+  subgraph aot["ahead of time: Go, Rust"]
+    S1["source"] --> C1["compiler + optimizer"] --> M1["machine code"] --> R1["run"]
+  end
+  subgraph int["interpreter: Ruby, node --jitless"]
+    S2["source"] --> B2["bytecode"] --> I2["interpreter loop:<br/>read, decode, execute"]
+  end
+  subgraph jit["JIT: V8, YJIT"]
+    S3["source"] --> B3["bytecode"] --> I3["interpret and count calls"]
+    I3 -- "hot code" --> J3["compile to machine code<br/>while running"]
+    J3 --> R3["run fast"]
+  end
+```
+
+An interpreter is a loop that reads one bytecode instruction, figures out what it means, and does it, millions of times. Most of its time goes to that reading and deciding, not to the actual addition. A compiler does the deciding once, ahead of time, and can also optimize: keep values in registers, remove checks it can prove unnecessary, turn `i % 5` into cheaper arithmetic.
+
+A JIT does both: interpret first (fast to start), measure which functions run a lot, and compile just those, using what it has seen at run time (for example, "this variable has always been an integer") to generate specialized code.
+
+---
+
+## Starting up
+
+Time from launching the process to its exit, with no work, median of 10 runs:
+
+| Runtime | Start + exit |
+| --- | --- |
+| Rust binary | 2.8–3.5 ms |
+| Go binary | 3.4 ms |
+| Node | 25 ms |
+| Node `--jitless` | 29 ms |
+| Ruby | 32 ms |
+| Ruby, started through a version manager's shim | **74 ms** |
+
+Compiled binaries start in a few milliseconds: there's nothing to load but the program. Node and Ruby load a runtime, a standard library and the script itself first.
+
+The last row was a surprise. `ruby` on this machine's `PATH` is a **shim**: a small script from the version manager that works out which Ruby version to use, then starts it. That added 42 ms to every start. It doesn't matter for a web server that starts once, but it does for command-line tools, test runners started thousands of times, git hooks, and scripts called in a loop.
+
+Startup is why Go and Rust are popular for command-line tools and serverless functions, where a cold start happens on every request.
+
+---
+
+## Running the loop
+
+The same 20 million lines, in 20 chunks of a million. All runtimes got the same total:
+
+| Runtime | First chunk | Last chunk | All 20 |
+| --- | --- | --- | --- |
+| Rust, optimised (`-O`) | 1.30 ms | 1.30 ms | 26 ms |
+| Go | 1.74 ms | 1.68 ms | 34 ms |
+| Node (V8 with JIT) | **3.73 ms** | **1.85 ms** | 39 ms |
+| Rust, debug build | 9.89 ms | 9.95 ms | 199 ms |
+| Ruby `--yjit` | 55.3 ms | 55.2 ms | **1,105 ms** |
+| Ruby `--yjit --yjit-call-threshold=1` | 10.2 ms | 9.3 ms | 187 ms |
+| Node `--jitless` | 33.7 ms | 34.5 ms | 670 ms |
+| Ruby (interpreter) | 55.2 ms | 55.3 ms | 1,109 ms |
+
+**Compiled code is fast from the first chunk.** Rust and Go took the same time for chunk 1 and chunk 20.
+
+**The optimizer matters as much as the language.** Rust's debug build was 8× slower than its release build: no inlining, overflow checks on every operation ([part 5](/blog/internals-numbers)), values kept in memory instead of registers. Benchmarking a debug build is a common mistake.
+
+**Node warmed up.** The first chunk ran at half speed while V8 interpreted, profiled and compiled the function; from then on it was within 10% of Go. With `--jitless`, the same JavaScript was 17× slower.
+
+**Ruby's JIT did nothing**, and that's the most useful lesson here. YJIT compiles a method only after it has been **called 30 times** (by default). This program called `chunk` 20 times, each running a long loop, so YJIT never compiled it, and `--yjit` was exactly as fast as the interpreter. With the threshold set to 1, it compiled on the first call and ran 6× faster.
+
+---
+
+## When the JIT kicks in
+
+Real programs rarely run one huge loop. They call the same methods over and over: every request goes through the same router, serializer and model code. So the lab ran the same 20 million lines as **2,000 calls of 10,000 lines**:
+
+| Ruby | First call | Last call | All |
+| --- | --- | --- | --- |
+| `--yjit` | 0.56 ms | 0.08 ms | 172 ms |
+| interpreter | 0.56 ms | 0.55 ms | 1,102 ms |
+
+Now YJIT compiled the method after 30 calls, and the rest ran more than 6× faster. This is why benchmarks of JIT runtimes need **warm-up**: the first requests after a deploy are served by the interpreter, and a benchmark that runs a function once measures the wrong thing. It's also why a web app on YJIT gets faster over its first minute or so, and why some teams send warm-up traffic before putting a new instance into the load balancer.
+
+---
+
+## What this means in practice
+
+- **Most web code waits**, so the interpreter-versus-compiler gap shrinks a lot in real services: a request that spends 20 ms in the database and 2 ms in Ruby is not 20× faster in Rust.
+- **For CPU-heavy work** (parsing, image processing, number crunching), the gap is real: 26 ms against 1.1 s here. That's when teams move a hot path to a compiled language, or use one through a native extension.
+- **Turn the JIT on.** YJIT is one flag (`--yjit` or `RUBY_YJIT_ENABLE=1`) and is on by default in Rails' recommended setup; V8's JIT is always on in Node.
+- **Measure warmed up and in release mode**, and measure start time separately if it matters (CLI tools, serverless, tests).
+- **Check what's in front of your binary**: shims, wrapper scripts and `bundle exec` all add start-up time.
+
+---
+
+## Looking back
+
+The series started with [eight questions](/blog/internals-roadmap) every language answers for you. Put together, they explain most of the "weird" behaviour developers run into:
+
+- [stack and heap](/blog/internals-memory): why a pointer can cost 7× a value;
+- [garbage collection](/blog/internals-garbage-collection): why live data, not garbage, makes it slow;
+- [concurrency](/blog/internals-concurrency): why one slow function freezes Node and eight Ruby threads take turns;
+- [strings](/blog/internals-strings): why one emoji has four different lengths;
+- [numbers](/blog/internals-numbers): why an order id changes in JSON;
+- [hash maps](/blog/internals-hash-maps): why the order is random and one insert can take 29 ms;
+- [errors](/blog/internals-errors): why a stack trace is the expensive part;
+- and here, why the same loop runs 40× faster in one runtime than another, and why a JIT needs to be called before it helps.
+
+None of this needs to be in your head while writing everyday code. But when something surprises you, the cause is very often one of these eight decisions.
+
+---
+
+## Try it yourself
+
+Run `./run.sh 08-execution`. Then lower Ruby's `--yjit-call-threshold` step by step (20, 10, 5) with the 20-chunk version and find where YJIT starts helping. And run the Node version with `--trace-opt` to see when V8 decides to compile `chunk`.
+
+---
+
+## Remember
+
+- **Ahead-of-time** (Go, Rust): fast start, full speed from the first line. **Build in release mode**: debug was 8× slower.
+- **Interpreters** pay for reading every instruction: 20–40× slower on tight loops.
+- **JITs** need **warm-up**: Node's first chunk ran at half speed; YJIT compiles only after **30 calls**.
+- **Startup** is milliseconds for binaries, tens of milliseconds for runtimes, and a shim can double it.
+- Real services mostly **wait**; measure before rewriting anything for speed.

@@ -1,0 +1,175 @@
+---
+title: "Strings: Bytes, Code Points and Characters"
+excerpt: "How long is a thumbs-up emoji with a skin tone? 8 bytes in Go and Rust, 4 in JavaScript, 2 in Ruby, and 1 for the person reading it. What a string really is in each language, and the bugs that come from asking the wrong question."
+publishedAt: 2026-12-28T17:04:00Z
+readingTime: 6
+tags: ["languages", "internals", "strings", "unicode", "learning"]
+series: internals
+level: Data
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A customer's name field has a limit of 20 characters. The frontend counts with JavaScript, the backend counts with Go, the database counts its own way, and a name with one emoji passes the first check, fails the second, and gets cut in half by the third, leaving a broken symbol at the end of a receipt.
+
+Nobody wrote a bug, exactly. They each asked "how long is this string?" and each got a correct answer to a different question.
+
+**The short version:** text is stored as **bytes** in an encoding, almost always **UTF-8** (Go, Rust, Ruby) or **UTF-16** (JavaScript, Java, C#). Those bytes encode **code points** (Unicode's numbered symbols), and one or more code points make a **character** as a person sees it (a *grapheme cluster*): an `é` can be one code point or two, a flag is two, a family emoji is five. Each language's "length" counts a different layer. Cutting, reversing and comparing text by the wrong layer breaks it.
+
+---
+
+## Three layers
+
+![café with a separate accent and a thumbs up: 14 bytes, 7 code points, 5 characters](/blog/internals/utf8-layers.svg)
+
+- **Bytes.** UTF-8 uses 1 byte for ASCII, 2 for most European letters, 3 for most Asian scripts, 4 for emoji. UTF-16 uses 2 bytes per unit, and 2 units (a *surrogate pair*) for anything outside the first 65,536 code points, which includes every emoji.
+- **Code points.** Unicode's numbers: `U+0065` is `e`, `U+0301` is a combining acute accent, `U+1F44D` is 👍, `U+1F3FE` is a skin-tone modifier.
+- **Characters** (grapheme clusters). What a person counts. `e` + accent is one `é`. 👍 + skin tone is one thumbs up. Two "regional indicator" letters `I` + `D` are one 🇮🇩.
+
+---
+
+## What each language counts
+
+The lab measured six strings in every language:
+
+| Text | Bytes (UTF-8) | JavaScript `.length` | Code points | Characters |
+| --- | --- | --- | --- | --- |
+| kopi | 4 | 4 | 4 | 4 |
+| café (one `é`) | 5 | 4 | 4 | 4 |
+| café (`e` + accent) | 6 | 5 | 5 | 4 |
+| 👍🏾 thumbs up + skin tone | 8 | 4 | 2 | 1 |
+| 🇮🇩 Indonesian flag | 8 | 4 | 2 | 1 |
+| 👨‍👩‍👧 family | 18 | 8 | 5 | 1 |
+
+And which layer the everyday "length" gives you:
+
+| Language | Built-in length counts | Code points | Characters |
+| --- | --- | --- | --- |
+| Go | bytes (`len`) | `utf8.RuneCountInString` | a package |
+| Rust | bytes (`len`) | `chars().count()` | a crate |
+| JavaScript | UTF-16 units (`.length`) | `[...s].length` | `Intl.Segmenter` |
+| Ruby | code points (`length`) | `length` | `grapheme_clusters.size` |
+
+<CodeTabs>
+
+```go
+package main
+
+import (
+	"fmt"
+	"unicode/utf8"
+)
+
+func main() {
+	s := "cafe\u0301 👍🏾" // é written as e + accent
+	fmt.Println(len(s))                    // 15 bytes
+	fmt.Println(utf8.RuneCountInString(s)) // 8 code points
+	// characters as a person sees them: needs a package (uniseg)
+}
+```
+
+```ts
+const s = 'cafe\u0301 👍🏾' // é written as e + accent
+console.log(s.length) // 10 UTF-16 code units
+console.log([...s].length) // 8 code points
+const seg = new Intl.Segmenter('en', { granularity: 'grapheme' })
+console.log([...seg.segment(s)].length) // 6 characters
+```
+
+```rust
+fn main() {
+    let s = "cafe\u{301} 👍🏾"; // é written as e + accent
+    println!("{}", s.len()); // 15 bytes
+    println!("{}", s.chars().count()); // 8 code points
+    // characters as a person sees them: needs a crate (unicode-segmentation)
+}
+```
+
+```ruby
+s = "cafe\u0301 👍🏾" # é written as e + accent
+p s.bytesize                # 15 bytes
+p s.length                  # 8 code points
+p s.grapheme_clusters.size  # 6 characters
+```
+
+</CodeTabs>
+
+For a limit a human sees ("max 20 characters"), count characters. For a limit a database or a protocol has ("max 255 bytes", or a `varchar(20)` in some databases), count what *it* counts. And check both sides use the same rule.
+
+---
+
+## Cutting
+
+Taking "the first 4 bytes" of `café` (with one `é`) cuts the `é` in half:
+
+| Language | What happens |
+| --- | --- |
+| Go | `s[:4]` gives `"caf\xc3"`: invalid UTF-8, no error |
+| Ruby | `byteslice(0, 4)` gives `"caf\xC3"`, `valid_encoding?` is false |
+| Rust | `&s[..4]` **panics**: "byte index 4 is not a char boundary"; `s.get(..4)` returns `None` |
+| JavaScript | `thumbs.slice(0, 1)` gives `"\ud83d"`: half a surrogate pair |
+
+That's the broken symbol at the end of the receipt. Rust is the only one that refuses outright; in the others, you get invalid text that some later step (a database, a JSON encoder, a printer) will either reject or show as `�`.
+
+The safe way: cut on character boundaries (or at least code point boundaries), and if a byte limit is required, step back to the last boundary that fits.
+
+---
+
+## Reversing
+
+Reversing a string sounds like a beginner exercise. With real text, the usual answers break it:
+
+| Code | Result |
+| --- | --- |
+| Go: reverse the `[]rune` of `café` (`e` + accent) | `́efac`: the accent now sits on nothing |
+| JavaScript: `split('').reverse()` of 🇮🇩 | `\udde9🇮\ud83c`: surrogate pairs split apart |
+| Ruby: `reverse` of 🇮🇩 | 🇩🇮: the letters `D` + `I`, which isn't a flag at all |
+
+Reversing code points keeps the bytes valid but still breaks characters made of several code points. Correct reversal needs grapheme clusters. It's rarely needed in real code, but the same mistake shows up in "show the last 3 characters", "truncate with …", and "make initials from a name".
+
+---
+
+## Comparing
+
+`café` with one `é` and `café` with `e` + accent look identical and are different strings in every language:
+
+| Language | Equal as written? | After normalizing |
+| --- | --- | --- |
+| Go | false | needs `golang.org/x/text/unicode/norm` |
+| Rust | false | needs the `unicode-normalization` crate |
+| JavaScript | false | `.normalize()`: true |
+| Ruby | false | `unicode_normalize`: true |
+
+This matters for search, unique usernames, and matching names between systems. Text typed on one keyboard and pasted from another can arrive in either form. Normalize to one form (usually NFC) when text comes in, before you store or compare it.
+
+---
+
+## Building a string from pieces
+
+One more trap, about memory rather than Unicode. Appending to a string in a loop, 100,000 times:
+
+| Language | Simple `+=` | The better way |
+| --- | --- | --- |
+| Go | 1.5 s | `strings.Builder`: 0.4 ms |
+| Ruby | 1.15 s | `<<` (appends in place): 5 ms |
+| Rust | `s = s + piece`: 0.9 ms | (`format!` each time: 692 ms) |
+| JavaScript | 3.3 ms | array + `join`: 1.6 ms |
+
+Go and Ruby strings are copied on every `+=` (Go strings are immutable; Ruby's `+=` makes a new string), so the loop copies 6 bytes, then 12, then 18… quadratic work. JavaScript engines use *ropes* (a tree of pieces joined lazily) so `+=` is fast there. Rust's `s + piece` takes ownership and appends in place; `format!("{s}...")` copies everything every time and has the same quadratic shape.
+
+---
+
+## Try it yourself
+
+Run `./run.sh 04-strings`. Then add the string `"ñ"` typed as `n` + combining tilde (`n\u0303`) and see every layer. Then write a `truncate(s, n)` in your language that never cuts a character in half.
+
+---
+
+## Remember
+
+- Text is **bytes → code points → characters**. Know which one your "length" counts: Go and Rust bytes, JavaScript UTF-16 units, Ruby code points.
+- **Cut on boundaries.** Byte slicing makes invalid text in Go and Ruby, panics in Rust, half a pair in JavaScript.
+- **Normalize** before comparing or storing: two `café`s are different strings until you do.
+- **Don't build strings with `+=` in a loop** in Go or Ruby; use a builder or `<<`.
+
+Strings hide bytes. Numbers hide bits, and their surprises cost money. [Part 5: overflow, big ids and decimals](/blog/internals-numbers).

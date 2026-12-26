@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Stack and heap</title>
+<desc id="d">Left, the stack: frames for main, PlaceOrder and Total pushed on call and popped on return. Right, the heap: a pointer to a Point, a slice of unknown size, an interpolated string, a boxed integer and a Box, reached by pointers and freed by a garbage collector or by the owner.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="520" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Stack and heap</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">where values live</text>
+<text x="250" y="120" font-size="20" font-weight="700" fill="#457b9d" text-anchor="middle">Stack</text>
+<text x="250" y="142" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">one per thread, freed when the function returns</text>
+<rect x="120" y="170" width="260" height="66" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<rect x="120" y="170" width="260" height="24" rx="8" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/>
+<text x="250" y="187" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">main()</text>
+<text x="250" y="220" font-size="14" font-weight="500" fill="#1f2937" text-anchor="middle">order := ...</text>
+<rect x="120" y="250" width="260" height="66" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<rect x="120" y="250" width="260" height="24" rx="8" fill="#457b9d" stroke="#1f2937" stroke-width="2"/>
+<text x="250" y="267" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">PlaceOrder()</text>
+<text x="250" y="300" font-size="14" font-weight="500" fill="#1f2937" text-anchor="middle">p := Point{1,2,3}</text>
+<rect x="120" y="330" width="260" height="66" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<rect x="120" y="330" width="260" height="24" rx="8" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="250" y="347" font-size="14" font-weight="700" fill="#1f2937" text-anchor="middle">Total()</text>
+<text x="250" y="380" font-size="14" font-weight="500" fill="#1f2937" text-anchor="middle">sum := 0</text>
+<text x="250" y="430" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">push on call, pop on return: no clean-up needed</text>
+<text x="750" y="120" font-size="20" font-weight="700" fill="#e76f51" text-anchor="middle">Heap</text>
+<text x="750" y="142" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">shared, freed by a GC, Drop or free()</text>
+<ellipse cx="640" cy="200" rx="70" ry="26" fill="#fde7e3" stroke="#1f2937" stroke-width="2.5"/>
+<text x="640" y="205" font-size="13" font-weight="600" fill="#1f2937" text-anchor="middle">&amp;Point{..}</text>
+<ellipse cx="800" cy="190" rx="70" ry="26" fill="#fde7e3" stroke="#1f2937" stroke-width="2.5"/>
+<text x="800" y="195" font-size="13" font-weight="600" fill="#1f2937" text-anchor="middle">[]float64 of n</text>
+<ellipse cx="690" cy="290" rx="70" ry="26" fill="#fde7e3" stroke="#1f2937" stroke-width="2.5"/>
+<text x="690" y="295" font-size="13" font-weight="600" fill="#1f2937" text-anchor="middle">string "latte 7"</text>
+<ellipse cx="840" cy="300" rx="70" ry="26" fill="#fde7e3" stroke="#1f2937" stroke-width="2.5"/>
+<text x="840" y="305" font-size="13" font-weight="600" fill="#1f2937" text-anchor="middle">boxed 1000</text>
+<ellipse cx="720" cy="380" rx="70" ry="26" fill="#fde7e3" stroke="#1f2937" stroke-width="2.5"/>
+<text x="720" y="385" font-size="13" font-weight="600" fill="#1f2937" text-anchor="middle">Box&lt;[u64; 8]&gt;</text>
+<path d="M380 290 C470 290 560 210 572 204" fill="none" stroke="#e76f51" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="6 5" marker-end="url(#a)"/>
+<text x="470" y="262" font-size="13" font-weight="700" fill="#e76f51" text-anchor="middle">pointer</text>
+<text x="500" y="492" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">A value that outlives its function, or whose size is unknown, goes to the heap.</text>
+</svg>

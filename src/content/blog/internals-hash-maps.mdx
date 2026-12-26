@@ -1,0 +1,118 @@
+---
+title: "Hash Maps: Order, Growth and Collisions"
+excerpt: "Go shuffled the same map's order between two loops. JavaScript put the keys '2' and '10' first. One insert into a Rust HashMap took 29 ms while the other million took nanoseconds. And a hash where every key collides made 10,000 Ruby inserts take 4.5 seconds."
+publishedAt: 2026-12-28T17:06:00Z
+readingTime: 6
+tags: ["languages", "internals", "data-structures", "learning"]
+series: internals
+level: Data
+---
+
+Hash maps are the most used data structure after arrays: Go's `map`, Rust's `HashMap`, JavaScript's objects and `Map`, Ruby's `Hash`. Most of the time they just work, with lookups in constant time. But each language made choices that leak out in surprising ways: the order of keys, a sudden slow insert, and an old attack that turned web servers off with one request.
+
+The [DSA series](/blog/series/dsa) covers how a hash table works from scratch. This part is about what the real implementations in each language do.
+
+**The short version:** a hash map turns a key into a number (the **hash**), uses it to pick a slot, and handles two keys landing in the same slot (a **collision**). When it gets too full, it **grows**: allocates a bigger table and moves the entries. Go and Rust deliberately **randomize iteration order**; Ruby and JavaScript's `Map` keep **insertion order**, and JavaScript objects put integer-like keys first. Growing all at once causes a **latency spike** on one insert; Go grows one small piece at a time. And a hash function anyone can predict lets an attacker send keys that all collide, which is why the hash is **seeded randomly**.
+
+---
+
+## Order: random on purpose
+
+The lab inserted the same six keys (`latte espresso tea 10 2 croissant`) and printed them back:
+
+```text
+Go, the same map looped over three times:
+latte espresso tea 10 2 croissant
+latte espresso tea 10 2 croissant
+espresso tea 10 2 croissant latte
+
+Rust, three maps with the same keys inserted in the same order:
+espresso croissant tea 10 latte 2
+latte espresso tea croissant 2 10
+tea croissant latte espresso 2 10
+
+JavaScript object:  2 10 latte espresso tea croissant
+JavaScript Map:     latte espresso tea 10 2 croissant
+Ruby Hash:          latte espresso tea 10 2 croissant
+```
+
+**Go randomizes the starting point of every loop** over a map, on purpose. Early Go programs came to depend on the order maps happened to have, and broke when the implementation changed. Random order makes that dependency fail on the first test run instead of after an upgrade.
+
+**Rust seeds each map with a random key**, so the order depends on the map and the process. That's mainly for security (below), and has the same effect.
+
+**Ruby's `Hash` and JavaScript's `Map` keep insertion order.** Ruby's hash is an array of entries in insertion order plus an index into it. Handy, and safe to rely on.
+
+**JavaScript objects** keep insertion order for string keys, *except* keys that look like array indexes (`"2"`, `"10"`), which come first, in numeric order. An object used as a map of product codes or postal codes will silently reorder. Use a `Map` when keys are data.
+
+```mermaid
+flowchart TB
+  K["key: 'latte'"] --> H["hash function<br/>(seeded)"]
+  H --> N["number: 0x9f3a..."]
+  N --> S["slot = number mod table size"]
+  S --> T["slot 5: ('latte', 0)"]
+```
+
+---
+
+## Growth: one slow insert
+
+A hash table stays fast by staying not too full. When it passes a limit (the *load factor*), it allocates a table about twice the size and moves every entry. The lab inserted 1 million keys and timed each insert:
+
+| Map | Total | Slowest single insert |
+| --- | --- | --- |
+| Rust, growing as needed | 135 ms | **29.2 ms** |
+| Rust, `with_capacity(1_000_000)` | 73 ms | 0.03 ms |
+| Go, growing as needed | 161 ms | 0.22 ms |
+| Go, `make(map, 1_000_000)` | 117 ms | 0.03 ms |
+| JavaScript `Map` | 238 ms | 12.4 ms |
+| Ruby `Hash` | 545 ms | 22.6 ms |
+
+Rust's table grows **all at once**: the insert that crosses the limit moves every existing entry, so one insert out of a million took 29 ms. Go's map (since Go 1.24) is split into many small tables, and only the one that's full grows, so the worst single insert was 0.22 ms. (JavaScript's and Ruby's worst cases also include garbage collection pauses.)
+
+For most code the total matters more than the worst case. But for a latency-sensitive path (a game loop, a trading system, a request with a strict deadline), one 29 ms insert is the one users notice. And everywhere: **if you know the size, say so**. Presizing made both Go and Rust faster in total and removed the spike.
+
+---
+
+## Collisions: the attack
+
+Two different keys can hash to the same slot; the map then keeps both there and compares keys one by one. With a good hash, collisions are rare and short. With a bad one, every lookup walks a long list, and the map becomes a slow list.
+
+The lab gave keys a hash function that returns the same number for every key:
+
+| 10,000 inserts | Good hash | Every key collides | Slower by |
+| --- | --- | --- | --- |
+| Rust | 0.44 ms | 45.8 ms | 104× |
+| Ruby (a `Struct` with `def hash = 42`) | 2.4 ms | 4,561 ms | 1,887× |
+
+Each insert compares against every key already there, so the work grows with the square of the count: 10,000 keys means about 50 million comparisons.
+
+This isn't only about bad custom code. In 2011, researchers showed that many web frameworks put request parameters into hash maps with a predictable hash function. A single POST with a few thousand carefully chosen parameter names, all colliding, kept a server's CPU busy for minutes. The fix, now standard in Rust, Go, Ruby, Python and JavaScript engines, is a **random seed** per process (or per map) that an attacker can't know. That's also why the order changes.
+
+If you implement `hash` for your own types (Ruby's `hash`/`eql?`, Rust's `Hash`, Java's `hashCode`), derive it from the same fields that define equality, and let the language combine them; don't write the mixing yourself.
+
+---
+
+## A few practical rules
+
+- **Never depend on map order** in Go or Rust: sort the keys when order matters (output, tests, hashing a payload for a signature).
+- **Use a `Map` in JavaScript** for keys that are data; objects reorder integer-like keys and inherit properties like `constructor`.
+- **Presize** when you know the count.
+- **Keys must not change** while they're in a map. A mutable object used as a key, then changed, is in the wrong slot: it can't be found, and can't be deleted.
+- **Concurrent writes need a lock** (or a concurrent map). In Go, two goroutines writing one map crash the program with "concurrent map writes".
+
+---
+
+## Try it yourself
+
+Run `./run.sh 06-hashmaps`. Then in Ruby, put a `String` key into a `Hash`, change it in place with `<<`, and try to look it up. (Ruby protects against this one: what does it do?) And in Go, write to one map from two goroutines without a lock.
+
+---
+
+## Remember
+
+- **Order**: random in Go and Rust on purpose; insertion order in Ruby and JavaScript's `Map`; JavaScript objects put integer-like keys first.
+- **Growth** moves every entry: Rust did it in one 29 ms insert, Go in small pieces. **Presize** when you can.
+- **Collisions** turn a map into a list: 1,887× slower. Hashes are **seeded randomly** so attackers can't do that to you.
+- Keys must be **immutable** while inside, and concurrent writes need a **lock**.
+
+So far, things have gone right. What happens when they don't? [Part 7: errors as values, exceptions and panics](/blog/internals-errors).

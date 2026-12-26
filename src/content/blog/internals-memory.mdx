@@ -1,0 +1,133 @@
+---
+title: "Stack, Heap and Escape Analysis"
+excerpt: "Returning a pointer instead of a value made a Go function 7× slower and woke the garbage collector 62 times. Where values live, who decides, and how to see the decision in Go, Rust, Ruby and JavaScript."
+publishedAt: 2026-12-28T17:01:00Z
+readingTime: 7
+tags: ["languages", "internals", "memory", "learning"]
+series: internals
+level: Memory
+---
+
+Two Go functions build the same small struct. One returns it as a value, the other returns a pointer to it. The code looks almost the same, and the pointer version even sounds cheaper ("no copying"). In the lab, the pointer version took **13 ns** against **2 ns**, and over 10 million calls it made the garbage collector run **62 times**. The value version: zero.
+
+The difference is where the struct lives: on the **stack** or on the **heap**. Every language decides this for every value. Some let you choose, some decide for you, some hide it completely. Knowing which one you're using explains a lot of performance surprises.
+
+**The short version:** the **stack** is a per-thread scratch area: a function's local values are pushed when it's called and dropped, for free, when it returns. The **heap** is shared memory for values that must outlive the function or whose size isn't known in advance; it costs an allocation now and clean-up later (by a garbage collector, or by the owner in Rust). Go decides for you with **escape analysis**, Rust makes you choose (`Box`, `Vec`, `String` are the heap), and Ruby and JavaScript put almost everything on the heap, with a few clever exceptions.
+
+---
+
+## Two kinds of memory
+
+![The stack with frames for main, PlaceOrder and Total; the heap with values reached by pointers](/blog/internals/stack-and-heap.svg)
+
+The **stack** works like a pile of plates. Calling a function puts a plate (a *frame*) on top with room for its local variables; returning takes the plate off. Allocation is moving one pointer; freeing is moving it back. Nothing to track, nothing to collect, and the memory is usually already in the CPU cache.
+
+The catch: a frame is gone the moment the function returns. So anything that must **outlive** the function can't be there, and anything whose **size isn't known** when the function is compiled can't easily be there either.
+
+The **heap** is for those. Asking for heap memory means finding a free block of the right size, and later someone must notice it's no longer used and give it back. In Go, JavaScript and Ruby that's a garbage collector ([part 2](/blog/internals-garbage-collection)); in Rust it's the owner going out of scope.
+
+---
+
+## Go: the compiler decides
+
+In Go you never write "heap". The compiler runs **escape analysis**: for each value, can it prove the value isn't used after the function returns? If yes, stack. If not (it *escapes*), heap. You can ask it what it decided:
+
+```text
+$ go build -gcflags=-m ./01-memory
+main.go:17:43: &Point{...} escapes to heap
+main.go:30:13: make([]float64, n) does not escape
+main.go:40:36: i escapes to heap
+```
+
+And here's what those decisions cost, measured on 10 million calls:
+
+| Function | Allocations | Time per call | GC runs |
+| --- | --- | --- | --- |
+| return a struct (value) | 0 | 2.0 ns | 0 |
+| return a pointer to it | 1 | 13.1 ns | 62 |
+| fill a `[64]float64` array | 0 | 22.9 ns | 0 |
+| fill `make([]float64, n)` with n = 64 | 1 | 66.7 ns | 1,458 |
+| store the int 7 in an `any` | 0 | 2.7 ns | 0 |
+| store the int 1000 in an `any` | 1 | 9.2 ns | 20 |
+
+Three lessons hide in that table.
+
+**Returning a pointer moves the value to the heap.** The struct must survive after the function returns, so it escapes. For small structs, returning a value (a 24-byte copy) is much cheaper than an allocation.
+
+**A size known only at run time goes to the heap**, even when it doesn't escape. Look at line 30: "does not escape", yet the lab counted one allocation per call. The compiler can only put a slice on the stack if it knows the size; `make([]float64, n)` with a variable `n` gets heap memory. The array with a constant size stayed on the stack.
+
+**Interfaces can box.** Putting a value into an `any` (or any interface, including the arguments of `fmt.Println`) may need a heap copy. Go keeps a table for small integers 0–255, so the 7 was free and the 1000 cost an allocation.
+
+You don't need to fight escape analysis everywhere. But in a hot loop (a parser, a serializer, the inner code of a request), `-gcflags=-m` and `testing.AllocsPerRun` show exactly where allocations come from.
+
+---
+
+## Rust: you choose, and it shows
+
+Rust puts values on the stack unless you ask for the heap. The heap is in the types: `Box<T>`, `Vec<T>`, `String`, `HashMap`. The lab installed a counting allocator to see every heap allocation:
+
+| Code | Allocations | Time per call |
+| --- | --- | --- |
+| `[u64; 8]` on the stack | 0 | 1.3 ns |
+| `Box::new([u64; 8])` | 1 | 18.8 ns |
+| a `&str` literal | 0 | 0.3 ns |
+| `String::from("latte")` | 1 | 20.0 ns |
+| `format!("{} x{}", ...)` | 1 | 48.5 ns |
+| `Vec::new()` + 10 pushes | **3** | 78.3 ns |
+| `Vec::with_capacity(10)` + 10 pushes | 1 | 20.3 ns |
+
+The last two rows are worth knowing in any language. A growing vector allocates, fills up, then allocates a bigger block and copies (here from 4 to 8 to 16 slots). If you know the size, say so up front: one allocation instead of three, and four times faster. Go's `make([]T, 0, n)`, JavaScript's `new Array(n)` and Ruby's `Array.new(n)` do the same job.
+
+Freeing is also visible: when the owner goes out of scope, Rust calls `drop` and the memory is returned at that line. No collector, but the cost still exists: [part 2](/blog/internals-garbage-collection) times it.
+
+---
+
+## Ruby and JavaScript: almost everything is on the heap
+
+In Ruby, every value is an object, and objects live on the heap. But not every value is a heap object. Ruby stores small integers, most floats, symbols, `true`, `false` and `nil` *inside the pointer itself* (tagged values), so they cost nothing to create. The lab counted objects allocated per call:
+
+| Code | Objects per call |
+| --- | --- |
+| `i * 2 + 1` | 0 |
+| `i * 0.5` | 0 |
+| `:latte` | 0 |
+| `"latte"` | 1 |
+| `"latte".freeze` | 0 |
+| `"latte #{i}"` | 2 |
+| `[i, i]` | 1 |
+| `{ qty: i }` | 1 |
+| `2**64 + i` | 3 |
+
+The useful rows: every string literal is a new object unless it's frozen (the magic comment `# frozen_string_literal: true` does this for a whole file), interpolation makes two (the number's text and the result), and integers beyond 64 bits become heap-allocated big numbers.
+
+JavaScript engines work the same way from the programmer's side: objects, arrays, closures and most strings are on the heap; small integers are stored directly. V8 also runs its own escape analysis inside the JIT ([part 8](/blog/internals-execution)): an object that never leaves an optimized function may never be allocated at all. You can't control it, but it means short-lived objects in hot code are cheaper than they look.
+
+---
+
+## When it matters
+
+Most code doesn't need to care. A web request that allocates a few hundred objects spends its time waiting for the database, not in `malloc`. It matters when:
+
+- **a loop runs millions of times**: parsing, serialization, aggregation, the inner loop of a job;
+- **the garbage collector shows up in profiles** or in latency spikes ([part 2](/blog/internals-garbage-collection));
+- **memory use is higher than the data** you think you hold.
+
+Then the tools are simple: measure allocations (`AllocsPerRun`, a counting allocator, `GC.stat`, a heap snapshot in Node), size collections up front, return small values instead of pointers, and reuse buffers.
+
+---
+
+## Try it yourself
+
+Run `./run.sh 01-memory` in the lab. Then make the Go `byValue` function return a `Point` with 100 fields instead of 3. Does the value version stay faster than the pointer? At what size does copying start to lose?
+
+---
+
+## Remember
+
+- The **stack** is free and short-lived; the **heap** costs an allocation now and clean-up later.
+- **Go** decides with escape analysis; see it with `-gcflags=-m`. Pointers, unknown sizes and interfaces push values to the heap.
+- **Rust** makes the heap visible in the types (`Box`, `Vec`, `String`).
+- **Ruby and JavaScript** put objects on the heap but store small numbers, symbols and booleans inside the pointer.
+- **Size collections up front**: one allocation instead of three.
+
+Everything on the heap has to be cleaned up by someone. [Part 2: garbage collection, and what makes it expensive](/blog/internals-garbage-collection).

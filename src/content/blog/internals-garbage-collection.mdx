@@ -1,0 +1,120 @@
+---
+title: "Garbage Collection: What It Costs and Why"
+excerpt: "Five million pieces of garbage cost Go about 3 ms of pauses. One full collection with two million live objects cost 12 ms, and the same data without pointers cost 0.16 ms. The collector's bill depends on what you keep, not what you throw away."
+publishedAt: 2026-12-28T17:02:00Z
+readingTime: 6
+tags: ["languages", "internals", "memory", "gc", "learning"]
+series: internals
+level: Memory
+---
+
+"Garbage collection is slow" is one of those things everybody has heard. And yet a Go program in the lab created five million short-lived objects, and the garbage collector's stop-the-world pauses added up to about **3 milliseconds**. Then the same collector took **12 milliseconds** for a single collection, while doing almost nothing.
+
+What changed wasn't the garbage. It was what the program *kept*.
+
+**The short version:** a tracing garbage collector finds live objects by following pointers from the **roots** (stacks and globals); everything it doesn't reach is garbage and gets reused. So the work is proportional to **live objects with pointers**, not to garbage. Short-lived garbage is cheap, especially with a **generational** collector (V8, Ruby) that checks young objects often and old ones rarely. A big, pointer-rich live heap is what makes collections expensive. Go lets you trade memory for fewer collections (`GOGC`); Rust has no collector and frees memory at a line you can see, which has its own two costs.
+
+---
+
+## How a collector decides
+
+![Roots pointing to objects; reachable ones are marked and kept, unreachable ones are swept](/blog/internals/gc-mark.svg)
+
+Most collectors in use today are **tracing** collectors, and most of them do some form of **mark and sweep**:
+
+1. **Mark**: start from the roots (every goroutine or thread's stack, the globals, the CPU registers), follow every pointer, and mark each object reached.
+2. **Sweep**: every object not marked is unreachable, so its memory can be reused.
+
+The cost of marking is following pointers through live objects. Garbage is never visited at all: it's simply whatever is left unmarked. That's the key to everything below.
+
+---
+
+## Garbage is cheap
+
+The lab created 5 million short-lived orders (each with a pointer and a small slice) with Go's collector at three settings. `GOGC` says how much the heap may grow, relative to the live data, before the next collection:
+
+| Setting | Collections | Total time | Stop-the-world pauses | Heap up to |
+| --- | --- | --- | --- | --- |
+| `GOGC=25` | 372 | 200 ms | 9.3 ms | 1 MB |
+| `GOGC=100` (default) | 105 | 138 ms | 2.5 ms | 3 MB |
+| `GOGC=400` | 25 | 143 ms | 0.6 ms | 14 MB |
+| GC off | 0 | 144 ms | 0 | 377 MB |
+
+Two things stand out. First, turning the collector **off** didn't make the program faster: allocating is most of the cost, and with nothing alive, each collection is quick. Second, the setting is a **memory-for-CPU trade**: a higher `GOGC` means fewer collections and more memory. With the collector off, the heap grew to 377 MB for data that never exceeded a few kilobytes alive.
+
+Go's collector runs mostly **at the same time** as your code, on other cores; the stop-the-world pauses are short phases at the start and end. That's why the pauses are a few milliseconds in total, not per collection.
+
+Node and Ruby showed the same pattern, with a different design: a **generational** collector, which assumes most objects die young (true for most programs) and checks the young ones often and cheaply:
+
+| Runtime | Short-lived objects | Young collections | Old (full) collections | Time in GC |
+| --- | --- | --- | --- | --- |
+| Node | 5 million | 268 | 0 | 6.8 ms |
+| Ruby | 2 million | 742 | 0 | 68 ms |
+
+Hundreds of collections, none of them full, a few percent of the run.
+
+---
+
+## Live pointers are expensive
+
+Now the other side. The lab timed one **full** collection, with nothing alive, with 2 million live objects, and with the same amount of data in a form that has no pointers inside:
+
+| What's alive | Go | Node | Ruby |
+| --- | --- | --- | --- |
+| nothing | 0.15 ms | 0.98 ms | 0.45 ms |
+| 2 million small objects | **12.3 ms** | **16.7 ms** | **48.8 ms** |
+| the same bytes, no pointers (one big slice, typed array or string) | 0.16 ms | 0.87 ms | 0.48 ms |
+
+Same amount of memory, 80× difference. Two million objects means two million things to visit and mark. One big block of numbers is one object, and the collector knows there are no pointers inside, so there's nothing to follow.
+
+This is why large in-memory caches are the classic GC problem: millions of live entries, each with pointers (keys, strings, nested structs), marked again on every full collection. Common fixes:
+
+- **Fewer pointers**: store numbers instead of pointers, use arrays of structs instead of arrays of pointers, keep ids instead of references.
+- **Keep it out of the heap**: an external cache (Redis), memory-mapped files, or off-heap buffers.
+- **Raise the limit carefully**: Go's `GOMEMLIMIT` lets the collector run less often while staying under a memory cap.
+
+---
+
+## Rust: no collector, two consequences
+
+Rust frees memory when the owner goes out of scope. No marking, no pauses, no collector threads. But two things don't disappear.
+
+**Freeing still takes time, at a known line.** The lab built a vector of 5 million boxes (93 ms) and then dropped it: **45 ms**, all at once, on the line where the vector went out of scope. It's predictable, which is often what matters, but a big structure dropped in the middle of a request still pauses that request.
+
+**Cycles leak.** For shared ownership Rust has reference counting (`Rc`, `Arc`): memory is freed when the count reaches zero. If a parent points to a child and the child points back to the parent with another `Rc`, neither count ever reaches zero:
+
+| 1,000 parent/child pairs, all out of scope | Nodes freed |
+| --- | --- |
+| child points back with `Rc` | **0 of 2,000** |
+| child points back with `Weak` | 2,000 of 2,000 |
+
+A `Weak` pointer doesn't count as ownership, which breaks the cycle. A tracing collector handles cycles on its own, because it only asks "is this reachable from a root?". (Python and Swift also use reference counting; Python adds a cycle detector on top, Swift relies on `weak` like Rust.)
+
+---
+
+## Reading GC problems
+
+When a service shows latency spikes or high memory, a few numbers usually point at the cause:
+
+- **Collections per second and time in GC**: Go's `GODEBUG=gctrace=1`, Node's `--trace-gc`, Ruby's `GC.stat`. A few percent is normal.
+- **Live heap after a collection**: if it keeps growing, something holds on to objects (a leak, or a cache without a limit).
+- **Allocation rate**: lots of short-lived garbage is usually fine; it's cheap to collect. Reduce it in hot paths ([part 1](/blog/internals-memory)), not everywhere.
+- **Full or old-generation collections**: in generational runtimes these are the expensive ones, and they scale with the live heap.
+
+---
+
+## Try it yourself
+
+Run `./run.sh 02-gc`. Then change Go's `pointers()` function to store `Order` values in a `[]Order` instead of `[]*Order` (one object holding all of them). How long does the full collection take now?
+
+---
+
+## Remember
+
+- A tracing collector **follows pointers from the roots**; garbage is never visited.
+- **Short-lived garbage is cheap**, especially with a generational collector.
+- **Live objects with pointers are expensive**: 2 million of them cost 12–49 ms per full collection; the same bytes without pointers cost under 1 ms.
+- `GOGC` trades **memory for CPU**; turning the collector off saved nothing here and used 100× the memory.
+- Rust frees at a **known line** (still costs time) and **reference cycles leak** without `Weak`.
+
+The collector runs on other cores. But how do your own tasks share those cores? [Part 3: goroutines, threads, the event loop and the GVL](/blog/internals-concurrency).

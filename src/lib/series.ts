@@ -51,6 +51,11 @@ export const SERIES = {
     description:
       'How to arrange the code inside one application so it stays easy to change: coupling, layers, dependency injection, ports and adapters, design patterns, domain-driven design, monoliths and services, and refactoring. One coffee-shop order, written badly and then better, measured every time.',
   },
+  internals: {
+    title: 'Language Internals',
+    description:
+      'What your language does under the code you write: memory, garbage collection, concurrency, strings, numbers, hash maps, errors and how code is run. The same question asked in Go, Rust, TypeScript and Ruby, and measured.',
+  },
 } as const
 
 export type SeriesKey = keyof typeof SERIES

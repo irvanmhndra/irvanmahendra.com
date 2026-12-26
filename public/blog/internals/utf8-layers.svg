@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Bytes, code points, characters</title>
+<desc id="d">The text café written with a separate accent, plus a thumbs up with a skin tone: 14 bytes in UTF-8, 7 code points, 5 characters a person sees. Go and Rust count 14, JavaScript 9, Ruby 7.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="520" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Bytes, code points, characters</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">three lengths of one string</text>
+<text x="500" y="118" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">"café" with e + accent, and a thumbs up</text>
+<text x="60" y="192" font-size="14" font-weight="700" fill="#1f2937" text-anchor="start">bytes (UTF-8)</text>
+<rect x="250" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="270.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">63</text>
+<rect x="294" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="314.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">61</text>
+<rect x="338" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="358.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">66</text>
+<rect x="382" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="402.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">65</text>
+<rect x="426" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="446.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">cc</text>
+<rect x="470" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="490.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">81</text>
+<rect x="514" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="534.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">f0</text>
+<rect x="558" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="578.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">9f</text>
+<rect x="602" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="622.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">91</text>
+<rect x="646" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="666.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">8d</text>
+<rect x="690" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="710.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">f0</text>
+<rect x="734" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="754.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">9f</text>
+<rect x="778" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="798.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">8f</text>
+<rect x="822" y="160" width="40" height="48" rx="6" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="842.0" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">be</text>
+<text x="60" y="282" font-size="14" font-weight="700" fill="#1f2937" text-anchor="start">code points</text>
+<rect x="250" y="250" width="40" height="48" rx="6" fill="#fff3c4" stroke="#1f2937" stroke-width="2"/>
+<text x="270.0" y="280" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">c</text>
+<rect x="294" y="250" width="40" height="48" rx="6" fill="#fff3c4" stroke="#1f2937" stroke-width="2"/>
+<text x="314.0" y="280" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">a</text>
+<rect x="338" y="250" width="40" height="48" rx="6" fill="#fff3c4" stroke="#1f2937" stroke-width="2"/>
+<text x="358.0" y="280" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">f</text>
+<rect x="382" y="250" width="40" height="48" rx="6" fill="#fff3c4" stroke="#1f2937" stroke-width="2"/>
+<text x="402.0" y="280" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">e</text>
+<rect x="426" y="250" width="84" height="48" rx="6" fill="#fff3c4" stroke="#1f2937" stroke-width="2"/>
+<text x="468.0" y="280" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">accent</text>
+<rect x="514" y="250" width="172" height="48" rx="6" fill="#fff3c4" stroke="#1f2937" stroke-width="2"/>
+<text x="600.0" y="280" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">👍</text>
+<rect x="690" y="250" width="172" height="48" rx="6" fill="#fff3c4" stroke="#1f2937" stroke-width="2"/>
+<text x="776.0" y="280" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">🏾</text>
+<text x="60" y="372" font-size="14" font-weight="700" fill="#1f2937" text-anchor="start">characters you see</text>
+<rect x="250" y="340" width="40" height="48" rx="6" fill="#d7efe9" stroke="#1f2937" stroke-width="2"/>
+<text x="270.0" y="370" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">c</text>
+<rect x="294" y="340" width="40" height="48" rx="6" fill="#d7efe9" stroke="#1f2937" stroke-width="2"/>
+<text x="314.0" y="370" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">a</text>
+<rect x="338" y="340" width="40" height="48" rx="6" fill="#d7efe9" stroke="#1f2937" stroke-width="2"/>
+<text x="358.0" y="370" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">f</text>
+<rect x="382" y="340" width="128" height="48" rx="6" fill="#d7efe9" stroke="#1f2937" stroke-width="2"/>
+<text x="446.0" y="370" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">é</text>
+<rect x="514" y="340" width="348" height="48" rx="6" fill="#d7efe9" stroke="#1f2937" stroke-width="2"/>
+<text x="688.0" y="370" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">👍🏾</text>
+<text x="500" y="446" font-size="14" font-weight="600" fill="#6b7280" text-anchor="middle">Go and Rust len: 14   ·   JavaScript .length: 9   ·   Ruby length: 7   ·   what a person counts: 5</text>
+<text x="500" y="492" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Three honest answers to "how long is this string?" Know which one your language gives.</text>
+</svg>

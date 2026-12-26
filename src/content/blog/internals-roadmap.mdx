@@ -1,0 +1,67 @@
+---
+title: "Language Internals: What Runs Under Your Code"
+excerpt: "Why does a goroutine cost 2.5 KB and a Ruby thread 70 KB? Why does JavaScript turn order 9007199254740993 into ...992? Eight parts, four languages, one question each, and a lab that measures the answer."
+publishedAt: 2026-12-28T17:00:00Z
+readingTime: 3
+tags: ["languages", "internals", "learning"]
+series: internals
+---
+
+You can write good code for years without knowing how your language works inside. Then one day an API returns the wrong order id, a Node server stops answering for a second, a Go service uses 4 GB for 400 MB of data, or a Ruby job gets no faster with eight threads. Each of those is the language doing exactly what it was designed to do, and each one is a surprise if you don't know the design.
+
+This series looks under the code. Not compiler theory, but the handful of decisions every language makes for you, and what they cost in practice.
+
+**The short version:** every language decides **where values live** (stack or heap), **who frees them** (a garbage collector or the owner), **how many things run at once**, what a **string** and a **number** really are, how its **hash map** behaves, what an **error** is, and whether code is **compiled, interpreted or JIT-compiled**. The series asks each question in Go, Rust, TypeScript (Node) and Ruby, side by side, and measures the answers.
+
+---
+
+## Eight questions
+
+```mermaid
+flowchart TB
+  C["your code"] --> M["1. where do values live?<br/>stack, heap, escape analysis"]
+  M --> G["2. who cleans up?<br/>garbage collection"]
+  G --> Q["3. how many at once?<br/>threads, goroutines, event loop"]
+  Q --> S["4. what is a string?<br/>bytes, code points, characters"]
+  S --> N["5. what is a number?<br/>overflow, floats, big ids"]
+  N --> H["6. how does a map work?<br/>order, growth, collisions"]
+  H --> E["7. what is an error?<br/>values, exceptions, panics"]
+  E --> X["8. how is it run?<br/>compiled, interpreted, JIT"]
+```
+
+| Part | What the lab measures |
+| --- | --- |
+| 1. [Stack, heap and escape analysis](/blog/internals-memory) | A pointer costs 7× a value in Go; which Ruby values allocate at all |
+| 2. [Garbage collection](/blog/internals-garbage-collection) | A full collection takes 0.15 ms or 12 ms depending on live pointers, not garbage |
+| 3. [Concurrency models](/blog/internals-concurrency) | 100,000 goroutines in about 60 ms; 10,000 OS threads fail; Ruby threads on CPU work |
+| 4. [Strings](/blog/internals-strings) | One emoji: 8 bytes, 4 JavaScript units, 2 code points, 1 character |
+| 5. [Numbers](/blog/internals-numbers) | An order id changed by JSON; −7 / 2 gives three answers |
+| 6. [Hash maps](/blog/internals-hash-maps) | Random order on purpose; a 29 ms pause on one insert; a bad hash 1,887× slower |
+| 7. [Errors](/blog/internals-errors) | A failure costs 2 ns as a value and 20 µs as a caught panic |
+| 8. [Compiled, interpreted, JIT](/blog/internals-execution) | One loop from 26 ms to 1.1 s; why YJIT did nothing until the method was called 30 times |
+
+---
+
+## The lab
+
+Each part has one small program per language, in a folder with a `run.sh` that runs them all. No packages, no database: just Go 1.25, Rust 1.95, Node 24 and Ruby 4.0 on one laptop (an Apple Silicon machine with 4 performance and 4 efficiency cores).
+
+Timings change between runs and between machines. Read them as shapes ("10× slower", "grows with live data"), not as benchmarks. Where a number is just an illustration, the article says so.
+
+---
+
+## Why four languages
+
+Because the differences teach the most. Go, Rust, JavaScript and Ruby answer the same questions in different ways: a GC or ownership, goroutines or an event loop or a global lock, UTF-8 or UTF-16, exceptions or values. Seeing the same program behave four ways makes each design visible in a way one language alone doesn't.
+
+You don't need to know all four. Every part explains each answer in plain terms, and the code comes in tabs: pick the language you know.
+
+---
+
+## Remember
+
+- Every language makes the same few **decisions** for you. Knowing them explains most "weird" behaviour.
+- The series **measures**: four languages, same question, real numbers.
+- Read timings as **shapes**, not benchmarks.
+
+Start where every value starts: in memory. [Part 1: stack, heap and escape analysis](/blog/internals-memory).

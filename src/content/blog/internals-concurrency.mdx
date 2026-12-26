@@ -1,0 +1,120 @@
+---
+title: "Goroutines, Threads, the Event Loop and the GVL"
+excerpt: "100,000 waiting goroutines started in 54 ms at 2.6 KB each. 10,000 OS threads stopped at 4,095. A Node timer was 70 ms late while one function computed, and eight Ruby threads did CPU work in eight times the time of one. Four answers to running many things at once."
+publishedAt: 2026-12-28T17:03:00Z
+readingTime: 6
+tags: ["languages", "internals", "concurrency", "learning"]
+series: internals
+level: Running code
+---
+
+A server spends most of its life waiting: for the database, for another API, for the next byte from a slow phone. While one request waits, it should be serving others. Every language has a way to do that, and they're surprisingly different: Go starts goroutines, Rust (by default) starts operating system threads, Node runs one thread with an event loop, and Ruby has real threads with a lock that lets only one run Ruby code at a time.
+
+Each design is great at one thing and has a sharp edge somewhere else. The lab measured both sides for each: lots of tasks that **wait**, and a few tasks that **compute**.
+
+**The short version:** for **waiting**, cheap tasks win: Go's goroutines (2.6 KB each) and Node's async functions (0.35 KB) handle 100,000 at once; OS threads cost more memory each and hit an operating system limit (here at about 4,000 per process). For **computing**, you need real parallelism: Go and Rust use every core automatically; Node needs worker threads, and one long computation on the main thread freezes everything; Ruby threads take turns on CPU work because of the **GVL**, and Ractors are the way around it.
+
+---
+
+## Three designs
+
+![Go spreads goroutines over threads on every core; Node runs an event loop on one thread; Ruby threads take turns holding the GVL](/blog/internals/concurrency-models.svg)
+
+- **OS threads** (Rust's `std::thread`, Java's classic threads, Ruby's threads): the operating system schedules them on cores. Real parallelism, but each thread has a kernel structure and its own stack, and switching between them goes through the kernel.
+- **Green threads** (Go's goroutines; also Java's virtual threads, Erlang processes): the language's runtime runs many small tasks on a few OS threads. A goroutine that waits for the network is parked, and its OS thread picks up another goroutine.
+- **An event loop** (Node, Python's asyncio, Rust's async runtimes): one thread runs callbacks one after another. Waiting for I/O is handed to the operating system, and the loop moves on. `async`/`await` is syntax over this.
+
+Ruby is a fourth case: OS threads, but with a **Global VM Lock (GVL)** that only one thread can hold while running Ruby code.
+
+---
+
+## Lots of tasks that wait
+
+The lab started tasks that do nothing but wait for a signal, like requests waiting for a database:
+
+| Runtime | Tasks | Time to start them | Memory per task |
+| --- | --- | --- | --- |
+| Go goroutines | 100,000 | 54 ms | 2.6 KB |
+| Node async functions | 100,000 | 30 ms | 0.35 KB |
+| Rust OS threads (64 KB stacks) | 1,000 | 8 ms | 16.9 KB |
+| Ruby threads | 1,000 | 36 ms | 70 KB |
+| Rust OS threads | 10,000 | **failed after 4,095** | |
+| Ruby threads | 10,000 | **failed after 4,094** | |
+
+(Memory for threads is what the process actually touched, measured from the outside; a thread *reserves* more address space than that.)
+
+The failure is the interesting row. macOS allows 4,096 threads per process by default; Linux has its own limits. "One thread per connection" works for hundreds of connections, not for a hundred thousand. That's the problem goroutines and event loops were built for: a waiting goroutine is a few kilobytes of stack that grows only if needed, and a waiting async function is a small object holding its local variables.
+
+Ruby threads do overlap while waiting. Eight threads that each `sleep 0.2` finished in 206 ms, not 1.6 s: the GVL is released during I/O and sleep. So a Ruby web server with threads (like Puma's default) serves requests concurrently as long as they're mostly waiting for the database.
+
+---
+
+## A few tasks that compute
+
+Now CPU work: a recursive Fibonacci per task, sized so one task takes about 50 ms. On a machine with 8 cores (4 fast, 4 efficient):
+
+| Runtime | 1 task | 4 tasks | 8 tasks |
+| --- | --- | --- | --- |
+| Go goroutines | 47 ms | 50 ms (1.1×) | 67 ms (1.4×) |
+| Rust threads | 41 ms | 44 ms (1.0×) | 58 ms (1.3×) |
+| Node worker threads | about 64 ms | 70 ms (1.1×) | 110 ms (1.7×) |
+| Ruby threads | 57 ms | 231 ms (**4.0×**) | 459 ms (**8.0×**) |
+| Ruby Ractors | 57 ms | 63 ms (1.1×) | 90 ms (1.6×) |
+
+Go and Rust used every core without being asked: four tasks in the time of one. (Eight took longer because half the cores are the slower efficient ones.)
+
+**Ruby threads took exactly four and eight times as long**: the GVL let one thread compute at a time, so the threads simply took turns. That's not a bug; it's what keeps C extensions and the interpreter's internals safe without fine-grained locks. For CPU-heavy Ruby, the answers are more processes (what Puma's workers and Sidekiq do), or **Ractors**, which have no shared mutable state and therefore no shared lock: the same work ran in parallel.
+
+---
+
+## The event loop's sharp edge
+
+Node's event loop runs one callback at a time. If one callback computes for 80 ms, nothing else runs for 80 ms: no timers, no other requests, no health checks. The lab set a timer to tick every 10 ms, then called one CPU-heavy function on the main thread:
+
+```text
+computing took 79 ms; longest gap between ticks: 80 ms (should be 10)
+```
+
+On a server, that's every other request waiting 80 ms behind one. The usual causes are innocent-looking: a big `JSON.parse`, sorting a large array, a regular expression with heavy backtracking, synchronous crypto. The fix is to keep the main thread for coordination and move real computation to **worker threads**, which have their own event loop and run in parallel (the "Node worker threads" row above). Four tasks took 266 ms on the main thread and 70 ms on four workers.
+
+```mermaid
+sequenceDiagram
+  participant L as event loop
+  participant A as request A
+  participant B as request B
+  A->>L: await db.query() (gives the thread back)
+  B->>L: runs while A waits
+  Note over L: fine: waiting overlaps
+  A->>L: JSON.parse(5 MB)
+  Note over L: nothing else runs until it's done
+  B-->>L: waiting...
+```
+
+---
+
+## Which one for what
+
+| You mostly... | Good fit | Watch out for |
+| --- | --- | --- |
+| wait on I/O, many connections | goroutines, async/await (Node, Rust async), Ruby threads up to a point | thread-per-connection hitting OS limits |
+| compute on several cores | Go, Rust threads, Node workers, Ruby processes or Ractors | Ruby threads (GVL), Node main thread |
+| mix both | Go (both for free); Node with workers for the heavy parts | one slow callback blocking an event loop |
+
+And in every model, shared data still needs care: two goroutines or threads changing the same map need a lock or a channel. Even Ruby's GVL doesn't make `count += 1` safe across threads, because the lock can switch between the read and the write.
+
+---
+
+## Try it yourself
+
+Run `./run.sh 03-concurrency`. Then make Ruby's CPU task call `sleep 0` every 1,000 iterations, and watch whether the threads still take turns. And in Node, replace `fib(35)` with `JSON.parse` of a 20 MB string: how late is the timer?
+
+---
+
+## Remember
+
+- **Waiting** is cheap with goroutines (2.6 KB) and async functions (0.35 KB). OS threads cost more and hit a **per-process limit** (about 4,000 here).
+- **Computing** needs real parallelism: Go and Rust use every core; Node needs **workers**; Ruby threads **take turns** (the GVL), Ractors or processes don't.
+- One long computation on Node's main thread **blocks everything**: 80 ms without a single timer tick.
+- Shared data needs a **lock or a channel** in every model.
+
+Tasks pass data around, and a lot of that data is text. What is a string, really? [Part 4: bytes, code points and characters](/blog/internals-strings).

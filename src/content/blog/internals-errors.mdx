@@ -1,0 +1,196 @@
+---
+title: "Errors: Values, Exceptions and Panics"
+excerpt: "A failed parse cost 2 ns as a Rust Result and 20 µs as a caught panic. A JavaScript Error spent most of its 2.4 µs recording a stack trace. And one forgotten promise rejection ended a Node process. Four ways to say 'that didn't work', measured."
+publishedAt: 2026-12-28T17:07:00Z
+readingTime: 5
+tags: ["languages", "internals", "errors", "learning"]
+series: internals
+level: Running code
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Every language needs a way for a function to say "I couldn't do that": the quantity wasn't a number, the payment was declined, the file wasn't there. There are two big families. In **Go and Rust**, an error is a normal **value** that the function returns, and the caller decides what to do with it. In **JavaScript and Ruby**, an error is **thrown**: it jumps up the call stack until something catches it. Both families also have a third thing, a **panic** or a crash, for bugs that shouldn't happen at all.
+
+The difference shows up in three places: what the code looks like, what it costs when things fail often, and what happens when someone forgets to handle the error.
+
+**The short version:** errors as **values** are cheap (a few nanoseconds) and visible in every function signature, at the cost of more code to pass them along. **Exceptions** keep the happy path clean but cost microseconds per failure, mostly to record a **stack trace**, and nothing in a signature tells you what might be thrown. **Panics** (Go, Rust) are for bugs: catching them works but is slow (20 µs in Rust) and not meant for normal failures. And a **forgotten** error does very different things: ignored silently, a compiler warning, or a crashed process.
+
+---
+
+## The same function, four ways
+
+<CodeTabs>
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+)
+
+var ErrBadQty = errors.New("bad quantity")
+
+func parseQty(s string) (int, error) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("parse %q: %w", s, ErrBadQty)
+	}
+	return n, nil
+}
+
+func main() {
+	_, err := parseQty("x")
+	fmt.Println(err, errors.Is(err, ErrBadQty)) // parse "x": bad quantity true
+}
+```
+
+```ts
+class BadQty extends Error {}
+
+function parseQty(s: string): number {
+  const n = Number(s)
+  if (!Number.isInteger(n) || n <= 0) throw new BadQty(`parse "${s}": bad quantity`)
+  return n
+}
+
+try {
+  parseQty('x')
+} catch (e) {
+  console.log((e as Error).message, e instanceof BadQty) // parse "x": bad quantity true
+}
+```
+
+```rust
+#[derive(Debug, PartialEq)]
+enum QtyError {
+    NotANumber,
+    NotPositive,
+}
+
+fn parse_qty(s: &str) -> Result<u32, QtyError> {
+    let n: u32 = s.parse().map_err(|_| QtyError::NotANumber)?;
+    if n == 0 {
+        return Err(QtyError::NotPositive);
+    }
+    Ok(n)
+}
+
+fn main() {
+    println!("{:?}", parse_qty("x")); // Err(NotANumber)
+    println!("{:?}", parse_qty("2")); // Ok(2)
+}
+```
+
+```ruby
+class BadQty < StandardError; end
+
+def parse_qty(s)
+  n = Integer(s, exception: false)
+  raise BadQty, %(parse "#{s}": bad quantity) unless n&.positive?
+
+  n
+end
+
+begin
+  parse_qty("x")
+rescue BadQty => e
+  puts e.message # parse "x": bad quantity
+end
+```
+
+</CodeTabs>
+
+Go returns `(value, error)` and the caller checks `err != nil`. Wrapping with `%w` adds context ("parse "x": ...") and `errors.Is` still finds the original. Rust returns a `Result`, an enum that's either `Ok` or `Err`, and `?` passes an error up in one character. JavaScript and Ruby throw, and the caller (or someone above it) catches.
+
+```mermaid
+flowchart TB
+  subgraph values["errors as values (Go, Rust)"]
+    A1["handler"] --> B1["service"] --> C1["parse: return err"]
+    C1 -. "returned" .-> B1 -. "returned" .-> A1
+  end
+  subgraph thrown["exceptions (JavaScript, Ruby)"]
+    A2["handler: catch"] --> B2["service"] --> C2["parse: throw"]
+    C2 -. "jumps straight up" .-> A2
+  end
+```
+
+---
+
+## What a failure costs
+
+When errors are rare, cost doesn't matter. When they're common (validating every row of an import, parsing user input, a cache miss modelled as an error), it does. The lab made a million calls that all fail, at a call depth of 1 and of 50 (like a check deep inside a service):
+
+| Style | Depth 1 | Depth 50 |
+| --- | --- | --- |
+| Rust: return `Err` | 2 ns | 1 ns |
+| Go: return a shared error value | 41 ns | 307 ns |
+| Go: return `fmt.Errorf` (wrapped) | 146 ns | 427 ns |
+| Go: `panic` + `recover` | 123 ns | 802 ns |
+| Rust: `panic` + `catch_unwind` | **20,318 ns** | 20,193 ns |
+| JavaScript: return a result object | 25 ns | 447 ns |
+| JavaScript: `throw new Error` | 2,434 ns | 3,398 ns |
+| JavaScript: throw a plain object | 347 ns | 2,147 ns |
+| Ruby: return `nil` | 166 ns | 1,155 ns |
+| Ruby: `raise` + `rescue` | 580 ns | 2,222 ns |
+| Ruby: `raise` with an empty backtrace | 453 ns | 1,666 ns |
+
+(The depth-50 numbers include 50 function calls each way; compare rows at the same depth. Rust's compiler flattened the recursion, which is why depth 50 isn't slower there.)
+
+Three things to take away:
+
+- **A JavaScript `Error` is mostly its stack trace.** Throwing a plain object cost 347 ns; throwing an `Error` cost 2,434 ns, because creating an `Error` captures the stack. That's worth it for real failures (you want the trace in the logs) and wasteful for expected ones.
+- **Ruby's backtrace is part of the cost too**, and it grows with depth. Exceptions for control flow in a hot loop (like `Integer("x") rescue nil` per row) add up.
+- **Rust's panic is 10,000× its `Result`.** Unwinding is designed to be rare. Panics are for "this can't happen" (a broken invariant, an index out of range), not for "the user typed a letter".
+
+---
+
+## What a forgotten error does
+
+This is where the families differ the most.
+
+**Go**: an ignored error compiles fine. `parseQty("x")` on its own, or `n, _ := parseQty("x")`, is legal, and `n` is just 0. Linters (`errcheck`, part of most setups) catch the first form; the second is an explicit choice.
+
+**Rust**: `Result` is marked `#[must_use]`, so ignoring one gives a compiler warning, and you can't get the value out without deciding what happens on `Err` (`?`, `match`, `unwrap`). The type system makes "forgot to check" hard to write.
+
+**Ruby**: an unhandled exception goes up to the top. In a web request, the framework catches it and returns a 500; in a script or a job, the process prints the backtrace and exits (or the job is retried).
+
+**JavaScript**: synchronous throws behave like Ruby. But a **rejected promise that nobody handles** is special. The lab started a Node process with a rejected promise and a timer:
+
+```text
+Promise.reject(new Error('payment failed')); setTimeout(() => console.log('still running'), 100)
+
+exit code 1; printed "still running": false
+first line of the error: Error: payment failed
+```
+
+Since Node 15, an unhandled rejection **ends the process**. A server that does `sendReceipt(order)` without `await` or `.catch()`, where the email provider sometimes fails, will crash on the first failure and drop every in-flight request. Always `await` or attach a `.catch`, and add a global `process.on('unhandledRejection')` handler for logging.
+
+---
+
+## Choosing well, in any language
+
+- **Expected failures are data.** Bad input, not found, declined payment: return them (Go, Rust), or use a result object or specific exception class that callers expect (JavaScript, Ruby).
+- **Bugs crash loudly.** A nil where there can't be one, an impossible state: panic, assert, raise. Don't catch them to "keep going".
+- **Add context once, at each boundary.** "parse quantity on line 42 of orders.csv: bad quantity" beats a bare "bad quantity", but wrapping at every level gives unreadable chains.
+- **Don't leak internals to users** ([backend series](/blog/backend-api-design)): log the full error, return a generic message.
+- **Avoid exceptions for control flow in hot loops**, especially `new Error` in JavaScript.
+
+---
+
+## Try it yourself
+
+Run `./run.sh 07-errors`. Then in the JavaScript lab, set `Error.stackTraceLimit = 0` before the loop and run again: how much of the cost was the stack trace? And in Go, call `parseQty("x")` without using its result, then run `go vet` and a linter.
+
+---
+
+## Remember
+
+- **Values** (Go, Rust): cheap, visible in signatures, more code. **Exceptions** (JavaScript, Ruby): clean happy path, microseconds per failure, invisible in signatures.
+- A JavaScript `Error` spends most of its cost **capturing the stack**: 2.4 µs against 0.35 µs for a plain object.
+- **Panics are for bugs**: a caught Rust panic cost 20 µs, 10,000× a `Result`.
+- **Forgotten errors**: Go ignores them, Rust warns, Ruby and JavaScript raise to the top, and an **unhandled promise rejection ends a Node process**.
+
+One last question: how does any of this code actually run? [Part 8: compiled, interpreted and JIT](/blog/internals-execution).
