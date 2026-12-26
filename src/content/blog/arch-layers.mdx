@@ -1,0 +1,143 @@
+---
+title: "Layers: Who May Know About Whom"
+excerpt: "Layers only help if the arrows point one way. Three 'quick fixes' made the shop's rules depend on a database driver and pulled 218 packages into a function that adds up prices. A program of under 100 lines now checks the rules on every build."
+publishedAt: 2026-12-28T15:02:00Z
+readingTime: 5
+tags: ["architecture", "design", "learning"]
+series: architecture
+level: The basics
+---
+
+Every codebase that says it has layers has a folder for each: `handlers`, `services`, `repositories`, `models`. And in a lot of them, if you open the "model" file, the first lines import the database driver, the HTTP library and a logging client. The folders say layers. The imports say one big ball.
+
+[Part 1](/blog/arch-coupling-and-cohesion) split the order feature into pieces. That's half of it. The other half is the **direction**: which piece may know about which. Get that wrong and the pieces are just the same knot spread over more files.
+
+**The short version:** a layered app has a direction. The outer layers (HTTP, database, message providers) depend on the inner ones (the use case, the rules), never the other way round. The rules know nothing about how they're called or where data is stored. That direction is easy to lose one "quick fix" at a time, so check it with a program, not in code review.
+
+---
+
+## The shop, in packages
+
+From this part on, the lab's shop is split into packages, one per layer:
+
+```mermaid
+flowchart TB
+  web["web<br/>HTTP in"] --> app
+  csv["csvimport<br/>CSV in"] --> app
+  app["app<br/>the use case + its interfaces"] --> domain["domain<br/>the rules"]
+  pg["postgres<br/>storage"] --> app
+  mem["memory<br/>storage for tests"] --> app
+  wa["whatsapp<br/>receipts"] --> domain
+```
+
+Look at the arrows. Every arrow points **inward**, towards `app` and `domain`. The web handler knows the use case. The Postgres store knows the use case's interfaces, because it implements them. But `domain` imports nothing of ours, and `app` imports only `domain`.
+
+The rules, written as a table:
+
+| Package | May import (of ours) | May not import |
+| --- | --- | --- |
+| `domain` | nothing | anything with HTTP, SQL, files |
+| `app` | `domain` | the same |
+| `postgres`, `memory` | `app`, `domain` | other adapters |
+| `whatsapp` | `domain` | other adapters |
+| `web`, `csvimport` | `app`, `domain` | other adapters |
+
+---
+
+## Wait, the store points inward?
+
+This is the part that surprises people. The use case needs to save orders, so surely it depends on the database code?
+
+It needs *something* that saves orders. So `app` defines what it needs, as an interface, in its own package:
+
+```text
+Tx: an interface, defined in the app package, owned by the use case
+  Product(name)               -> price, stock
+  TakeStock(name, qty)
+  SaveOrder(customer, total)  -> order id
+```
+
+And the `postgres` package implements it. So the dependency in the code goes from `postgres` to `app`, even though at runtime `app` calls `postgres`. The control flows outward; the source code dependency points inward. This trick has a name, the **dependency inversion principle**, and it's the whole reason the rules can be tested without a database.
+
+```mermaid
+flowchart LR
+  subgraph runtime["at runtime"]
+    A1["use case"] -- "calls" --> P1["Postgres store"]
+  end
+  subgraph code["in the source code"]
+    P2["postgres package"] -- "imports, implements" --> A2["app package:<br/>interface Tx"]
+  end
+```
+
+---
+
+## Three quick fixes
+
+Directions erode slowly. The lab has a copy of the shop's rules after three changes that each made sense on the day:
+
+1. **"Total should look up the price itself."** So `domain` gets a database connection and runs a query.
+2. **"This error needs a status code, and the helper is right here."** So `domain` imports `net/http` to return `400`.
+3. **"We only ever send WhatsApp, an interface is overkill."** So `app` imports the WhatsApp client directly.
+
+A short program in the lab reads every package's imports (`go list -json`) and checks them against the table above:
+
+```text
+the shop app:           0 problems
+
+after three quick fixes:
+  shortcut/app imports shop/whatsapp:      app may not know about whatsapp
+  shortcut/domain imports pgx/v5/pgxpool:  the core may not know about the outside
+  shortcut/domain imports net/http:        the core may not know about the outside
+  3 problems
+```
+
+And here's what those fixes cost, measured as everything the compiler has to pull in to build that one package:
+
+| Package | Packages pulled in | Not from the standard library |
+| --- | --- | --- |
+| `shop/domain` (the rules) | 28 | 0 |
+| `shop/app` (the use case) | 41 | 1 (our domain) |
+| `shortcut/domain` (rules after the fixes) | **218** | 31 |
+| `shop/postgres` (an adapter, for comparison) | 200 | 33 |
+
+A function that adds up prices now drags in a database driver, a connection pool, TLS and an HTTP server, more than the actual database adapter. To test it, you need a database. To reuse it in a command-line tool, you ship a database driver. And because `Total` now runs a query, it can fail, so every caller handles a database error from a function that does arithmetic.
+
+---
+
+## Check it on every build
+
+Rules about structure that live only in a wiki page don't survive a busy month. Some ways to make them stick, roughly from least to most effort:
+
+- **The language's own walls.** In Go, a package under `internal/` can't be imported from outside its parent. Java and C# have module and assembly boundaries; Rust has crate and module privacy.
+- **A small check in CI**, like the lab's: a table of allowed imports and a script that fails the build. The lab's is under 100 lines.
+- **Ready-made tools** that do the same with a config file: for most languages there's one that enforces layer or module rules.
+
+Whatever the tool, the check should run on every pull request, so the quick fix gets a red build instead of a silent approval.
+
+---
+
+## How many layers?
+
+The lab uses two inner layers (`domain` and `app`) and adapters around them. Common setups name them differently (controllers, services, repositories, entities) but the shape is the same. Some advice:
+
+- **Few layers.** Every layer is a place a change may have to pass through ([part 1](/blog/arch-coupling-and-cohesion) showed one renamed field touching four files). Two inner layers is usually enough.
+- **No pass-through layers.** A service method that only calls the repository with the same arguments isn't a layer, it's a delay. Skip it until it has a job.
+- **The direction matters more than the count.** Three layers with arrows pointing inward beat seven with arrows in both directions.
+- **Group by feature first, then by layer** when the app grows: `orders/domain`, `orders/app`, `orders/postgres` rather than one global `services` folder with forty files. More about that in [part 7](/blog/arch-modular-monolith).
+
+---
+
+## Try it yourself
+
+Run `./run.sh go run ./02-layers`. Then add a fourth quick fix to the shortcut copy: make `domain` read a feature flag from an environment variable with `os.Getenv`. Should the checker catch it? Add `os` to the forbidden list and decide where the flag should be read instead.
+
+---
+
+## Remember
+
+- Layers need a **direction**: outer layers depend on inner ones, never back.
+- The use case **owns the interfaces** it needs; the adapters implement them (dependency inversion).
+- Directions erode one **quick fix** at a time: rules that import a database driver are rules that need a database.
+- **Check the imports with a program** on every build.
+
+The interfaces are there. Now: who creates the real things and hands them in, and how do tests hand in fakes? [Part 3: dependency injection](/blog/arch-dependency-injection).

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 514" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Two calls or an outbox</title>
+<desc id="d">Left: saving an order and calling the stock service are two steps; a crash between them leaves 49 of 1,000 orders without their stock taken. Right: the order and a message are saved in one transaction, and a relay delivers the message later, so a crash only delays it.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="514" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Two calls or an outbox</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">keeping two services in step</text>
+<rect x="40" y="110" width="440" height="330" rx="12" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="260" y="146" font-size="20" font-weight="700" fill="#e76f51" text-anchor="middle">Two calls</text>
+<rect x="70" y="190" width="150" height="70" rx="8" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="145" y="222" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">save order</text>
+<text x="145" y="244" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">orders DB</text>
+<rect x="300" y="190" width="150" height="70" rx="8" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="375" y="222" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">take stock</text>
+<text x="375" y="244" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">stock service</text>
+<path d="M222 225 H296" fill="none" stroke="#e76f51" stroke-width="3" stroke-linecap="round" stroke-dasharray="7 6" marker-end="url(#a)"/>
+<text x="260" y="285" font-size="15" font-weight="700" fill="#e76f51" text-anchor="middle">crash here</text>
+<path d="M248 200 l24 50 M272 200 l-24 50" stroke="#e76f51" stroke-width="5" stroke-linecap="round"/>
+<text x="260" y="350" font-size="15" font-weight="600" fill="#e76f51" text-anchor="middle">order saved, stock never taken</text>
+<text x="260" y="374" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">49 of 1,000 orders</text>
+<rect x="520" y="110" width="440" height="330" rx="12" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="740" y="146" font-size="20" font-weight="700" fill="#2a9d8f" text-anchor="middle">An outbox</text>
+<rect x="550" y="180" width="200" height="110" rx="8" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="650" y="206" font-size="14" font-weight="700" fill="#1f2937" text-anchor="middle">one transaction</text>
+<rect x="565" y="220" width="80" height="52" rx="4" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="605" y="251" font-size="13" font-weight="700" fill="#1f2937" text-anchor="middle">order</text>
+<path d="M660 222 h76 v48 h-76 z" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/><path d="M660 222 l38 26 l38 -26" fill="none" stroke="#1f2937" stroke-width="2"/>
+<text x="698" y="288" font-size="12" font-weight="600" fill="#1f2937" text-anchor="middle">message</text>
+<g opacity="1"><path d="M813 238 v-20 q0 -17 17 -17 q17 0 17 17 v20 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="830" cy="188" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/></g>
+<text x="830" y="262" font-size="13" font-weight="600" fill="#1f2937" text-anchor="middle">the relay</text>
+<text x="830" y="280" font-size="12" font-weight="400" fill="#6b7280" text-anchor="middle">later, again</text>
+<path d="M740 246 C790 246 800 230 812 222" fill="none" stroke="#2a9d8f" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<path d="M850 250 C880 300 870 330 860 340" fill="none" stroke="#2a9d8f" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="780" y="340" width="150" height="60" rx="8" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="855" y="366" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">take stock</text>
+<text x="855" y="386" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">stock service</text>
+<text x="620" y="350" font-size="15" font-weight="600" fill="#2a9d8f" text-anchor="middle">a crash only delays it</text>
+<text x="620" y="374" font-size="14" font-weight="400" fill="#6b7280" text-anchor="middle">0 lost after the relay</text>
+<text x="500" y="486" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Save the message in the same transaction as the change, and deliver it afterwards.</text>
+</svg>

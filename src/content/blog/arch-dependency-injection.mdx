@@ -1,0 +1,263 @@
+---
+title: "Dependency Injection: Hand It In, Don't Reach Out"
+excerpt: "Pass dependencies in, and tests can pass in fakes. But which fakes? Against a harmless refactor and three bugs, a mock failed the refactor, a fake didn't, and neither noticed a typo in the SQL. Only the real database did, at 19 ms a test."
+publishedAt: 2026-12-28T15:03:00Z
+readingTime: 5
+tags: ["architecture", "testing", "design", "learning"]
+series: architecture
+level: The basics
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+A function that creates its own database connection, its own HTTP client and its own clock can only ever run with a real database, a real network and the real time. You can't test it on a plane, you can't test what happens when the email provider is down, and you can't test "the promo ends at midnight" without waiting until midnight.
+
+The fix has a grand name and a small idea: **dependency injection**. Don't let code reach out for what it needs. Hand it in.
+
+**The short version:** a piece of code gets its dependencies as parameters (usually in its constructor) instead of creating them. Production hands in the real ones; tests hand in stand-ins. No framework needed. The interesting question is which stand-ins: the lab tried a **mock** (checks the calls), a **fake** (a small working version) and the **real database** against one harmless refactor and three bugs. Each caught different things.
+
+---
+
+## Reaching out against handing in
+
+```mermaid
+flowchart LR
+  subgraph reach["reaching out"]
+    S1["OrderService"] -- "creates" --> D1["Postgres connection"]
+    S1 -- "creates" --> E1["WhatsApp client"]
+  end
+  subgraph hand["handing in"]
+    M["main()"] -- "creates" --> D2["Postgres store"]
+    M -- "creates" --> E2["WhatsApp client"]
+    M -- "passes both to" --> S2["OrderService"]
+    T["a test"] -- "passes fakes to" --> S2
+  end
+```
+
+In code, it's a constructor that takes what the service needs, typed as the interface from [part 2](/blog/arch-layers):
+
+<CodeTabs>
+
+```go
+type Notifier interface {
+	Receipt(to string, total int64) error
+}
+
+type OrderService struct {
+	notify Notifier
+}
+
+func NewOrderService(n Notifier) *OrderService {
+	return &OrderService{notify: n}
+}
+
+func (s *OrderService) Place(phone string, total int64) error {
+	// ... check and save the order ...
+	return s.notify.Receipt(phone, total)
+}
+
+// In a test: a fake that remembers what it was asked to send.
+type FakeNotifier struct{ Sent []string }
+
+func (f *FakeNotifier) Receipt(to string, total int64) error {
+	f.Sent = append(f.Sent, fmt.Sprintf("%s %d", to, total))
+	return nil
+}
+
+func main() {
+	fake := &FakeNotifier{}
+	NewOrderService(fake).Place("0811", 56000)
+	fmt.Println(fake.Sent) // [0811 56000]
+}
+```
+
+```ts
+interface Notifier {
+  receipt(to: string, total: number): void
+}
+
+class OrderService {
+  constructor(private notify: Notifier) {}
+
+  place(phone: string, total: number): void {
+    // ... check and save the order ...
+    this.notify.receipt(phone, total)
+  }
+}
+
+// In a test: a fake that remembers what it was asked to send.
+class FakeNotifier implements Notifier {
+  sent: string[] = []
+  receipt(to: string, total: number): void {
+    this.sent.push(`${to} ${total}`)
+  }
+}
+
+const fake = new FakeNotifier()
+new OrderService(fake).place('0811', 56000)
+console.log(fake.sent) // [ '0811 56000' ]
+```
+
+```rust
+trait Notifier {
+    fn receipt(&mut self, to: &str, total: i64);
+}
+
+struct OrderService<N: Notifier> {
+    notify: N,
+}
+
+impl<N: Notifier> OrderService<N> {
+    fn new(notify: N) -> Self {
+        Self { notify }
+    }
+
+    fn place(&mut self, phone: &str, total: i64) {
+        // ... check and save the order ...
+        self.notify.receipt(phone, total);
+    }
+}
+
+// In a test: a fake that remembers what it was asked to send.
+#[derive(Default)]
+struct FakeNotifier {
+    sent: Vec<String>,
+}
+
+impl Notifier for FakeNotifier {
+    fn receipt(&mut self, to: &str, total: i64) {
+        self.sent.push(format!("{to} {total}"));
+    }
+}
+
+fn main() {
+    let mut service = OrderService::new(FakeNotifier::default());
+    service.place("0811", 56000);
+    println!("{:?}", service.notify.sent); // ["0811 56000"]
+}
+```
+
+```ruby
+class OrderService
+  def initialize(notify)
+    @notify = notify
+  end
+
+  def place(phone, total)
+    # ... check and save the order ...
+    @notify.receipt(phone, total)
+  end
+end
+
+# In a test: a fake that remembers what it was asked to send.
+class FakeNotifier
+  attr_reader :sent
+
+  def initialize
+    @sent = []
+  end
+
+  def receipt(to, total)
+    @sent << "#{to} #{total}"
+  end
+end
+
+fake = FakeNotifier.new
+OrderService.new(fake).place("0811", 56000)
+p fake.sent # ["0811 56000"]
+```
+
+</CodeTabs>
+
+That's all dependency injection is. The place where the real objects are created and connected, usually `main` or a small setup file, is sometimes called the **composition root**. Every other piece of code gets what it needs from outside.
+
+Do you need a DI container or framework? In most apps, no. A `main` with twenty lines of `New...(...)` is easy to read and the compiler checks it. Containers start paying off when there are hundreds of objects with different lifetimes, and even then many teams prefer code generation over runtime magic.
+
+---
+
+## Three kinds of stand-in
+
+Once dependencies come in from outside, tests can pass in something else. The lab tested the "place an order" use case three ways:
+
+- **A mock** records every call and the test checks the list: "first `Product("latte")`, then `TakeStock("latte", 2)`, then … then `SaveOrder("0811", 71400)`". It's what mocking libraries make easy.
+- **A fake** is a small working store, in memory: a map of products and a slice of orders, with a copy-and-keep for transactions. The test checks the *outcome*: the total, the stock left, the order saved.
+- **The real database**: the Postgres store against a throwaway database, checking the same outcome with SQL.
+
+Each style had the same two tests: an order with the promo, and an order with too little stock.
+
+---
+
+## One refactor and three bugs
+
+Then the use case was changed five ways, and the lab ran all three test styles against each:
+
+| Change | Mock | Fake | Real DB |
+| --- | --- | --- | --- |
+| the original | 2 of 2 | 2 of 2 | 2 of 2 |
+| harmless refactor: read all products first, then take the stock | **1 of 2** | 2 of 2 | 2 of 2 |
+| bug: forgets to check the stock | 1 of 2 | 1 of 2 | 1 of 2 |
+| bug: saves the total before the promo | 1 of 2 | 1 of 2 | 1 of 2 |
+| bug: the SQL says `stock + qty` instead of `stock - qty` | **2 of 2** | **2 of 2** | 1 of 2 |
+
+Read the two bold rows.
+
+**The mock failed a refactor that changed nothing.** The order of the calls was different, the behaviour was the same, and the test went red. A test that breaks when you improve the code without changing what it does is worse than no test: people learn to "fix the test" by updating the expected calls, and soon nobody trusts any of them. The fake tested what the code *does*, so it didn't care.
+
+**Neither the mock nor the fake noticed the SQL typo.** Both replace the database, so the SQL is never run. Customers would get their order and the stock would go *up*. Only the test against the real database caught it.
+
+```mermaid
+flowchart TB
+  U["use case logic"] --> F["fake or mock:<br/>fast, catches logic bugs"]
+  A["adapter: SQL, HTTP calls"] --> R["real database or<br/>real API sandbox:<br/>catches what the fake hides"]
+  F --> B["you need both"]
+  R --> B
+```
+
+---
+
+## And the price
+
+How long 1,000 runs of the two tests took:
+
+| Style | Per run | 1,000 runs |
+| --- | --- | --- |
+| mock | 1 µs | 1 ms |
+| fake | 1 µs | 1 ms |
+| real database | 19 ms | 19 s |
+
+(The database runs include dropping and creating the tables each time; with a cheaper reset, like a transaction that's rolled back, it's a few milliseconds.)
+
+So the split that works:
+
+- **Many fast tests of the use case and the rules**, with fakes. They run in milliseconds and test behaviour, not calls.
+- **A few tests of each adapter against the real thing**: the Postgres store against a real Postgres, the WhatsApp client against the provider's sandbox or a recorded server. That's where the SQL typo gets caught.
+- **Mocks for the edges you can't fake well**, and only to check what matters: "a receipt was sent to this number", not "these five methods were called in this order".
+
+---
+
+## Things that make injection hurt
+
+**Too many dependencies.** A constructor with nine parameters isn't a DI problem, it's a sign the class does nine things ([part 1](/blog/arch-coupling-and-cohesion)'s cohesion). Split it.
+
+**Interfaces for everything.** An interface with one implementation and no test that replaces it is just an extra file. Add one where there's a real second implementation: a fake in tests, or a second provider.
+
+**Hidden globals.** A package-level database variable, a singleton, `time.Now()` called deep inside: each one is a dependency that can't be handed in. The clock is the classic case. Hand in a `now()` function, and testing "the promo ends at midnight" takes a millisecond.
+
+**Fakes that lie.** A fake store that doesn't roll back on error, or never runs out of stock, passes tests the real one would fail. Keep fakes small, and run the same test cases against the fake and the real adapter now and then, to check they agree.
+
+---
+
+## Try it yourself
+
+Run `./run.sh go run ./03-dependency-injection`. Then add a fourth bug: the use case forgets to save the order, but still returns a total. Which of the three test styles catches it? Then make the mock test check only the final `SaveOrder` call instead of the full list, and run the harmless refactor again.
+
+---
+
+## Remember
+
+- **Dependency injection**: hand dependencies in, usually through the constructor. Create the real ones in one place.
+- **No framework needed** for most apps.
+- **Fakes** test behaviour and survive refactors. **Mocks** that check every call break on harmless changes.
+- Fakes and mocks **never run your SQL**. Test each adapter against the real thing.
+
+With the core taking everything as interfaces, adding a new way in or a new tool becomes a separate, small job. [Part 4: ports and adapters](/blog/arch-hexagonal).

@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 528" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">A knot or boxes</title>
+<desc id="d">Left: six concerns, HTTP, SQL, promos, stock, WhatsApp and CSV, all tied to each other with lines, like a knot. Right: the same app as three stacked boxes, HTTP door, use case and rules, with SQL, WhatsApp and a CSV door plugged in below.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="528" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">A knot or boxes</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">what coupling looks like</text>
+<text x="250" y="124" font-size="20" font-weight="700" fill="#e76f51" text-anchor="middle">One handler</text>
+<path d="M250 165 Q250 280 380 222" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M250 165 Q250 280 380 338" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M250 165 Q250 280 250 395" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M250 165 Q250 280 120 338" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M250 165 Q250 280 120 222" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M380 222 Q250 280 380 338" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M380 222 Q250 280 250 395" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M380 222 Q250 280 120 338" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M380 222 Q250 280 120 222" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M380 338 Q250 280 250 395" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M380 338 Q250 280 120 338" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M380 338 Q250 280 120 222" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M250 395 Q250 280 120 338" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M250 395 Q250 280 120 222" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<path d="M120 338 Q250 280 120 222" fill="none" stroke="#e76f51" stroke-width="2" opacity=".55"/>
+<rect x="202.0" y="148.0" width="96" height="34" rx="8" fill="#457b9d" stroke="#1f2937" stroke-width="2"/>
+<text x="250.0" y="171.0" font-size="15" font-weight="700" fill="#fff" text-anchor="middle">HTTP</text>
+<rect x="331.9038105676658" y="205.5" width="96" height="34" rx="8" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/>
+<text x="379.9038105676658" y="228.5" font-size="15" font-weight="700" fill="#fff" text-anchor="middle">SQL</text>
+<rect x="331.9038105676658" y="320.5" width="96" height="34" rx="8" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="379.9038105676658" y="343.5" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">promos</text>
+<rect x="202.0" y="378.0" width="96" height="34" rx="8" fill="#e8dcc8" stroke="#1f2937" stroke-width="2"/>
+<text x="250.0" y="401.0" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">stock</text>
+<rect x="72.09618943233423" y="320.50000000000006" width="96" height="34" rx="8" fill="#6b7280" stroke="#1f2937" stroke-width="2"/>
+<text x="120.09618943233423" y="343.50000000000006" font-size="15" font-weight="700" fill="#fff" text-anchor="middle">WhatsApp</text>
+<rect x="72.0961894323342" y="205.5" width="96" height="34" rx="8" fill="#e76f51" stroke="#1f2937" stroke-width="2"/>
+<text x="120.0961894323342" y="228.5" font-size="15" font-weight="700" fill="#fff" text-anchor="middle">CSV</text>
+<text x="250" y="440" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">every change pulls on everything</text>
+<text x="750" y="124" font-size="20" font-weight="700" fill="#2a9d8f" text-anchor="middle">Layers</text>
+<rect x="640" y="160" width="220" height="46" rx="8" fill="#457b9d" stroke="#1f2937" stroke-width="2"/>
+<text x="750" y="190" font-size="16" font-weight="700" fill="#fff" text-anchor="middle">HTTP door</text>
+<path d="M750 208 V228" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="640" y="230" width="220" height="46" rx="8" fill="#2a9d8f" stroke="#1f2937" stroke-width="2"/>
+<text x="750" y="260" font-size="16" font-weight="700" fill="#fff" text-anchor="middle">use case</text>
+<path d="M750 278 V298" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="640" y="300" width="220" height="46" rx="8" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="750" y="330" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">rules</text>
+<rect x="560" y="380" width="110" height="40" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="615" y="406" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">SQL</text>
+<rect x="690" y="380" width="120" height="40" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="750" y="406" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">WhatsApp</text>
+<rect x="830" y="380" width="110" height="40" rx="8" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="885" y="406" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">CSV door</text>
+<path d="M700 300 C690 340 640 350 620 376" fill="none" stroke="#1f2937" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 4" marker-end="url(#a)"/>
+<path d="M760 300 V376" fill="none" stroke="#1f2937" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 4" marker-end="url(#a)"/>
+<path d="M815 300 C830 340 870 350 882 376" fill="none" stroke="#1f2937" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 4" marker-end="url(#a)"/>
+<text x="750" y="452" font-size="15" font-weight="400" fill="#6b7280" text-anchor="middle">a change pulls on one box</text>
+<text x="500" y="500" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Coupling is how far a change travels. Layers keep it short, at the price of more files.</text>
+</svg>

@@ -1,0 +1,125 @@
+---
+title: "Ports and Adapters: One Core, Many Doors"
+excerpt: "The hexagonal architecture puts the rules in the middle and everything else outside, plugged in. The lab ran one 88-line core through 16 combinations of storage, messages and entry points without a single change. The price: 241 lines of adapters."
+publishedAt: 2026-12-28T15:04:00Z
+readingTime: 5
+tags: ["architecture", "design", "learning"]
+series: architecture
+level: Structure
+---
+
+[Part 2](/blog/arch-layers) set a direction: outer code depends on inner code. [Part 3](/blog/arch-dependency-injection) handed the inner code its tools from outside. Put those two ideas together and draw them, and you get a picture that has been around since 2005 under the name **hexagonal architecture**, or **ports and adapters**.
+
+The hexagon itself means nothing (six sides just leave room to draw things around it). The idea is simple: the application is the middle, and **everything that isn't the application** (the web, the database, the message provider, the spreadsheet, the test) plugs in from outside.
+
+**The short version:** the core (rules and use cases) defines **ports**: interfaces for what it offers and what it needs. **Adapters** connect the outside world to those ports: an HTTP handler, a CSV importer, a Postgres store, a WhatsApp client. The core imports none of them. In the lab, one 88-line core ran unchanged behind 4 ways in and with 4 tools out. The cost is adapters: 241 lines, almost three times the core.
+
+---
+
+## Two kinds of port
+
+![A hexagon with the rules in the middle, the doors that drive it on the left, and the tools it drives on the right](/blog/architecture/hexagon.svg)
+
+The two sides of the picture are different.
+
+**Driving** adapters (left side) call into the application. They turn something from outside into a call to a use case: an HTTP request, a line of a CSV file, a command typed in a terminal, a test. The port here is the use case itself: `PlaceOrder(input)`.
+
+**Driven** adapters (right side) are called by the application. The use case needs to store an order and send a receipt, so it defines what it needs (a `Store`, a `Notifier`), and an adapter fulfils it: Postgres or memory, WhatsApp or email.
+
+```mermaid
+flowchart LR
+  H["HTTP handler"] --> P1(("PlaceOrder"))
+  C["CSV importer"] --> P1
+  L["command line"] --> P1
+  T["a test"] --> P1
+  P1 --> Core["core:<br/>rules + use case"]
+  Core --> P2(("Store"))
+  Core --> P3(("Notifier"))
+  P2 --> PG["Postgres"]
+  P2 --> M["memory"]
+  P3 --> W["WhatsApp"]
+  P3 --> E["email"]
+```
+
+Both kinds of port are owned by the core. The core says what it offers and what it needs; the outside adapts to it, never the reverse.
+
+---
+
+## The lab: 16 combinations
+
+The lab took the shop from part 2 and connected every pair it could: 2 stores (Postgres, memory) × 2 notifiers (WhatsApp, email) × 4 ways in (HTTP, CSV, the command line, a direct call from a test). That's 16 ways to run the same order: 6 brownies with the HEMAT10 code.
+
+| | HTTP | CSV | command line | test |
+| --- | --- | --- | --- | --- |
+| Postgres + WhatsApp | 48,000 | 1 placed | 48,000 | 48,000 |
+| Postgres + email | 48,000 | 1 placed | 48,000 | 48,000 |
+| memory + WhatsApp | 48,000 | 1 placed | 48,000 | 48,000 |
+| memory + email | 48,000 | 1 placed | 48,000 | 48,000 |
+
+Every combination placed its order (the CSV importer reports a count rather than a total; the other twelve show 48,000), sixteen receipts reached the fake message API, and the core wasn't changed or even recompiled with a flag. Only `main` changed: which adapter goes into which port.
+
+---
+
+## What it costs
+
+Here's every package, counted without comments or blank lines:
+
+| Part | Package | Lines |
+| --- | --- | --- |
+| core | rules (`domain`) | 25 |
+| core | use case (`app`) | 63 |
+| driving | `web` (HTTP) | 35 |
+| driving | `csvimport` | 29 |
+| driving | `cli` | 22 |
+| driven | `postgres` | 32 |
+| driven | `memory` | 59 |
+| driven | `whatsapp` | 32 |
+| driven | `email` | 32 |
+| | **core total** | **88** |
+| | **adapters total** | **241** |
+
+Almost three lines of plumbing for every line of business logic. Some of that is honest work (SQL has to be written somewhere), but some exists only because of the structure: the memory store, 59 lines, is there only so that tests can run without Postgres.
+
+In a small app this is often the wrong trade. A CRUD admin screen with no real rules, one database and one way in gains nothing from a hexagon. The core would be empty, and the adapters would be all there is.
+
+---
+
+## When it's worth it
+
+The lab suggests four signs:
+
+- **More than one way in.** HTTP plus a job queue, an import, an admin CLI. Without a core, each of them copies the rules ([part 1](/blog/arch-coupling-and-cohesion)'s +70 lines).
+- **A tool you expect to swap or have two of.** Two payment providers, a message provider you're already unhappy with, a storage you want to move.
+- **Rules worth testing alone.** Pricing, tax, eligibility, state changes. If the core is 25 lines of arithmetic, it doesn't need a hexagon around it.
+- **A long life.** The framework, the database client and the message provider will change before the business rules do.
+
+When none of these apply, the [part 1](/blog/arch-coupling-and-cohesion) advice is enough: keep handlers simple, and pull the rules out when a second caller appears.
+
+---
+
+## Common mistakes
+
+**The core leaking out.** A use case that returns a database row type, or takes an HTTP request as a parameter, has given up the point. Use the core's own types at the ports, and convert at the adapter.
+
+**Adapters that do business.** An HTTP handler that checks "if the total is above 60,000, apply the promo" is the rule escaping the core. Adapters translate, and nothing more.
+
+**Ports shaped like the tool.** A `Store` interface with methods like `ExecQuery(sql string)` is a database client with a different name. Name ports after what the application needs (`SaveOrder`, `TakeStock`), so any storage can do it.
+
+**One port per table.** Ten repository interfaces for ten tables, each with five methods, is a lot of plumbing. A port per use case need, often with just a few methods, is usually smaller.
+
+---
+
+## Try it yourself
+
+Run `./run.sh go run ./04-hexagonal`. Then add a fifth way in: a tiny "replay" adapter that reads orders from a JSON file and places them. How many lines did it take, and did anything in `domain` or `app` change?
+
+---
+
+## Remember
+
+- **Ports** are interfaces the core owns: what it offers (driving) and what it needs (driven).
+- **Adapters** plug the outside world into them. The core imports none of them.
+- One core ran **unchanged** in **16 combinations**.
+- The bill is **adapters**: 241 lines around 88 of core. Worth it with many doors, swappable tools and rules worth testing.
+
+Inside the core and its adapters, the same few shapes keep coming back. [Part 5: design patterns, the ones worth knowing](/blog/arch-design-patterns).

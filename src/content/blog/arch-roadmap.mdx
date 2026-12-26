@@ -1,0 +1,67 @@
+---
+title: "Software Architecture: Code That Stays Easy to Change"
+excerpt: "Architecture inside one app isn't about boxes on a whiteboard. It's about how far a change travels. Eight parts, one coffee-shop order written badly and then better, and the numbers from changing it."
+publishedAt: 2026-12-28T15:00:00Z
+readingTime: 3
+tags: ["architecture", "design", "learning"]
+series: architecture
+---
+
+The first version of a feature is easy. You write a handler: read the request, look up some rows, do the sum, save, send a message. It works, it ships, everybody's happy.
+
+Then the change requests come. *"Every third brownie is free."* *"Send receipts on WhatsApp, not by email."* *"Orders also come in from a spreadsheet now."* *"Make the promo 15% instead of 10%."* Each one is small. After a year of them, every change takes a week, breaks something nobody expected, and nobody dares to touch the pricing code.
+
+That gap, between how easy the first version is and how hard the twentieth change is, is what software architecture is about. Not the [system design](/blog/series/system-design) kind with load balancers and queues, but the kind inside one application: which code knows about what, and where each rule lives.
+
+**The short version:** good structure keeps a change **local**. A new promo touches the promo code; a new message provider touches the message code; a new way in doesn't copy the rules. This series goes through the tools for that, from the basic idea of **coupling** to **layers**, **dependency injection**, **ports and adapters**, the **design patterns** that are actually used, **domain-driven design**, **monoliths and services**, and **refactoring**. Each part changes the same small coffee-shop order and measures what the change cost.
+
+---
+
+## One order, eight questions
+
+```mermaid
+flowchart TB
+  C["a change request"] --> Q1["1. how far does it travel?<br/>coupling and cohesion"]
+  Q1 --> Q2["2. who may know about whom?<br/>layers"]
+  Q2 --> Q3["3. how do I test it alone?<br/>dependency injection"]
+  Q3 --> Q4["4. how do I add a new door or tool?<br/>ports and adapters"]
+  Q4 --> Q5["5. which shapes keep coming back?<br/>design patterns"]
+  Q5 --> Q6["6. where do the business rules live?<br/>domain-driven design"]
+  Q6 --> Q7["7. one program or many?<br/>monolith and services"]
+  Q7 --> Q8["8. how do I fix old code safely?<br/>refactoring"]
+```
+
+| Part | What the lab measures |
+| --- | --- |
+| 1. [Coupling and cohesion](/blog/arch-coupling-and-cohesion) | One handler against layers, four change requests: lines changed, and which code knows what |
+| 2. [Layers](/blog/arch-layers) | A program that checks the layer rules; three "quick fixes" pull in 218 packages |
+| 3. [Dependency injection](/blog/arch-dependency-injection) | Mocks, fakes and a real database against a harmless refactor and three bugs |
+| 4. [Ports and adapters](/blog/arch-hexagonal) | One core, four ways in, four tools out, 16 combinations |
+| 5. [Design patterns](/blog/arch-design-patterns) | Strategy, adapter, decorator, observer, each with its problem: a cache that takes 1,000 queries to 3 |
+| 6. [Domain-driven design](/blog/arch-domain-driven-design) | Money as a value, an order that guards its rules, 20 people changing one order |
+| 7. [Monolith or services](/blog/arch-modular-monolith) | A network call costs 1,000 function calls; a crash between two services loses 49 of 1,000 updates |
+| 8. [Refactoring](/blog/arch-refactoring) | Four hand-written tests catch 1 of 8 planted bugs; 2,000 recorded calls catch all 8 |
+
+---
+
+## The lab
+
+Every part has a small Go program. The shop is the same throughout: a menu (latte, espresso, iced tea, croissant, brownie), stock, orders, a promo code, and a receipt sent to the customer. A real Postgres database where the question is about databases, an in-memory one where it isn't.
+
+Go is just the language of the labs. The code in the articles comes in four languages where it matters, and nothing here depends on one: the same structure works in any language with functions and interfaces, or duck typing.
+
+---
+
+## What architecture isn't
+
+It isn't a folder structure copied from a template. It isn't using every pattern in the book. And it isn't free. Part 1 shows a layered version that's **more than twice as long** as the one-handler version, and that costs *more* lines for two of the four changes. Structure is a bet that the code will change in certain ways. The point of this series is to make that bet on purpose, and to know what you pay.
+
+---
+
+## Remember
+
+- Architecture inside an app is about **how far a change travels**.
+- Every structure **costs** something up front. It pays off only for the changes it was made for.
+- **Measure**: lines changed, places that know a rule, test time. Not taste.
+
+Start with the problem itself: code where everything knows about everything. [Part 1: coupling and cohesion](/blog/arch-coupling-and-cohesion).

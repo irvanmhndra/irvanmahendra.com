@@ -1,0 +1,135 @@
+---
+title: "Coupling and Cohesion: How Far a Change Travels"
+excerpt: "One order feature, written as one 89-line handler and as 211 lines of layers. Four change requests later: the handler was cheaper for two of them, and ended up with its rules in two places. What coupling really costs, in lines."
+publishedAt: 2026-12-28T15:01:00Z
+readingTime: 6
+tags: ["architecture", "design", "learning"]
+series: architecture
+level: The basics
+---
+
+Here's the order feature of a coffee shop, as most of us first write it: one HTTP handler. It reads the JSON, opens a transaction, looks up each product's price and stock, takes the stock, adds up the total, applies the promo code, saves the order, commits, and posts a receipt to an email API. 89 lines, all in one place, easy to read from top to bottom.
+
+Is that bad? Most advice says yes: "separate your concerns", "use layers". But advice is cheap. So the lab wrote the same feature twice, once as that one handler and once split into layers, and then put both through the same four change requests. The results aren't as one-sided as the advice.
+
+**The short version:** **coupling** is how much one piece of code depends on others: how far a change has to travel. **Cohesion** is how much the things inside one piece belong together. Good structure has low coupling and high cohesion: each change lands in one place. The lab shows that layers cost more code and sometimes more work per change, and pay off in exactly two situations: when the same rule is needed from a second place, and when you want to test a rule without everything else.
+
+---
+
+## Two versions of one feature
+
+![Left, six concerns tied together like a knot. Right, the same concerns as stacked boxes](/blog/architecture/coupling.svg)
+
+The **one-handler** version is a single function that knows about HTTP, SQL, prices and promos, stock, and the email API.
+
+The **layered** version has the same behaviour in five pieces:
+
+```mermaid
+flowchart TB
+  H["HTTP handler<br/>JSON in, status out"] --> S["service: place an order<br/>the steps"]
+  S --> D["rules: Total()<br/>prices and promos"]
+  S --> St["store (interface)"]
+  S --> N["notifier (interface)"]
+  St -.-> PG["Postgres store<br/>the SQL"]
+  N -.-> E["email client<br/>the API call"]
+```
+
+Same requests, same answers: the lab sends both versions five requests and a CSV file, and the totals, status codes and messages come out identical. The layered version is **211 lines** against **89**. That's the first cost, and it's real: more files, more names, more jumping around to follow one request.
+
+---
+
+## Four change requests
+
+Then both versions got the same four changes, and the lab counted the lines written and removed, with `git diff`:
+
+| Change | One handler | Layers |
+| --- | --- | --- |
+| 1. every third brownie is free | +3 −0 | +3 −0, 1 file |
+| 2. receipts by WhatsApp instead of email | +8 −9 | +38 −39, 4 files |
+| 3. orders also come from a CSV file | +70 −0 | +32 −0, 1 new file |
+| 4. the promo becomes 15% from 60,000 | +4 −4, **2 places** | +2 −2, 1 place |
+| size after all four | 161 lines | 245 lines |
+
+**Change 1** cost the same: three lines in the loop, or three lines in `Total`.
+
+**Change 2** was *cheaper* in the handler: change a field name and the body of the POST. In the layered version, the email client was replaced by a new WhatsApp client file (30 lines), and the field `email` became `phone` in both the service and the handler. Layers don't make every change smaller. A change that cuts across them, like a field that travels from the request through the service to the receipt, touches every layer it passes.
+
+**Change 3** is where it turned. A CSV import needs the same rules: check, take stock, price, promo, save, receipt. In the layered version that's a 32-line file that reads the CSV and calls the same service. In the handler version, the rules live *inside the HTTP handler*, so they can't be called from anywhere else. The realistic options are to rewrite it first, or to copy it. The lab copied it, as happens under deadline: +70 lines.
+
+**Change 4** shows what that copy costs later. The promo rule now exists twice, and changing it means changing both. Forget one, and orders from the spreadsheet get the old discount. Nobody notices for weeks, because the HTTP path is the one everybody tests.
+
+---
+
+## What each function knows
+
+Lines changed is one measure. Another is **what each piece of code knows about**. The lab looked at every function in the final versions and listed the concerns it touches:
+
+| Version | Function | Knows about |
+| --- | --- | --- |
+| one handler | `PlaceOrder` | HTTP, SQL, prices and promos, stock, WhatsApp |
+| one handler | `ImportCSV` | CSV, SQL, prices and promos, stock, WhatsApp |
+| layers | `Handler` | HTTP |
+| layers | `ImportCSV` | CSV |
+| layers | `Service.PlaceOrder` | stock (the steps) |
+| layers | `Total` | prices and promos |
+| layers | 3 store methods | SQL |
+| layers | `WhatsApp.Receipt` | WhatsApp |
+
+That's coupling and cohesion in one table. The handler functions know about **five** things each, so a change to any of the five lands in them, and so does every bug. Each layered function knows about **one**, so a WhatsApp change lands in the WhatsApp client and nowhere else.
+
+```mermaid
+flowchart LR
+  subgraph handler["one handler: low cohesion"]
+    A["HTTP + SQL + promos<br/>+ stock + WhatsApp"]
+  end
+  subgraph layers["layers: high cohesion"]
+    B["HTTP"] --> C["steps"]
+    C --> D["promos"]
+    C --> E["SQL"]
+    C --> F["WhatsApp"]
+  end
+```
+
+**Cohesion** asks: does everything in this piece change for the same reason? The handler changes for five different reasons. **Coupling** asks: if this changes, what else must change? In the handler, a new message provider can break the price calculation, because they share variables in the same function.
+
+---
+
+## The other payoff: testing a rule
+
+The lab checked the promo rule 200 times, with different quantities, both ways:
+
+| How | Needs | Time per check |
+| --- | --- | --- |
+| through the handler | a running Postgres, a fresh menu, a fake WhatsApp server, an HTTP request | 328 µs |
+| calling `Total()` | nothing | 5 ns |
+
+Both got 200 of 200 right. One is 60,000 times faster and needs no setup. More important than the speed: the handler test sent 200 receipts to the fake WhatsApp server and wrote 200 orders, just to check a percentage. When rules are tangled with everything else, every test of a rule is also a test of everything else, and fails for reasons that have nothing to do with the rule.
+
+---
+
+## So which one?
+
+Neither, by default. The lab gives a fair way to decide:
+
+- **One handler is fine** when there's one way in, the rules are small, and the code is young. Reading 89 lines from top to bottom is easier than jumping through five files. Many CRUD endpoints stay like that forever, and should.
+- **Pull the rules out** the moment a second caller needs them (the CSV import, a background job, an admin screen), or the moment you want to test them on their own. Not before "maybe one day", and not after the copy.
+- **Count, don't guess.** "How many places know about X?" and "how many lines did the last three changes take?" are questions with answers.
+
+Notice what the useful move was: not "use five layers", but **get the rule out of the HTTP handler**. `Total()` alone, a function with no database and no HTTP, gives most of the benefit. Parts 2 to 4 are about doing the rest of it in a controlled way.
+
+---
+
+## Try it yourself
+
+Run `./run.sh go run ./01-coupling` in the lab. Then make a fifth change in both versions: "orders over 200,000 get free delivery, shown on the receipt". Count the lines with `git diff --no-index --stat`. Which version wins, and why?
+
+---
+
+## Remember
+
+- **Coupling** is how far a change travels; **cohesion** is whether a piece changes for one reason.
+- Layers **cost** code, and changes that cut across every layer cost more with them.
+- They pay off when a **second caller** needs the same rule, and when you want to **test a rule alone**.
+- The single most useful step: **get the rules out of the handler**.
+
+Splitting code into layers is only half of it. The other half is which layer may know about which. [Part 2: layers and the direction of dependencies](/blog/arch-layers).

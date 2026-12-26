@@ -46,6 +46,11 @@ export const SERIES = {
     description:
       'Building software on top of a language model: what it really does, prompts that a program can read, answering from your own documents, tools and agents, measuring quality, prompt injection, and speed and cost. Every number comes from a real model running on a laptop.',
   },
+  architecture: {
+    title: 'Software Architecture',
+    description:
+      'How to arrange the code inside one application so it stays easy to change: coupling, layers, dependency injection, ports and adapters, design patterns, domain-driven design, monoliths and services, and refactoring. One coffee-shop order, written badly and then better, measured every time.',
+  },
 } as const
 
 export type SeriesKey = keyof typeof SERIES

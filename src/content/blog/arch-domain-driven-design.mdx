@@ -1,0 +1,279 @@
+---
+title: "Domain-Driven Design Without the Jargon"
+excerpt: "Most of DDD's vocabulary hides three useful habits: give money and other values their own type, let an order guard its own rules, and draw a line around what has to change together. Floats lost a rupiah, three features broke one order, and 20 people at once lost 3 items."
+publishedAt: 2026-12-28T15:06:00Z
+readingTime: 7
+tags: ["architecture", "ddd", "design", "learning"]
+series: architecture
+level: Structure
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Domain-driven design comes with a lot of words: entities, value objects, aggregates, repositories, bounded contexts, ubiquitous language, domain services, anti-corruption layers. It's easy to spend a month on the words and come out with the same code in more folders.
+
+Underneath, there are a few habits that help almost any app with real business rules, and they don't need the vocabulary. The lab tried three of them on the coffee shop.
+
+**The short version:** **(1) Values get their own types.** Money isn't a float; it's an amount and a currency with rules for adding, rounding and splitting. **(2) Objects guard their own rules.** An order decides which status changes are allowed and keeps its total in step with its lines, so no feature can put it in an impossible state. **(3) Draw a boundary around what must stay consistent together** (DDD calls it an **aggregate**) and change it in one transaction, with a lock or a version number. And **(4)** use the business's words in the code, and accept that the same word means different things in different parts of the business.
+
+---
+
+## 1. Money is not a number
+
+Every developer is told not to store money in a float. The lab shows why, in rupiah:
+
+| Calculation | As a float | As a Money value |
+| --- | --- | --- |
+| ten times 0.1 | 0.99999999999999989 (not equal to 1) | |
+| three prices + 11% tax | 41,591.700000000004 | 37,470 + 4,122 = 41,592 |
+| 100,000 split three ways | 33,333 × 3 = 99,999 | 33,334 + 33,333 + 33,333 = 100,000 |
+| rupiah + dollars | adds them, silently | refused: can't add USD to IDR |
+
+A float can't represent most decimal fractions exactly, so small errors pile up, and the rounding at the end goes the wrong way now and then. Splitting a bill three ways loses a rupiah, and over thousands of invoices the books don't balance.
+
+A **value object** fixes this. `Money` is an amount in the smallest unit (whole rupiah, or cents) plus a currency, and only a few operations:
+
+```mermaid
+flowchart LR
+  M["Money<br/>amount: integer<br/>currency: IDR"] --> A["Add(other)<br/>refuses another currency"]
+  M --> P["Percent(11)<br/>rounds once, one way"]
+  M --> S["Split(3)<br/>gives out the remainder,<br/>never loses a rupiah"]
+```
+
+The rules for money now live in one type, and every other piece of code gets them for free. The same applies to other values with rules: a phone number that's always in one format, a date range where the start is before the end, a quantity that's never negative. Check once, when the value is made, and every function that takes it can trust it.
+
+---
+
+## 2. An order that guards itself
+
+The usual way to write an order is a struct with public fields (`Status`, `Lines`, `Total`) and services that change them. That's sometimes called an **anemic** model: the data has no behaviour, and every rule lives in whichever service touches it.
+
+The lab tried every possible status change on two kinds of order: 6 statuses, so 30 changes.
+
+| Order | Changes accepted |
+| --- | --- |
+| data only (public fields) | 30 of 30 |
+| guards its own rules | 5 of 30 |
+
+The five that make sense are: placed to paid, placed to cancelled, paid to shipped, paid to refunded, shipped to delivered. The data-only order also accepted delivered to placed, refunded to shipped, and 23 others.
+
+Then three features changed the same order, the way different screens do:
+
+- the cart adds a latte and the total;
+- the "order again" button copies two lines, and forgets the total;
+- the admin page refunds it.
+
+```text
+data only:  status refunded, total 28,000, lines add up to 68,000
+guarded:    status placed, total 68,000, refund refused: placed -> refunded is not allowed
+after paying: adding a line refused, refund allowed
+```
+
+The data-only order is refunded without ever being paid, and its total disagrees with its own lines. Nobody wrote a bug in one place: each feature did something reasonable, and the rules existed only as habits in each developer's head.
+
+The guarded order keeps its fields private and offers methods: `AddLine` updates the total *and* refuses once the order is paid; `To(status)` checks the allowed changes. The rule is in one place, and there is no way around it:
+
+<CodeTabs>
+
+```go
+var next = map[string][]string{
+	"placed":  {"paid", "cancelled"},
+	"paid":    {"shipped", "refunded"},
+	"shipped": {"delivered"},
+}
+
+// Order keeps its status private: the only way to change it is To.
+type Order struct {
+	status string
+}
+
+func NewOrder() *Order { return &Order{status: "placed"} }
+
+func (o *Order) To(status string) error {
+	for _, s := range next[o.status] {
+		if s == status {
+			o.status = status
+			return nil
+		}
+	}
+	return fmt.Errorf("%s -> %s is not allowed", o.status, status)
+}
+
+func main() {
+	o := NewOrder()
+	fmt.Println(o.To("refunded")) // placed -> refunded is not allowed
+	fmt.Println(o.To("paid"))     // <nil>
+	fmt.Println(o.To("refunded")) // <nil>
+}
+```
+
+```ts
+const next: Record<string, string[]> = {
+  placed: ['paid', 'cancelled'],
+  paid: ['shipped', 'refunded'],
+  shipped: ['delivered'],
+}
+
+// Order keeps its status private: the only way to change it is to().
+class Order {
+  #status = 'placed'
+
+  get status(): string {
+    return this.#status
+  }
+
+  to(status: string): void {
+    if (!(next[this.#status] ?? []).includes(status)) {
+      throw new Error(`${this.#status} -> ${status} is not allowed`)
+    }
+    this.#status = status
+  }
+}
+
+const o = new Order()
+try {
+  o.to('refunded')
+} catch (e) {
+  console.log((e as Error).message) // placed -> refunded is not allowed
+}
+o.to('paid')
+o.to('refunded')
+console.log(o.status) // refunded
+```
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Status {
+    Placed,
+    Paid,
+    Shipped,
+    Delivered,
+    Cancelled,
+    Refunded,
+}
+
+// Order keeps its status private: the only way to change it is to().
+pub struct Order {
+    status: Status,
+}
+
+impl Order {
+    pub fn new() -> Self {
+        Order { status: Status::Placed }
+    }
+
+    pub fn to(&mut self, next: Status) -> Result<(), String> {
+        use Status::*;
+        let allowed = matches!(
+            (self.status, next),
+            (Placed, Paid) | (Placed, Cancelled) | (Paid, Shipped) | (Paid, Refunded) | (Shipped, Delivered)
+        );
+        if !allowed {
+            return Err(format!("{:?} -> {:?} is not allowed", self.status, next));
+        }
+        self.status = next;
+        Ok(())
+    }
+}
+
+fn main() {
+    let mut o = Order::new();
+    println!("{:?}", o.to(Status::Refunded)); // Err("Placed -> Refunded is not allowed")
+    println!("{:?}", o.to(Status::Paid)); // Ok(())
+    println!("{:?}", o.to(Status::Refunded)); // Ok(())
+}
+```
+
+```ruby
+class Order
+  NEXT = {
+    placed: %i[paid cancelled],
+    paid: %i[shipped refunded],
+    shipped: %i[delivered]
+  }.freeze
+
+  class NotAllowed < StandardError; end
+
+  # The status can be read, but only changed through #to.
+  attr_reader :status
+
+  def initialize
+    @status = :placed
+  end
+
+  def to(status)
+    raise NotAllowed, "#{@status} -> #{status} is not allowed" unless NEXT.fetch(@status, []).include?(status)
+
+    @status = status
+  end
+end
+
+o = Order.new
+begin
+  o.to(:refunded)
+rescue Order::NotAllowed => e
+  puts e.message # placed -> refunded is not allowed
+end
+o.to(:paid)
+o.to(:refunded)
+p o.status # :refunded
+```
+
+</CodeTabs>
+
+This is the same move as [part 1](/blog/arch-coupling-and-cohesion), one level smaller: the rule moves to the one place every change has to pass through.
+
+---
+
+## 3. A boundary around what changes together
+
+The order and its lines have to agree: the total is the sum of the lines. That makes them one **aggregate**: a group of objects that must always be consistent, loaded and saved as one, and changed only through its root (the order). Other things, like the customer or the product, are referenced by id, not held inside.
+
+Why does the boundary matter? Because of **concurrency**. The lab had 20 people each add one item (28,000) to the same order at the same moment, against a real Postgres, three ways:
+
+| How | Items | Total | Retries |
+| --- | --- | --- | --- |
+| read, change, write | 17 of 20 | 476,000 of 560,000 | 0 |
+| with a version number | 20 of 20 | 560,000 | 92 |
+| lock the row first (`for update`) | 20 of 20 | 560,000 | 0 |
+
+**Read, change, write** loses updates: two people read "5 items", both write "6 items", and one addition is gone. Nobody gets an error.
+
+**A version number** (optimistic locking): every write says "update if the version is still 7", and if someone else got there first, it reads again and retries. Correct, but under heavy contention it retried 92 times for 20 changes.
+
+**Locking the row** (pessimistic locking): the second person waits for the first to finish. Correct, no retries, but they wait.
+
+Both correct options need one thing: a clear unit to lock or version. That unit is the aggregate. Keep aggregates small (an order and its lines, not a customer with all their orders), so two people rarely fight over the same one. The [databases series](/blog/series/databases) goes deeper into how these locks work.
+
+---
+
+## 4. The same word, different meanings
+
+The fourth habit is about language. Use the words the business uses: if the café staff say "void" and not "cancel", call the method `Void`. Then a conversation with the owner can be checked against the code.
+
+And accept that one word can mean different things in different parts of the business. A "product" to the menu is a name, a price and a photo. To the stock room it's a quantity, a supplier and a reorder level. To accounting it's a revenue line. One giant `Product` with every field for everyone couples all three departments: a change for the stock room ships with a risk for the menu.
+
+DDD calls each of those areas a **bounded context**: inside it, words have one meaning and the model fits that part of the business. Between contexts, things are linked by id and translated at the border. That's also the most useful way to split a large app into modules, which is the topic of the next part.
+
+---
+
+## When DDD is too much
+
+For a CRUD screen where the "rules" are "this field is required", none of this pays off. Habits 1 and 4 (value types, the business's words) are cheap and help almost everywhere. Habits 2 and 3 are worth it where there are real rules: money, states, limits, things that must add up.
+
+---
+
+## Try it yourself
+
+Run `./run.sh go run ./06-ddd`. Then add an `Order.ApplyPromo(code)` method that's refused once the order is paid, and a test that the total and lines still agree after it. And run the 20-people test with 200: how many retries does the version number need now?
+
+---
+
+## Remember
+
+- **Values get types**: Money is an integer amount plus a currency. Floats lost a rupiah and added dollars to rupiah.
+- **Objects guard their rules**: private fields, methods that check. The data-only order accepted 30 of 30 status changes; the guarded one 5.
+- An **aggregate** is what must stay consistent together. Lock it or version it: read-change-write lost 3 of 20 items.
+- One word can mean different things in different parts of the business: those are **bounded contexts**.
+
+Bounded contexts are natural lines to split an app along. But split into what: modules in one program, or separate services? [Part 7: monolith, modules or services](/blog/arch-modular-monolith).

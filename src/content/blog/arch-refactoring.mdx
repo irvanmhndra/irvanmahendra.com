@@ -1,0 +1,164 @@
+---
+title: "Refactoring Safely: Record First, Then Change"
+excerpt: "Before changing old code, record what it does. The lab recorded 2,000 calls of a messy price function, reshaped it in three steps with zero differences, then planted 8 small bugs: four hand-written tests caught 1, the recordings caught all 8."
+publishedAt: 2026-12-28T15:08:00Z
+readingTime: 7
+tags: ["architecture", "refactoring", "testing", "learning"]
+series: architecture
+level: The big picture
+---
+
+Every part of this series so far has shown a better shape for code. But almost nobody starts with an empty folder. You start with a function that has grown for five years, has no tests, and handles money. Nobody fully knows what it does any more, including the people who wrote it, and every rule in it might be a bug or might be something a customer depends on.
+
+You can't refactor that by reading it carefully and hoping. You need a way to know, after each change, that the behaviour didn't change.
+
+**The short version:** **refactoring** means changing the shape of code without changing what it does. For old code without tests, first **record what it does**: call it with thousands of inputs and save every answer (a **golden master** or **characterization test**). Then change it in **small steps**, and after each one, replay the recordings: any difference is a mistake you made. In the lab, four hand-written example tests caught 1 of 8 planted bugs; 2,000 recorded calls caught all 8.
+
+---
+
+## The legacy function
+
+The lab's `Price` function is the shop after several years of tickets, all in one function:
+
+- lattes are 25,000 for members, 28,000 for others;
+- every third brownie is free;
+- croissants cost more at weekends;
+- HEMAT10 takes 15% off from 60,000;
+- PAGI takes 5,000 off on weekdays, but never below zero;
+- members get another 10,000 off above 200,000.
+
+It's about 45 lines of nested `if` and `else if`. It works, as far as anyone knows. The goal is to reshape it into small named functions like the earlier parts did, **without changing a single answer**, including the strange ones.
+
+---
+
+## Step 0: record what it does
+
+Before touching it, the lab generated 2,000 random orders (member or not, any day, one to four products, quantities 0 to 6, every promo code plus an invalid one), called the old function with each, and saved the input and the answer to a file, one line per call:
+
+```text
+{"Member":false,"Day":"thu","Items":{"croissant":2},"Code":"XYZ","Want":36000}
+{"Member":true,"Day":"tue","Items":{"brownie":5,"tea":2},"Code":"PAGI","Want":43000}
+… 1,998 more
+```
+
+The test that uses it is tiny: read each line, call the *new* code with the input, compare with `Want`. The test doesn't know what the right answer is, only what the old code said. That's the point: you're not checking that the code is correct, you're checking that it hasn't changed. If the old code has a bug, the recording keeps the bug, and that's what you want while refactoring. Fixing it is a separate, deliberate change.
+
+```mermaid
+flowchart LR
+  G["2,000 generated inputs"] --> Old["old function"]
+  Old --> F["golden file:<br/>input + answer"]
+  F --> T["test: new function,<br/>same input, same answer?"]
+  New["the code you're changing"] --> T
+```
+
+---
+
+## Steps 1 to 3: small, checked moves
+
+Then the reshaping, in steps small enough that each could be undone:
+
+| Step | What changed | Different answers out of 2,000 |
+| --- | --- | --- |
+| 1 | the price of each product moved to a `unitPrice` function | 0 |
+| 2 | free brownies and promo codes moved to `paidUnits` and `applyCode` | 0 |
+| 3 | a menu map, `memberBonus`, and a `Price` of three lines | 0 |
+
+The final `Price` reads like the list of rules above:
+
+```text
+Price(member, day, items, code):
+  weekend = day is sat or sun
+  total = for each product: paid units × unit price
+  return memberBonus(applyCode(total, code, weekend), member)
+```
+
+Each step ran the 2,000 recorded calls in well under a second. If a step had shown differences, the fix is to undo that step and take a smaller one, not to debug a big change.
+
+---
+
+## How much do the recordings catch?
+
+A refactor that changes nothing is only safe if the test would have noticed a change. So the lab planted 8 small, realistic bugs in the final code, one at a time, and ran the tests against each. It's called **mutation testing**: if a bug survives, the tests have a hole.
+
+The hand-written tests were 4 examples, the kind people write: 2 lattes, 3 lattes with HEMAT10, 1 latte for a member, 3 brownies.
+
+| Planted bug | 4 examples | 2,000 recordings |
+| --- | --- | --- |
+| Sunday no longer counts as weekend | – | caught |
+| member latte 24,000 instead of 25,000 | caught | caught |
+| every second brownie free instead of every third | – | caught |
+| HEMAT10 from above 60,000 instead of from 60,000 | – | caught |
+| PAGI can make the total negative | – | caught |
+| member bonus from 200,000 instead of above it | – | caught |
+| no weekend croissant price | – | caught |
+| PAGI also on weekends | – | caught |
+| **caught** | **1 of 8** | **8 of 8** |
+
+Even the examples that touched a rule missed bugs in it. "3 brownies" passes whether every second or every third is free, because both give one free brownie. Hand-written examples test what the writer thought of; the recordings test what the code does.
+
+The lab also added 22 hand-picked **edge cases** (exactly 60,000, exactly 200,000, Saturday and Sunday and Friday for every day rule, an empty order with PAGI). In this run, the 2,000 random calls had already hit every border, so the edge cases caught nothing extra. With rarer borders (an amount that's hard to hit by chance) they would. They're cheap, so add them.
+
+---
+
+## Bigger refactors: one piece at a time
+
+Recordings make a function safe to change. For a whole subsystem, the same idea scales with a pattern called the **strangler fig**, after a plant that grows around a tree until it replaces it:
+
+```mermaid
+flowchart TB
+  R["requests"] --> Sw{"switch:<br/>which code handles this?"}
+  Sw -- "most traffic" --> Old["old code"]
+  Sw -- "one route, or 5% of traffic" --> New["new code"]
+  Old --> Cmp["compare answers<br/>in the background"]
+  New --> Cmp
+```
+
+- Put a switch in front of the old code: a router, a feature flag, an `if` in the handler.
+- Move one piece at a time to the new code: one endpoint, one kind of customer, one percentage of traffic.
+- While both exist, **run both and compare**, and log every difference. This is a golden master with real traffic.
+- When the new code has handled everything for a while without a difference, delete the old.
+
+The big rewrite, where a team stops for months to rebuild everything from scratch, is the riskier path. The old code's strange rules are often requirements nobody wrote down, and a rewrite loses them all at once.
+
+---
+
+## A short checklist
+
+- **Record before you refactor**: thousands of inputs, saved answers. Generate the inputs so they cover every rule's branches.
+- **Pin the randomness and the clock**, or the recording isn't repeatable: fixed random seed, a given "now".
+- **Small steps**, each one checked. If a step fails, make it smaller.
+- **Refactor and fix separately**: one commit changes the shape, another changes the behaviour on purpose (and updates the recording on purpose).
+- **Check the tests with planted bugs** now and then. A test suite that passes with a bug is a comfort, not a check.
+- **Delete the golden file** when real tests of the new, clearer rules have replaced it. Recordings protect a refactor; they're poor documentation.
+
+---
+
+## Try it yourself
+
+Run `./run.sh go run ./08-refactoring`. Then write a ninth mutant that only the edge cases catch: a bug at a border the random inputs rarely hit. Then try the other direction: change the generator to only 100 random inputs, and see how many of the 8 bugs survive.
+
+---
+
+## Remember
+
+- **Refactoring** changes shape, not behaviour. Prove it after every step.
+- For old code, **record what it does** first: a golden master of thousands of calls.
+- **Small steps**: three steps, zero differences, each checked in under a second.
+- Planted bugs show what tests are worth: **4 examples caught 1 of 8**, **2,000 recordings caught 8 of 8**.
+- Replace systems **piece by piece** (strangler fig), comparing old and new, rather than all at once.
+
+---
+
+## Looking back
+
+The series started with one question: [how far does a change travel](/blog/arch-roadmap)? Every part was a tool for keeping it short:
+
+- [coupling and cohesion](/blog/arch-coupling-and-cohesion) to see it,
+- [layers](/blog/arch-layers) and [dependency injection](/blog/arch-dependency-injection) to give the code a direction,
+- [ports and adapters](/blog/arch-hexagonal) to plug the world into a core,
+- [patterns](/blog/arch-design-patterns) for the shapes that come back,
+- [domain-driven design](/blog/arch-domain-driven-design) to put rules where they can't be skipped,
+- [a modular monolith](/blog/arch-modular-monolith) to split by business, not by network,
+- and refactoring to get there from the code you already have.
+
+Every one of them cost something: more lines, more files, more plumbing. The labs showed when each pays off. That's the real skill: not knowing the patterns, but knowing which bet the code needs.

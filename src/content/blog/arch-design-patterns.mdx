@@ -1,0 +1,326 @@
+---
+title: "Design Patterns: The Four You'll Actually Use"
+excerpt: "Strategy, adapter, decorator and observer, each with the problem it solves and the trap it hides. A cache wrapper took 1,000 database queries down to 3, a retry wrapper lifted delivery from 80% to 99%, and one slow subscriber made every order wait 200 ms."
+publishedAt: 2026-12-28T15:05:00Z
+readingTime: 7
+tags: ["architecture", "design-patterns", "design", "learning"]
+series: architecture
+level: Structure
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+The famous book on design patterns has 23 of them. Most developers use four or five every week without calling them anything, and have never needed the rest. Learning all 23 by name is a classic interview topic and a poor way to write better code.
+
+A better way to learn a pattern is through the problem it solves. If you don't have the problem, you don't need the pattern, and adding it anyway is how simple code becomes hard to follow.
+
+**The short version:** four patterns cover most of what comes up in application code. **Strategy**: a rule that varies becomes a value you can pick. **Adapter**: a tool with the wrong shape is wrapped so it fits your port. **Decorator**: a wrapper with the same interface adds something (retries, caching, logging) around the real thing. **Observer**: an event is announced, and whoever cares reacts. The lab measured each one, including the way each goes wrong.
+
+---
+
+## Strategy: rules as values
+
+**The problem.** The promo code logic in [part 1](/blog/arch-coupling-and-cohesion) is a chain of `if code == "HEMAT10" … else if code == "PAGI" …`. Every new promo is a new branch in the same function, and every branch is a chance to break the others.
+
+**The pattern.** Make each rule a small piece with one job, behind one interface: "given the order, how much is the discount?" A promo is then a list of rules, and the total applies them in turn.
+
+```mermaid
+flowchart LR
+  Code["promo code"] --> Map["look up the rules"]
+  Map --> R1["every third brownie free"]
+  Map --> R2["15% from 60,000"]
+  Map --> R3["every third croissant free"]
+  R1 --> T["total"]
+  R2 --> T
+  R3 --> T
+```
+
+The lab's promos, as data:
+
+```text
+""        → every third brownie free
+"HEMAT10" → every third brownie free, then 15% off from 60,000
+"PAGI"    → every third brownie free, every third croissant free
+```
+
+For an order of 2 lattes, 3 brownies and 3 croissants (146,000 before discounts):
+
+| Code | With the rules | With the old function |
+| --- | --- | --- |
+| none | 134,000 | 134,000 |
+| HEMAT10 | 113,900 | 113,900 |
+| PAGI (new) | 116,000 | no such promo |
+
+The first two match the old `if` chain, so the change is safe. The new promo took one line of data and no new code, because "every third X free" already existed as a rule.
+
+**The trap.** A strategy for a rule that has never changed is just indirection. If there's one promo and nobody has asked for a second, an `if` is easier to read.
+
+---
+
+## Adapter: making a tool fit
+
+**The problem.** The shop wants to send receipts by SMS too. The SMS provider's library doesn't look like the `Notifier` port: it wants the number as an integer in international format and the text as bytes, and returns a status code instead of an error.
+
+**The pattern.** Write a small type that **implements your port** and **calls their API**, converting between the two. All the translation lives there, and nothing else in the app knows the provider exists.
+
+The lab's first attempt converted the number with a one-line parse and ignored the result. Both receipts went out, with no error:
+
+```text
+first try: sent to number 0 ("Order 7"), sent to number 0 ("Order 8"), errors: none
+fixed:     sent to 6281122334455 ("Order 7"), error: sms: bad number "0811-2233"
+```
+
+What happened: the parser read the leading `0` as the start of an octal number, failed at the `8`, and left the number at 0. The error was thrown away, and the provider happily accepted two messages to nobody. The fixed adapter checks the number's format, turns `0811…` into `62811…`, and turns the provider's status code back into an error.
+
+That's what an adapter is for: the conversion is where the bugs are, so it gets one place, one test file and one owner.
+
+**The trap.** An adapter that hides failures is worse than none. Every "it returned a status code" must become "it returned an error".
+
+---
+
+## Decorator: a wrapper with the same shape
+
+**The problem.** The message provider fails now and then. Price lookups are slow. Someone wants a log line for every call. You could add a retry loop inside the WhatsApp client, a cache inside the store, logging everywhere. Then every adapter does three jobs.
+
+**The pattern.** A **decorator** implements the same interface as the thing it wraps, does its extra job, and calls the wrapped one. Because it has the same interface, nobody can tell, and wrappers stack.
+
+<CodeTabs>
+
+```go
+type Notifier interface {
+	Receipt(to string) error
+}
+
+// Retry wraps any Notifier and is a Notifier itself.
+type Retry struct {
+	Next  Notifier
+	Tries int
+}
+
+func (r Retry) Receipt(to string) error {
+	var err error
+	for range r.Tries {
+		if err = r.Next.Receipt(to); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// Flaky fails the first two calls.
+type Flaky struct{ calls int }
+
+func (f *Flaky) Receipt(to string) error {
+	f.calls++
+	if f.calls <= 2 {
+		return errors.New("503")
+	}
+	return nil
+}
+
+func main() {
+	f := &Flaky{}
+	var n Notifier = Retry{Next: f, Tries: 3}
+	fmt.Println(n.Receipt("0811"), f.calls) // <nil> 3
+}
+```
+
+```ts
+interface Notifier {
+  receipt(to: string): Promise<void>
+}
+
+// Retry wraps any Notifier and is a Notifier itself.
+class Retry implements Notifier {
+  constructor(private next: Notifier, private tries: number) {}
+
+  async receipt(to: string): Promise<void> {
+    let last: unknown
+    for (let i = 0; i < this.tries; i++) {
+      try {
+        return await this.next.receipt(to)
+      } catch (err) {
+        last = err
+      }
+    }
+    throw last
+  }
+}
+
+// Flaky fails the first two calls.
+class Flaky implements Notifier {
+  calls = 0
+  async receipt(_to: string): Promise<void> {
+    this.calls++
+    if (this.calls <= 2) throw new Error('503')
+  }
+}
+
+const f = new Flaky()
+const n: Notifier = new Retry(f, 3)
+await n.receipt('0811')
+console.log('ok', f.calls) // ok 3
+```
+
+```rust
+trait Notifier {
+    fn receipt(&mut self, to: &str) -> Result<(), String>;
+}
+
+// Retry wraps any Notifier and is a Notifier itself.
+struct Retry<N: Notifier> {
+    next: N,
+    tries: usize,
+}
+
+impl<N: Notifier> Notifier for Retry<N> {
+    fn receipt(&mut self, to: &str) -> Result<(), String> {
+        let mut last = Err("no tries".to_string());
+        for _ in 0..self.tries {
+            last = self.next.receipt(to);
+            if last.is_ok() {
+                break;
+            }
+        }
+        last
+    }
+}
+
+// Flaky fails the first two calls.
+struct Flaky {
+    calls: u32,
+}
+
+impl Notifier for Flaky {
+    fn receipt(&mut self, _to: &str) -> Result<(), String> {
+        self.calls += 1;
+        if self.calls <= 2 { Err("503".into()) } else { Ok(()) }
+    }
+}
+
+fn main() {
+    let mut n = Retry { next: Flaky { calls: 0 }, tries: 3 };
+    println!("{:?} {}", n.receipt("0811"), n.next.calls); // Ok(()) 3
+}
+```
+
+```ruby
+# Retry wraps anything with #receipt and has #receipt itself.
+class Retry
+  def initialize(next_notifier, tries:)
+    @next = next_notifier
+    @tries = tries
+  end
+
+  def receipt(to)
+    attempts = 0
+    begin
+      attempts += 1
+      @next.receipt(to)
+    rescue StandardError
+      retry if attempts < @tries
+      raise
+    end
+  end
+end
+
+# Flaky fails the first two calls.
+class Flaky
+  attr_reader :calls
+
+  def initialize
+    @calls = 0
+  end
+
+  def receipt(_to)
+    @calls += 1
+    raise "503" if @calls <= 2
+  end
+end
+
+f = Flaky.new
+Retry.new(f, tries: 3).receipt("0811")
+puts "ok #{f.calls}" # ok 3
+```
+
+</CodeTabs>
+
+The lab measured two decorators. First a retry around a provider that fails 20% of the time, for 1,000 receipts:
+
+| Tries | Delivered | Calls to the provider |
+| --- | --- | --- |
+| 1 | 799 | 1,000 |
+| 2 | 966 | 1,212 |
+| 3 | 994 | 1,245 |
+
+Then a cache and a logger, stacked around a price lookup that takes 2 ms, for 1,000 lookups of 3 products:
+
+![Logged around Cached around the database: 1,000 lookups, 1,000 log lines, 3 questions to the database](/blog/architecture/decorators.svg)
+
+| | Queries to the database | Log lines | Time |
+| --- | --- | --- | --- |
+| logged only | 1,000 | 1,000 | 2.19 s |
+| logged + cached | 3 | 1,000 | 7 ms |
+
+The order of the stack matters. Logging outside the cache logs every call; logging inside it would log only the 3 that reach the database. Neither is wrong, but you have to choose.
+
+**The traps.** A retry around something that isn't safe to repeat (charging a card, without an [idempotency key](/blog/backend-api-design)) sends it twice. A cache needs a rule for when its answer is too old. And three retries on every layer of a stack of calls multiply: 3 × 3 × 3 is 27 calls for one failure.
+
+---
+
+## Observer: announce it, don't call it
+
+**The problem.** After an order is placed, three things should happen: send a receipt, add loyalty points, check if stock is running low. If the use case calls all three, it knows about all three, and every new "after an order" feature is a change to the order code.
+
+**The pattern.** The use case announces an event, "order placed", and whoever cares has subscribed to it. The use case doesn't know who's listening.
+
+```mermaid
+sequenceDiagram
+  participant U as PlaceOrder
+  participant B as event bus
+  participant R as receipts
+  participant P as loyalty points
+  participant S as stock alerts
+  U->>B: OrderPlaced(id, phone, total)
+  B->>R: deliver
+  B->>P: deliver
+  B->>S: deliver
+  S-->>B: error, service down
+```
+
+The lab placed 100 orders with three subscribers, one of them broken:
+
+```text
+100 orders: 100 receipts, 500 loyalty points, 100 failed deliveries
+one slow subscriber (200 ms) added: 5 orders took 1.003 s
+```
+
+That second line is the trap. With an in-process bus that calls subscribers in turn, the use case is decoupled in the *code* but not in *time*: every order waits for the slowest subscriber, and a failing subscriber has to be handled somewhere. The decoupling is real, but the coupling at runtime is still there.
+
+The fix for that is to deliver events in the background, through a queue or a table of pending events. That's the **outbox** of [part 7](/blog/arch-modular-monolith), and the [background jobs](/blog/backend-background-jobs) of the backend series. In return you get the new problems of asynchronous work: retries, duplicates and order.
+
+**The other trap.** Events make the flow hard to follow. "What happens when an order is placed?" is no longer answered by reading `PlaceOrder`. Keep the list of subscribers in one place, and name events after things that happened (`OrderPlaced`), not commands (`SendReceipt`).
+
+---
+
+## And the other nineteen?
+
+Some are built into modern languages (iterator, and often factory and singleton, which many teams now avoid). Some solve problems most apps don't have. When you meet a problem, look up the pattern then. Knowing the four above well, including when *not* to use them, is worth more.
+
+---
+
+## Try it yourself
+
+Run `./run.sh go run ./05-patterns`. Then add a fifth promo, "GRATIS": a free espresso with any latte, as a new `Rule`. And swap the order of the cache and the logger: how many log lines now?
+
+---
+
+## Remember
+
+- **Strategy**: a rule that varies becomes a value. A new promo became one line of data.
+- **Adapter**: a tool with the wrong shape gets one wrapper, where the conversion and its checks live. Never hide a failure there.
+- **Decorator**: same interface, one extra job. Cache took 1,000 queries to 3; retry took delivery from 80% to 99%.
+- **Observer**: announce events instead of calling everyone. Decoupled in code, not in time.
+- Use a pattern **when you have its problem**, not before.
+
+Patterns are about shape. The next part is about content: where the business rules live, and what keeps them from being broken. [Part 6: domain-driven design without the jargon](/blog/arch-domain-driven-design).

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 528" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Wrappers around wrappers</title>
+<desc id="d">Nested boxes: Logged around Cached around the database. 1,000 price lookups enter from the left: the log writes 1,000 lines, the cache answers most of them, and the database gets 3 questions.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="528" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Wrappers around wrappers</text>
+<text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">the decorator pattern</text>
+<rect x="60" y="110" width="880" height="360" rx="14" fill="#fff" stroke="#1f2937" stroke-width="2.5"/>
+<text x="80" y="140" font-size="18" font-weight="700" fill="#6b7280" text-anchor="start">Logged</text>
+<text x="80" y="162" font-size="13" font-weight="400" fill="#6b7280" text-anchor="start">writes a line, passes it on: 1,000 lines</text>
+<rect x="150" y="180" width="700" height="240" rx="14" fill="#fff" stroke="#1f2937" stroke-width="2.5"/>
+<text x="170" y="210" font-size="18" font-weight="700" fill="#2a9d8f" text-anchor="start">Cached</text>
+<text x="170" y="232" font-size="13" font-weight="400" fill="#6b7280" text-anchor="start">answers from memory if it can</text>
+<rect x="240" y="250" width="520" height="120" rx="14" fill="#e9c46a" stroke="#1f2937" stroke-width="2.5"/>
+<text x="260" y="280" font-size="18" font-weight="700" fill="#1f2937" text-anchor="start">the database</text>
+<text x="260" y="302" font-size="13" font-weight="400" fill="#6b7280" text-anchor="start">2 ms per question: 3 questions</text>
+<path d="M30 330 H236" fill="none" stroke="#e76f51" stroke-width="3" stroke-linecap="round" marker-end="url(#a)"/>
+<text x="30" y="320" font-size="14" font-weight="700" fill="#e76f51" text-anchor="start">1,000 lookups</text>
+<text x="500" y="500" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Each wrapper has the same interface as what it wraps, so they stack in any order.</text>
+</svg>

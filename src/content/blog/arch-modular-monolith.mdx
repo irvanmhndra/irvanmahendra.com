@@ -1,0 +1,149 @@
+---
+title: "Monolith, Modules or Services?"
+excerpt: "A function call takes 39 ns. The same call over HTTP on the same machine took 41 µs, 1,000 times more. Ten services at 99.9% each give 99% together. And a crash between two services left 49 of 1,000 orders without their stock taken. The case for a modular monolith, in numbers."
+publishedAt: 2026-12-28T15:07:00Z
+readingTime: 6
+tags: ["architecture", "microservices", "design", "learning"]
+series: architecture
+level: The big picture
+---
+
+At some point every growing app has the conversation: *"The monolith is getting messy. Should we split it into microservices?"* The mess is real. But the cure is often worse than the disease, because splitting code into services fixes a code problem by adding a network problem.
+
+There's a middle option that's often skipped: keep **one program**, but split it inside into **modules** with walls as strict as service boundaries. That's a **modular monolith**. The lab measured what the network adds, so the trade can be made with numbers.
+
+**The short version:** a call between services is about **1,000 times slower** than a function call on the same machine, and more between machines. Every service a request needs is another thing that can be down, and availability multiplies: **ten** services at 99.9% each give about **99%**. And the hardest part: two services can't share a transaction, so a crash between two steps leaves data half-changed, unless you build an **outbox**. Start with modules in one program. Split off a service when there's a reason that modules can't solve: a different team with its own release schedule, a very different load, or a hard isolation need.
+
+---
+
+## What a network call costs
+
+The lab asked for the price of a latte 10,000 times, two ways:
+
+| How | Per call |
+| --- | --- |
+| a function call in the same program | 39 ns |
+| HTTP + JSON, on the same machine | 40,964 ns (about 1,043×) |
+| between two machines in one data centre | add the network: often 0.2–1 ms |
+
+A thousand times sounds dramatic, but 41 µs is still fast for one call. The problem is that code written as function calls tends to make *many* of them. A page that calls a "pricing" function 50 times in a loop costs 2 µs in a monolith. If pricing becomes a service, that's 50 round trips: 2 ms on one machine, up to 50 ms across machines. The code didn't change; its cost did. Service boundaries need coarse calls ("price this whole order"), and that's a redesign, not a move.
+
+---
+
+## Every service is a chance to fail
+
+If a request needs several services and each is up 99.9% of the time, the request works only when *all* of them are up. The lab simulated it (and checked against the formula, 0.999 to the power N):
+
+| Services in one request | Requests that work | Down per month, roughly |
+| --- | --- | --- |
+| 1 | 99.90% | 43 minutes |
+| 3 | 99.70% | 130 minutes |
+| 5 | 99.50% | 216 minutes |
+| 10 | 99.0% | 7 hours |
+
+```mermaid
+flowchart TB
+  R["one request"] --> A["orders<br/>99.9%"]
+  A --> B["pricing<br/>99.9%"]
+  B --> C["stock<br/>99.9%"]
+  C --> D["payments<br/>99.9%"]
+  D --> E["receipts<br/>99.9%"]
+  E --> T["all five up:<br/>99.5%"]
+```
+
+You can fight this with retries, timeouts, circuit breakers and fallbacks (the infra series covers them in [reliability](/blog/infra-reliability)), but they're work you didn't need when it was one program.
+
+---
+
+## The crash between two steps
+
+This is the real cost. Placing an order has two steps: save the order, take the stock. In one program with one database, they go in **one transaction**: both happen or neither does. In two services with two databases, they're two separate writes, and anything can crash between them.
+
+![Two calls with a crash between them, against an order and a message saved together and delivered later](/blog/architecture/outbox.svg)
+
+The lab placed 1,000 orders with a crash between the steps 5% of the time:
+
+| Setup | Orders | Without their stock taken |
+| --- | --- | --- |
+| two services, one call after the other | 1,000 | **49** |
+| modular monolith, one transaction | 949 (the crashed ones rolled back) | 0 |
+| two services with an outbox, before the relay catches up | 1,000 | 43 waiting |
+| … after the relay ran again | 1,000 | **0** |
+
+**Two plain calls** left 49 orders saved and paid for, with stock that was never taken. The shop will sell coffee it doesn't have, and nothing in either service knows.
+
+**One transaction** has no such state: an order crashed halfway is rolled back, and the customer gets an error and tries again.
+
+**The outbox** is how services get that back. In the same transaction as the order, the orders service also writes a message to an `outbox` table: "take 2 lattes for order 7". A separate relay reads the outbox and delivers the messages, again and again until each one is confirmed. A crash only delays delivery. The price: the stock service must handle the same message twice (be idempotent), stock is now updated *after* the order instead of with it, and someone has to run and watch the relay.
+
+```mermaid
+sequenceDiagram
+  participant O as orders service
+  participant DB as orders database
+  participant R as relay
+  participant S as stock service
+  O->>DB: one transaction: save order + outbox message
+  Note over O,DB: a crash here rolls back both
+  R->>DB: read unsent messages
+  R->>S: take 2 lattes for order 7
+  S-->>R: done
+  R->>DB: mark sent
+  Note over R,S: a crash here means the message is sent again later
+```
+
+---
+
+## The modular monolith
+
+So: one program, one deployment, one database, but organised as if it were several services.
+
+```mermaid
+flowchart TB
+  subgraph app["one program"]
+    O["orders module<br/>domain, app, adapters"]
+    S["stock module"]
+    P["payments module"]
+    O -- "public interface only" --> S
+    O -- "public interface only" --> P
+  end
+  app --> DB[("one database,<br/>a schema or tables per module")]
+```
+
+The rules that make it work:
+
+- **Each module has a public interface**, and other modules use only that. Everything else is internal (part 2's [import checker](/blog/arch-layers) can enforce this).
+- **Modules don't read each other's tables.** The stock module owns the stock tables; orders asks it through its interface. That's the rule that makes a later split possible.
+- **Split along business lines**: the [bounded contexts](/blog/arch-domain-driven-design) of part 6, not technical layers. "Orders", "stock", "payments", not "controllers", "services", "repositories".
+- **Events between modules** can be in-process at first, and become a queue if a module moves out.
+
+You keep the function calls, the single transaction and the simple deployment, and you get most of what people want from services: code that can be understood one module at a time, and teams that don't step on each other.
+
+---
+
+## When services are the right answer
+
+Services pay off when the reason is about **people or running the system**, not about tidy code:
+
+- **Separate teams that need to release on their own schedule**, many times a day, without coordinating.
+- **Very different load or resource needs**: an image-processing part that needs ten machines while the rest needs one.
+- **Isolation**: a part that handles card numbers and should be cut off from everything else, or a risky part whose crash must not take down checkout.
+- **A different technology** that one part really needs.
+
+If the reason is "the code is messy", modules are the cheaper fix. A messy monolith split into services gives you messy services, plus a network between them.
+
+---
+
+## Try it yourself
+
+Run `./run.sh go run ./07-monolith`. Then change the crash rate to 20% and count again. Next, make the stock service in the outbox version *not* idempotent (take stock every time a message arrives) and run the relay twice: what happens to the stock?
+
+---
+
+## Remember
+
+- A service call costs about **1,000×** a function call on one machine, more across machines. Chatty code gets slow when you split it.
+- Availability **multiplies**: 10 services at 99.9% give 99%.
+- Two services **can't share a transaction**: 49 of 1,000 orders kept the stock. An **outbox** fixes it, at the price of idempotency, delay and a relay to run.
+- Start with a **modular monolith**: one program, strict module walls, no shared tables. Split for team, load or isolation reasons.
+
+The last part is about the code you already have. How do you get from a messy function to any of these shapes without breaking it? [Part 8: refactoring safely](/blog/arch-refactoring).
