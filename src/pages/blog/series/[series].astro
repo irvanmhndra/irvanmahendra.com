@@ -13,7 +13,7 @@ export async function getStaticPaths() {
 }
 
 const series = Astro.params.series as SeriesKey
-const { title, description } = SERIES[series]
+const { title, description, repo } = SERIES[series]
 const sections = seriesSections(await seriesPosts(series))
 ---
 
@@ -23,6 +23,11 @@ const sections = seriesSections(await seriesPosts(series))
       <a href="/blog" class="back">← All posts</a>
       <h1>{title}</h1>
       <p>{description}</p>
+      {repo && (
+        <p>
+          The code for every part is on GitHub: <a href={repo}>{repo.replace('https://', '')}</a>
+        </p>
+      )}
     </header>
     {sections.map(({ level, start, posts }) => (
       <section class:list={{ year: level }}>

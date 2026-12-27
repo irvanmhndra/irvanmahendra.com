@@ -68,6 +68,12 @@ const related = (await publishedPosts())
       <p class="series-note">
         {place.part > 0 ? `Part ${place.part} of ${place.total} in` : 'The introduction to'}{' '}
         <a href={`/blog/series/${post.data.series}`}>{series.title}</a>
+        {series.repo && (
+          <>
+            {' · '}
+            <a href={series.repo}>Code on GitHub</a>
+          </>
+        )}
       </p>
     )}
 
