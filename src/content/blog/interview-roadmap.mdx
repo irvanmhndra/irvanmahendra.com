@@ -1,0 +1,77 @@
+---
+title: "Technical Interviews: Practise the Thinking"
+excerpt: "Eight parts, one per kind of question: coding, complexity, changing requirements, debugging, SQL, system design, 'what happens if' and 'tell me about a time'. With labs that show why the obvious answer is often wrong."
+publishedAt: 2026-12-27T02:20:00Z
+readingTime: 3
+tags: ["interviews", "career", "learning"]
+series: interviews
+---
+
+You can write software for years and still freeze when somebody asks you to do it in 45 minutes while they watch. An interview is a strange situation: a small problem, a short time, and a stranger who wants to know how you think.
+
+Many people prepare by solving hundreds of puzzles. That helps, up to a point. But a lot of what goes wrong has little to do with puzzles: typing before the question is clear, not knowing whether an answer is fast enough, getting lost when the question changes, or drawing fifteen boxes without a reason for any of them. Those are habits, and habits can be practised.
+
+**The short version:** nearly every round tests the same three things: do you **find out what the question is**, do you **say how you think**, and do you **check your answer**. This series takes one kind of question at a time, and where a program can settle the matter, a small lab does.
+
+---
+
+## Eight kinds of questions
+
+```mermaid
+flowchart TB
+  subgraph C["Coding"]
+    A1["1. Solve this problem"] --> A2["2. Is it fast enough?"]
+    A2 --> A3["3. And now it must also…"]
+    A3 --> A4["4. This code is wrong. Why?"]
+  end
+  subgraph B["Backend"]
+    B5["5. Write a query"] --> B6["6. Design this system"]
+    B6 --> B7["7. What happens if…?"]
+  end
+  subgraph P["People"]
+    P8["8. Tell me about a time…"]
+  end
+  C --> B
+  B --> P
+```
+
+| Part | What the lab shows |
+| --- | --- |
+| 1. [The coding round](/blog/interview-coding-round) | One question you didn't ask changes the answer from 3 to 4; a slow answer finds the bug in a fast one |
+| 2. [Is it fast enough?](/blog/interview-complexity) | How much input fits in one second: 413 million, or 11 |
+| 3. [When the question changes](/blog/interview-changing-requirements) | Patches that each work alone, and fail together 3 times out of 4 |
+| 4. [The debugging round](/blog/interview-debugging-round) | A failure with a six-digit number shrinks to one cent |
+| 5. [SQL](/blog/interview-sql) | Queries that look right and aren't; 442 ms becomes 19 ms |
+| 6. [System design](/blog/interview-system-design) | 10 million a month is 4 a second, and what one machine can do |
+| 7. ["What happens if…"](/blog/interview-backend-questions) | 50 sales of 10 items; 449 charges for 300 payments |
+| 8. ["Tell me about a time"](/blog/interview-behavioural) | No lab: how to tell a true story with a point |
+
+---
+
+## How to use it
+
+**A few weeks ahead:** read a part, then do its "try it yourself" out loud, with a timer. Out loud matters. Thinking and talking at the same time is a skill of its own, and it feels silly only the first three times.
+
+**A few days ahead:** read the "Remember" list at the end of each part. Do one coding problem and one design a day, no more.
+
+**The day itself:** sleep was the better investment. Have water, paper, and your questions for them.
+
+If a coding pattern is new to you, go to the [data structures and algorithms series](/blog/series/dsa) first. It explains the patterns from the beginning. This series is about using them while somebody watches.
+
+---
+
+## What it doesn't promise
+
+There's no trick here that gets you hired. Interviews are an imperfect measurement: good people get a no every day, for reasons they never hear. What you can do is remove the avoidable reasons, and come out of each one a little better than you went in.
+
+The example stories and conversations in this series are made up to show a point. The measurements are real, from small programs on one laptop with Go and Postgres.
+
+---
+
+## Remember
+
+- **Find out what the question is, say how you think, check your answer.**
+- Practise **out loud** and with a timer.
+- One kind of question at a time.
+
+Start with the one everybody thinks of first: [Part 1: the coding round](/blog/interview-coding-round).

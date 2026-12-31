@@ -1,0 +1,245 @@
+---
+title: "The Debugging Round: Shrink It Until You See It"
+excerpt: "A function that splits a bill lost a cent on 4% of inputs. The first failing input had a six-digit total. After 22 automatic tries it was one cent between two people, and the bug was plain to see."
+publishedAt: 2026-12-29T06:07:00Z
+readingTime: 5
+tags: ["interviews", "debugging", "testing", "learning"]
+series: interviews
+level: Coding
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+"Here's a function. Customers say it's sometimes wrong. Find out why."
+
+Some interviews hand you code instead of an empty page. It's a fair test, since most days at work are like this. The usual mistake is to read the code, spot something that looks odd, change it and hope.
+
+**The short version:** don't start by fixing. **Reproduce** the failure, **shrink** it to the smallest input that still fails, form **one guess** you can check, fix the **cause**, and keep the small input as a **test**. Most of the work is in the shrinking: a small failure nearly explains itself.
+
+---
+
+## Five steps
+
+```mermaid
+flowchart TB
+  A["1. Reproduce<br/>one input that fails,<br/>every time"] --> B["2. Shrink<br/>the smallest input<br/>that still fails"]
+  B --> C["3. Guess<br/>'if I'm right, then<br/>this input fails too'"]
+  C --> D{"Check it"}
+  D -->|"wrong"| C
+  D -->|"right"| E["4. Fix the cause,<br/>not this one input"]
+  E --> F["5. Keep the input<br/>as a test"]
+```
+
+---
+
+## The patient
+
+This function shares a bill between people by weight. All amounts are in cents, and the shares must add up to the total. Rounding down loses a few cents, so the second loop hands them out, one each:
+
+```go
+func split(total int, weights []int) []int {
+	sum := 0
+	for _, w := range weights {
+		sum += w
+	}
+	out, given := make([]int, len(weights)), 0
+	for i, w := range weights {
+		out[i] = total * w / sum
+		given += out[i]
+	}
+	for i := range out {
+		if given == total {
+			break
+		}
+		if weights[i] > 1 {
+			out[i]++
+			given++
+		}
+	}
+	return out
+}
+```
+
+On the example, `split(1000, [2 3 5])` gives `[200 300 500]`. Correct. Look at the code for a moment. Maybe you already see it. Now imagine it's 300 lines.
+
+---
+
+## 1. Reproduce: let the computer look
+
+You don't know the right **shares** for a random bill, but you know something that must always be true: **they add up to the total**. A rule like that is all you need to search for a failure. Make random bills, and check the rule:
+
+- 100,000 random inputs, **4,239 failed** (4.2%).
+- The first failure came at input number **92**.
+
+That number explains the complaint. "Sometimes wrong" is one bill in 24. Three hand-written examples would probably have missed it.
+
+The failing input: `split(209206, [4 1 1])` adds up to 209205. One cent is missing.
+
+---
+
+## 2. Shrink: make it boring
+
+Now you could work through 209206 × 4 / 6 by hand. Or make the input smaller first. Try something simpler: half the total, one person fewer, a smaller weight. If it **still fails**, keep it. If it passes, put it back.
+
+![A failing input shrinks from a bill of 209,206 cents between three people to one cent between two](/blog/interviews/shrink.svg)
+
+The lab does this automatically. It took 22 tries, and 3 of them were simpler and still failing:
+
+```
+split(1, [1 1]) = [0 0]
+```
+
+One cent, two people, and nobody gets it.
+
+There's no arithmetic left to hide behind. Each share rounds down to 0. One cent is left over, and the loop that hands it out gives it to nobody. Why? The only condition in that loop is `weights[i] > 1`, and both weights are 1.
+
+By hand it goes the same way, and it's worth doing out loud: "does it still fail with two people? With a total of 10? Of 1?"
+
+---
+
+## 3 and 4. One guess, then the cause
+
+Say the guess as something that can be wrong: "people with weight 1 never get a leftover cent. If that's true, `[2 2]` with one cent works." It does: `[1 0]`. The guess holds.
+
+Now, what should the condition have been? Whoever wrote it probably wanted to skip people who pay nothing, with weight **0**, and wrote 1.
+
+There's a tempting wrong fix: after the loop, add whatever is missing to the first person. The total would be right and the test would pass. But a person with weight 0 could then be charged a cent, and the strange condition would still be there for the next reader. Fix the line that's wrong:
+
+<CodeTabs>
+
+```go
+package main
+
+import "fmt"
+
+func split(total int, weights []int) []int {
+	sum := 0
+	for _, w := range weights {
+		sum += w
+	}
+	out, given := make([]int, len(weights)), 0
+	for i, w := range weights {
+		out[i] = total * w / sum
+		given += out[i]
+	}
+	for i := 0; given < total; i++ {
+		if weights[i] > 0 { // a weight of 0 pays nothing
+			out[i]++
+			given++
+		}
+	}
+	return out
+}
+
+func main() {
+	fmt.Println(split(1, []int{1, 1}))       // [1 0]
+	fmt.Println(split(100, []int{0, 1, 2}))  // [0 34 66]
+}
+```
+
+```ts
+function split(total: number, weights: number[]): number[] {
+  const sum = weights.reduce((a, b) => a + b, 0)
+  const out = weights.map((w) => Math.floor((total * w) / sum))
+  let left = total - out.reduce((a, b) => a + b, 0)
+  for (let i = 0; left > 0; i++) {
+    if (weights[i] > 0) { // a weight of 0 pays nothing
+      out[i]++
+      left--
+    }
+  }
+  return out
+}
+
+console.log(split(1, [1, 1])) // [ 1, 0 ]
+console.log(split(100, [0, 1, 2])) // [ 0, 34, 66 ]
+```
+
+```rust
+fn split(total: u64, weights: &[u64]) -> Vec<u64> {
+    let sum: u64 = weights.iter().sum();
+    let mut out: Vec<u64> = weights.iter().map(|w| total * w / sum).collect();
+    let mut left = total - out.iter().sum::<u64>();
+    for (share, weight) in out.iter_mut().zip(weights) {
+        if left > 0 && *weight > 0 {
+            *share += 1; // a weight of 0 pays nothing
+            left -= 1;
+        }
+    }
+    out
+}
+
+fn main() {
+    println!("{:?}", split(1, &[1, 1])); // [1, 0]
+    println!("{:?}", split(100, &[0, 1, 2])); // [0, 34, 66]
+}
+```
+
+```ruby
+def split(total, weights)
+  sum = weights.sum
+  out = weights.map { |w| total * w / sum }
+  left = total - out.sum
+  weights.each_with_index do |w, i|
+    next unless left.positive? && w.positive? # a weight of 0 pays nothing
+
+    out[i] += 1
+    left -= 1
+  end
+  out
+end
+
+p split(1, [1, 1])      # [1, 0]
+p split(100, [0, 1, 2]) # [0, 34, 66]
+```
+
+</CodeTabs>
+
+The same 100,000 inputs again: **0 failures**.
+
+Is one pass over the people always enough? Yes: each person who pays loses less than one cent to rounding, so there are always fewer leftover cents than paying people. That's a good thing to say aloud, because it answers the next question before it's asked. What about weights that are all 0? Then `sum` is 0 and the division fails. It's a case to ask about, not to hide.
+
+---
+
+## 5. Keep the small one
+
+`split(1, [1 1])` becomes a test with a name: "leftover cents also go to people with weight 1." It takes one line, it runs in no time, and it tells the next person what went wrong. A test with 209206 in it would only make them wonder.
+
+---
+
+## When the code is too big to guess
+
+The same idea works on code instead of input: **cut the search area in half**.
+
+- **Print or inspect the middle.** Are the values right halfway through? Then the bug is after it. If not, before.
+- **It worked last week.** `git bisect` does the halving over commits: 1,000 commits take about 10 steps.
+- **It works on one machine.** List what's different: version, data, configuration, time zone. Change one at a time.
+
+```mermaid
+flowchart TB
+  I["input"] --> S1["step 1"] --> S2["step 2"] --> M{"right<br/>here?"}
+  M -->|"no: look before"| S1
+  M -->|"yes: look after"| S3["step 3"] --> S4["step 4"] --> O["wrong output"]
+```
+
+One change at a time, always. Change two things and it starts working, and you don't know which one did it. In an interview, you also can't explain it.
+
+---
+
+## Try it yourself
+
+- Put `> 1` back and shrink `split(209206, [4 1 1])` by hand. Write down every step you keep.
+- Take a function you wrote and find a rule that must **always** hold: the output is sorted, nothing is lost, encoding then decoding gives the same thing back. Check it on 1,000 random inputs.
+- Look at your last bug fix. Did you fix the cause, or the one case that was reported?
+
+---
+
+## Remember
+
+- **Reproduce** first. A rule that must always hold finds failures without knowing the right answers.
+- **Shrink** before you think: 209,206 cents became one cent, and the bug explained itself.
+- Say a **guess that can be wrong**, and check it.
+- Fix the **cause**, and keep the smallest input as a **test**.
+- One change at a time.
+
+Next: the round where the wrong answer looks completely right. [Part 5: SQL](/blog/interview-sql).

@@ -1,0 +1,262 @@
+---
+title: "The Coding Round: Ask, Try, Then Type"
+excerpt: "One sentence of a question had two correct answers: 3 and 4. A buggy solution passed the example and failed 1,502 of 10,000 random inputs. A coding round in six steps, with the slow answer doing real work."
+publishedAt: 2026-12-27T13:42:00Z
+readingTime: 6
+tags: ["interviews", "algorithms", "learning"]
+series: interviews
+level: Coding
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+"Given a list of visits to a shop, what is the largest number of people inside at the same time?"
+
+You know this one, or something close to it. The temptation is to start typing. The clock is running, somebody is watching, and silence feels like failure. But that sentence hides a decision that changes the answer, and the example that comes with it hides a bug you might write.
+
+**The short version:** **ask** what the question leaves open, **work an example by hand**, say the **slow, obvious** answer out loud, **improve** it, type it, then **test** it on inputs you chose yourself. The slow answer isn't a waste: it proves you understood the question, it's something to fall back on, and it can check the fast one.
+
+---
+
+## Six steps and a clock
+
+![A 45-minute coding round as a timeline: ask, example, slow answer, better idea, type, test](/blog/interviews/coding-round.svg)
+
+```mermaid
+flowchart TB
+  A["1. Ask<br/>what is unclear?"] --> B["2. Example<br/>work one by hand"]
+  B --> C["3. Slow answer<br/>say it, with its cost"]
+  C --> D["4. Better idea<br/>what work is repeated?"]
+  D --> E["5. Type<br/>talk while you do"]
+  E --> F["6. Test<br/>small, empty, equal, large"]
+  F -->|"found a bug"| E
+  D -->|"stuck for five minutes"| C
+```
+
+The minutes are a guide, not a rule. What matters is the order, and that nearly half of the time passes before you type.
+
+---
+
+## 1. Ask: one sentence, two answers
+
+Take four visits, in minutes since opening:
+
+| Visit | In | Out |
+| --- | --- | --- |
+| A | 0 | 30 |
+| B | 10 | 40 |
+| C | 20 | 50 |
+| D | 30 | 60 |
+
+A leaves at 30 and D arrives at 30. Were they in the shop together?
+
+- If leaving at 30 makes room at 30, the answer is **3**.
+- If somebody who leaves at 30 still counts at 30, the answer is **4**.
+
+Neither is wrong. The question doesn't say. If you pick one silently, you have a coin's chance of solving a different problem from the one in the interviewer's head.
+
+Good questions to ask nearly every time:
+
+- **What do the edges mean?** Is the end included? Can two things happen at the same moment?
+- **How big is the input?** Ten items or ten million decides which solution is good enough ([part 2](/blog/interview-complexity)).
+- **What can the input look like?** Empty, sorted, with duplicates, negative, wrong?
+- **What should come out** when there's no answer?
+
+You don't need ten questions. Two or three that would change your code are worth more than a list you memorised. And if the answer is "you decide", say what you decided and why, then write it down as a comment.
+
+---
+
+## 2 and 3. Example, then the slow answer
+
+Work the example by hand, out loud. The way your own eyes solve it is often the first algorithm: "somebody arrives, I count who's inside."
+
+That is already a solution. The busiest moment always starts with an arrival, so for each arrival, count everybody who is inside:
+
+```go
+func busiestSlow(visits []Visit) int {
+	best := 0
+	for _, a := range visits {
+		inside := 0
+		for _, b := range visits {
+			if b.In <= a.In && a.In < b.Out {
+				inside++
+			}
+		}
+		best = max(best, inside)
+	}
+	return best
+}
+```
+
+Say its price: "for every visit I look at every visit, so that's n². I think we can do better, but let me make sure this is what you're asking for." In one sentence you've shown that you understood the question, that you can judge your own code, and that you have something that works.
+
+---
+
+## 4 and 5. Improve it: what work is repeated?
+
+The slow version counts everybody again at each arrival. But between two arrivals, only a few people leave. So walk through time once: one more for each arrival, one fewer for each departure.
+
+The arrivals and the departures can be sorted **separately**. To count people, it doesn't matter who left, only how many.
+
+<CodeTabs>
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+type Visit struct{ In, Out int }
+
+func busiest(visits []Visit) int {
+	var ins, outs []int
+	for _, v := range visits {
+		ins, outs = append(ins, v.In), append(outs, v.Out)
+	}
+	slices.Sort(ins)
+	slices.Sort(outs)
+	best, gone := 0, 0
+	for i, t := range ins {
+		for outs[gone] <= t { // leaving at t makes room at t
+			gone++
+		}
+		best = max(best, i+1-gone)
+	}
+	return best
+}
+
+func main() {
+	fmt.Println(busiest([]Visit{{0, 30}, {10, 40}, {20, 50}, {30, 60}})) // 3
+}
+```
+
+```ts
+type Visit = { in: number; out: number }
+
+function busiest(visits: Visit[]): number {
+  const ins = visits.map((v) => v.in).sort((a, b) => a - b)
+  const outs = visits.map((v) => v.out).sort((a, b) => a - b)
+  let best = 0
+  let gone = 0
+  ins.forEach((t, i) => {
+    while (outs[gone] <= t) gone++ // leaving at t makes room at t
+    best = Math.max(best, i + 1 - gone)
+  })
+  return best
+}
+
+const visits = [[0, 30], [10, 40], [20, 50], [30, 60]].map(([a, b]) => ({ in: a, out: b }))
+console.log(busiest(visits)) // 3
+```
+
+```rust
+fn busiest(visits: &[(u32, u32)]) -> usize {
+    let mut ins: Vec<u32> = visits.iter().map(|v| v.0).collect();
+    let mut outs: Vec<u32> = visits.iter().map(|v| v.1).collect();
+    ins.sort_unstable();
+    outs.sort_unstable();
+    let (mut best, mut gone) = (0, 0);
+    for (i, t) in ins.iter().enumerate() {
+        while outs[gone] <= *t {
+            gone += 1; // leaving at t makes room at t
+        }
+        best = best.max(i + 1 - gone);
+    }
+    best
+}
+
+fn main() {
+    println!("{}", busiest(&[(0, 30), (10, 40), (20, 50), (30, 60)])); // 3
+}
+```
+
+```ruby
+def busiest(visits)
+  ins = visits.map(&:first).sort
+  outs = visits.map(&:last).sort
+  best = gone = 0
+  ins.each_with_index do |t, i|
+    gone += 1 while outs[gone] <= t # leaving at t makes room at t
+    best = [best, i + 1 - gone].max
+  end
+  best
+end
+
+puts busiest([[0, 30], [10, 40], [20, 50], [30, 60]]) # 3
+```
+
+</CodeTabs>
+
+| Visits | Slow, n² | Fast, sort and walk |
+| --- | --- | --- |
+| 1,000 | 2.3 ms | 0.1 ms |
+| 10,000 | 285 ms | 1 ms |
+| 100,000 | 26.7 s | 12 ms |
+
+For a shop with 1,000 visits a day, the slow one would be fine in real life too. That's worth saying as well.
+
+While typing, talk in **why**, not in **what**. "I sort them separately because I only need the count" helps the listener. "Now I write a for loop" doesn't.
+
+---
+
+## 6. Test: the example is not a test
+
+Here is another idea that sounds right: sort by arrival, and compare each visit with the one before it. If they overlap, one more person is inside; if not, start again from one.
+
+The question's own example was `(0,30) (10,40) (45,60) (50,70)`. The right answer is 2. This version says 2. Done?
+
+The lab ran it on 10,000 small random inputs next to the slow, obvious version. It was **wrong on 1,502** of them. The smallest one that failed:
+
+| Visit | In | Out |
+| --- | --- | --- |
+| A | 0 | 1 |
+| B | 0 | 4 |
+| C | 2 | 4 |
+
+It said 3, but A left before C came. The code only looked at its neighbour and never noticed that somebody further back had gone. The sort-and-walk version was wrong on none of the 10,000.
+
+You can't run 10,000 inputs on a whiteboard, but you can choose the few that find most bugs:
+
+```mermaid
+flowchart LR
+  T["Test by hand"] --> E["empty,<br/>and one item"]
+  T --> S["equal values:<br/>two arrive at once,<br/>one leaves as one comes"]
+  T --> N["one inside another:<br/>a long visit around<br/>two short ones"]
+  T --> X["nothing overlaps,<br/>everything overlaps"]
+```
+
+Walk one of them through your code line by line, with the values written next to the variables. Read what the code **says**, not what you meant. If you find a bug, that's good news: finding your own bug is part of the job being tested.
+
+---
+
+## When you're stuck
+
+Everybody gets stuck. The trouble starts when you go quiet for ten minutes on one idea.
+
+- **Give an idea a time limit.** After about five minutes without progress, say so: "this isn't getting me there, let me step back."
+- **Go back to the slow answer.** Type it if you haven't. Working and slow beats clever and unfinished.
+- **Ask what is repeated.** Repeated searching suggests a [hash map](/blog/hash-maps-and-sets); repeated "smallest so far", a [heap](/blog/heaps-and-priority-queues); repeated ranges, [two pointers](/blog/two-pointers-and-sliding-windows).
+- **Try a smaller question.** Solve it for one visit, then two, then three.
+- **Take the hint.** A hint isn't a trap. Repeat it in your own words, then use it.
+
+---
+
+## Try it yourself
+
+- Change `busiest` so that leaving at 30 still counts at 30. It's one character.
+- Return **when** the shop was busiest, not only how busy. What do you return when two moments tie? (Ask!)
+- Write the slow and the fast version of a question you practised last week, and compare them on 1,000 random inputs.
+
+---
+
+## Remember
+
+- **Ask** the two or three things that would change your code. One small word was the difference between 3 and 4.
+- Say the **slow answer** and its price first. It shows you understood, and it's your safety net.
+- To improve, look for **repeated work**.
+- **The example is not a test.** Try empty, equal, nested and all-overlapping inputs.
+- Stuck? **Time limit**, step back, smaller question.
+
+Next: how to know, before you type, whether an idea is fast enough. [Part 2: complexity you can feel](/blog/interview-complexity).

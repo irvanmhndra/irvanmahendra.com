@@ -1,0 +1,149 @@
+---
+title: "'Tell Me About a Time': Stories With a Point"
+excerpt: "The round without code is the one people prepare least. How to turn a vague 'we fixed some performance issues' into a two-minute story, which questions to ask back, and what to do with a no."
+publishedAt: 2026-12-31T14:12:00Z
+readingTime: 6
+tags: ["interviews", "career", "communication", "learning"]
+series: interviews
+level: People
+---
+
+"Tell me about a time you disagreed with a colleague."
+
+You have years of work behind you, and suddenly you can't remember a single day of it. So you say something general: "I always try to listen and find a compromise." It sounds fine, and it tells the interviewer nothing, because anybody could say it.
+
+There's no lab in this part, and nothing to measure. But preparation helps here as much as in the coding round, maybe more, because so few people do it.
+
+**The short version:** prepare **five or six true stories**, not fifty answers. Tell each one in about two minutes: the situation in a sentence or two, what was yours to solve, what **you** did and **why**, how it ended, and what you'd do differently. Have real questions of your own. And after a no, write down what you were asked while you still remember it.
+
+---
+
+## What they want to know
+
+The questions sound different, but most of them ask about one of a few things:
+
+| They ask about | They wonder |
+| --- | --- |
+| A conflict | Can we disagree with you and still work together? |
+| A failure | Do you notice, admit and learn? |
+| Something you're proud of | What do you find important, and what was your part? |
+| A deadline | How do you choose what **not** to do? |
+| Something unclear | Do you ask, or do you guess? |
+
+That's why five or six stories go a long way. One good story about an outage can answer "a failure", "a deadline" and "working under pressure".
+
+---
+
+## The shape of a story
+
+You may know it as **STAR**: situation, task, action, result. It works, as long as the parts have the right size. Most people spend a minute and a half on the situation and ten seconds on what they did.
+
+```mermaid
+flowchart TB
+  S["Situation<br/>1–2 sentences"] --> T["Task<br/>what was yours?"] --> A["Action<br/>what you did,<br/>and why that<br/>(most of the time)"] --> R["Result<br/>a number,<br/>if you have one"] --> L["Lesson<br/>what you do<br/>differently now"]
+```
+
+Here's a before and after. **The story is made up**, to show the shape.
+
+**Before:**
+
+> We had some performance issues with the order page, so we did some optimisation and added caching, and after that it was a lot better.
+
+**After:**
+
+> Our order page took about eight seconds for the largest customers, and support heard about it every week. I was asked to fix it before a sale two weeks later.
+>
+> My first idea was a cache, but I wanted to know where the time went first. It turned out that the page ran one query for every order in the list. So I changed it to fetch everything in two queries, and left the cache out, because then we'd also have to keep it correct.
+>
+> The page went to under half a second. I'd do one thing differently: I tested with a small customer first and thought I was finished. Now I always test with the largest one.
+
+It's about a minute long. It has a decision, a reason, an idea that was **dropped**, a number, and something learned. And it invites good questions: "how did you find out it was the queries?"
+
+---
+
+## "I" and "we"
+
+Many of us say "we" for everything, out of politeness. But the interviewer can't hire "we". Use both, and be exact: "**the team** decided to move to a queue; **I** wrote the part that retries, and I got it wrong the first time."
+
+The other side is just as important: don't claim work that wasn't yours. The next question is a detail, and then another. A small true part is a stronger story than a large borrowed one.
+
+---
+
+## The difficult ones
+
+- **"Your biggest weakness?"** Something real, that you're working on, and how. "I tend to start building before the question is clear, so now I write down what I understood and send it first." Perfectionism fools nobody.
+- **"A conflict?"** Describe the other person so that they'd agree with your description. If the story only works when they are stupid, choose another one.
+- **"A failure?"** Choose one that really was yours and really mattered. Then spend most of the time on what came after.
+- **"Why are you leaving?"** Talk about what you're going **to**. Never complain about people.
+- **"I don't have an example of that."** It's allowed. "That hasn't happened to me. The closest thing was…"
+
+---
+
+## Your questions are part of it
+
+"Do you have any questions for us?" isn't the end of the interview. It's your turn to find out whether you want to spend years there.
+
+- What does the first month look like for somebody in this role?
+- How does a change get from an idea to production?
+- What happened the last time production broke? What did you change afterwards?
+- What does the team argue about?
+- What would make you say, a year from now, that this was a good hire?
+
+Ask one that you really want to know, and listen to **how** they answer. A long silence after "how did the last incident go?" is an answer too.
+
+---
+
+## After a no
+
+You can prepare well and still get a no. Sometimes you made a mistake. Sometimes somebody else was closer to what they needed that week. From the outside, it's often impossible to tell which.
+
+```mermaid
+flowchart TB
+  N["The interview is over"] --> W["Within an hour:<br/>write down every question<br/>and where you got stuck"]
+  W --> R{"The result"}
+  R -->|"no"| F["Ask for feedback,<br/>once and politely"]
+  F --> P["Pick one thing<br/>to practise"]
+  P --> A["Apply elsewhere;<br/>here again in some months"]
+  R -->|"yes"| Y["Read the offer slowly.<br/>You may ask questions<br/>and take time"]
+```
+
+**Write things down on the same day**, before you know the result. A list of real questions with your real sticking points is worth more than any book of practice questions, this series included.
+
+**Pick one thing.** "I started typing before I understood the question" is something you can practise this week. "Be better at interviews" isn't.
+
+---
+
+## If English isn't your first language
+
+Tell your stories out loud, in English, before the day. Not by heart: a memorised story falls apart at the first question in between. Know the five parts and find the words fresh each time.
+
+And you may always say "could you say that again?" or "let me check that I understood". It's the same habit that helps in the coding round. The English series has a part that helps with exactly this: [telling stories](/blog/english-telling-stories).
+
+---
+
+## Looking back
+
+Eight parts, and one idea keeps coming back in different clothes:
+
+- In the [coding round](/blog/interview-coding-round), one unasked question was the difference between 3 and 4.
+- [Input size](/blog/interview-complexity) told you which algorithm to look for.
+- When the [requirements changed](/blog/interview-changing-requirements), it helped to say them back first.
+- In [debugging](/blog/interview-debugging-round), a small failure explained itself.
+- In [SQL](/blog/interview-sql), the wrong answer looked right until you wrote down five rows.
+- In [system design](/blog/interview-system-design), the numbers decided what to build.
+- The ["what happens if" questions](/blog/interview-backend-questions) had answers you could run.
+- And here, the "why" was the story.
+
+**Find out what the question is, say how you think, and check your answer.** That's what an interview tries to see. It's also most of the job.
+
+---
+
+## Remember
+
+- **Five or six true stories**, about two minutes each.
+- Little situation, a lot of **what you did and why**. Say what you'd do differently.
+- "I" for your part, "we" for the team's, and never borrow.
+- Bring **questions you really have**.
+- Write the questions down **the same day**, and practise **one** thing.
+
+Back to the start: [the interview roadmap](/blog/interview-roadmap).

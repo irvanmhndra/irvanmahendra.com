@@ -68,6 +68,12 @@ export const SERIES = {
       'What your language does under the code you write: memory, garbage collection, concurrency, strings, numbers, hash maps, errors and how code is run. The same question asked in Go, Rust, TypeScript and Ruby, and measured.',
     repo: 'https://github.com/irvanmhndra/language-internals',
   },
+  interviews: {
+    title: 'Technical Interviews',
+    description:
+      'One kind of interview question per part: coding, complexity, changing requirements, debugging, SQL, system design, "what happens if" and "tell me about a time". How to work through each out loud, with small programs that show why the obvious answer is often wrong.',
+    repo: null,
+  },
 } as const
 
 export type SeriesKey = keyof typeof SERIES

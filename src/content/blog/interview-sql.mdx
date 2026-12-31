@@ -1,0 +1,227 @@
+---
+title: "SQL Questions: The Answer That Looks Right"
+excerpt: "Customers who never ordered: zero rows, no error, and wrong, because of one NULL. Five classic SQL questions, each with the query that looks right and the one that is, plus 'the latest order of each customer' from 442 ms down to 19 ms."
+publishedAt: 2026-12-29T15:26:00Z
+readingTime: 7
+tags: ["interviews", "sql", "databases", "learning"]
+series: interviews
+level: Backend
+---
+
+SQL rounds are short, and the questions repeat: the second highest, the ones who never did something, totals per customer, the latest per group. The queries aren't long either. What makes them interview questions is that the wrong version usually **runs**. No error, a sensible-looking table, and a wrong number.
+
+**The short version:** most traps come from three places. **NULL** is "unknown", so comparing with it is never true. A **join multiplies rows**, so sums afterwards can be too high. And **ties** make "the second highest" ambiguous. Before you write, ask about nulls, duplicates and ties; after you write, check the number of rows.
+
+---
+
+## The tables
+
+Small enough to check by eye, and that's on purpose. Do the same in the interview: write down five rows before the query.
+
+| customer | referred by | | order | customer | total | paid in |
+| --- | --- | --- | --- | --- | --- | --- |
+| Ana | – | | 1 | Ana | 50 | 25 + 25 |
+| Budi | Ana | | 2 | Ana | 30 | 30 |
+| Citra | Ana | | 3 | Budi | 50 | 50 |
+| Dewi | Budi | | 4 | Citra | 20 | not yet |
+| | | | 5 | *unknown* | 10 | not yet |
+
+Order 5 has no customer: `customer_id` is NULL. Dewi has never ordered. All the results below come from running these queries in Postgres.
+
+---
+
+## 1. Who never ordered?
+
+```sql
+SELECT name FROM customers
+WHERE id NOT IN (SELECT customer_id FROM orders);
+```
+
+**Zero rows.** But Dewi never ordered!
+
+The list contains a NULL. For Dewi, the database asks "is 4 different from 1, from 2, from 3 and from *unknown*?" It can't say yes to the last one, so the whole answer is "unknown", and `WHERE` keeps only rows that are **true**. One NULL in the list empties the result for everybody.
+
+```sql
+SELECT name FROM customers c
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
+```
+
+**Dewi.** `NOT EXISTS` asks whether a matching row exists, and that's always yes or no.
+
+The same thing hits plain comparisons. "Everybody who wasn't referred by Ana":
+
+| Condition | Result |
+| --- | --- |
+| `referred_by <> 1` | Dewi |
+| `referred_by IS DISTINCT FROM 1` | Ana, Dewi |
+
+Ana was referred by nobody, so `NULL <> 1` is unknown, and she disappears. In databases without `IS DISTINCT FROM`, write `referred_by <> 1 OR referred_by IS NULL`.
+
+---
+
+## 2. The second highest
+
+The totals are 50, 50, 30, 20 and 10.
+
+```sql
+SELECT total FROM orders ORDER BY total DESC LIMIT 1 OFFSET 1;          -- 50
+SELECT DISTINCT total FROM orders ORDER BY total DESC LIMIT 1 OFFSET 1; -- 30
+```
+
+Is it the second **row** or the second **value**? Ask. The question almost always means the value, so 30.
+
+The window functions name the choice exactly, and they also work for "the second highest in each city":
+
+| Total | `row_number()` | `rank()` | `dense_rank()` |
+| --- | --- | --- | --- |
+| 50 | 1 | 1 | 1 |
+| 50 | 2 | 1 | 1 |
+| 30 | 3 | 3 | **2** |
+| 20 | 4 | 4 | 3 |
+
+"Second highest value" is `dense_rank() = 2`. With `rank()` there is no number 2 at all here.
+
+---
+
+## 3. Ordered and paid, per customer
+
+```sql
+SELECT c.name, sum(o.total) AS ordered, sum(p.amount) AS paid
+FROM customers c
+JOIN orders o ON o.customer_id = c.id
+LEFT JOIN payments p ON p.order_id = o.id
+GROUP BY c.id;
+```
+
+| Name | Ordered | Paid |
+| --- | --- | --- |
+| Ana | **130** | 80 |
+| Budi | 50 | 50 |
+| Citra | 20 | NULL |
+
+Ana ordered 50 + 30 = 80. Where does 130 come from? Her first order was paid in **two parts**, so after the join it's there twice, and its 50 is added twice.
+
+```mermaid
+flowchart LR
+  O1["order 1<br/>total 50"] --> P1["payment 25"]
+  O1 --> P2["payment 25"]
+  O2["order 2<br/>total 30"] --> P3["payment 30"]
+  P1 --> R["after the join: 3 rows<br/>50 + 50 + 30 = 130"]
+  P2 --> R
+  P3 --> R
+```
+
+Make each side **one row per order** before joining:
+
+```sql
+SELECT c.name, sum(o.total) AS ordered, coalesce(sum(p.paid), 0) AS paid
+FROM customers c
+JOIN orders o ON o.customer_id = c.id
+LEFT JOIN (
+  SELECT order_id, sum(amount) AS paid FROM payments GROUP BY order_id
+) p ON p.order_id = o.id
+GROUP BY c.id;
+```
+
+Now Ana has 80 and 80, and Citra has paid 0 instead of NULL. This is the most expensive trap of the five, because it ends up in reports: the numbers are too high, only for some customers, and only sometimes. `sum(DISTINCT o.total)` isn't a fix. It breaks as soon as two orders happen to have the same total.
+
+---
+
+## 4. Orders per customer, including none
+
+| Query | Ana | Budi | Citra | Dewi |
+| --- | --- | --- | --- | --- |
+| `LEFT JOIN orders`, `count(*)` | 2 | 1 | 1 | **1** |
+| `LEFT JOIN orders`, `count(o.id)` | 2 | 1 | 1 | 0 |
+
+A `LEFT JOIN` keeps Dewi with an empty row, and `count(*)` counts rows, empty or not. `count(o.id)` counts only values that are there.
+
+Next, "only orders above 25":
+
+| Where the condition goes | Ana | Budi | Citra | Dewi |
+| --- | --- | --- | --- | --- |
+| `WHERE o.total > 25` | 2 | 1 | *missing* | *missing* |
+| `ON … AND o.total > 25` | 2 | 1 | 0 | 0 |
+
+`WHERE` runs **after** the join and throws the empty rows away, which quietly turns the `LEFT JOIN` into an ordinary one. A condition on the right-hand table belongs in the `ON`.
+
+It helps to know the order in which a query is thought through:
+
+```mermaid
+flowchart TB
+  F["FROM, JOIN … ON"] --> W["WHERE<br/>drop rows"] --> G["GROUP BY"] --> H["HAVING<br/>drop groups"] --> S["SELECT,<br/>window functions"] --> D["DISTINCT"] --> O["ORDER BY"] --> L["LIMIT"]
+```
+
+It explains two more classics: why you can't write `WHERE count(*) > 2` (use `HAVING`), and why you can't filter on `row_number()` in the same query (wrap it in a subquery).
+
+---
+
+## 5. The latest order of each customer
+
+Everybody asks this one, and it has a follow-up: "and with a million orders?"
+
+```sql
+-- works in nearly every database
+SELECT id, customer_id, total FROM (
+  SELECT *, row_number() OVER (PARTITION BY customer_id ORDER BY at DESC, id DESC) AS n
+  FROM orders
+) t WHERE n = 1;
+
+-- Postgres only
+SELECT DISTINCT ON (customer_id) id, customer_id, total
+FROM orders ORDER BY customer_id, at DESC, id DESC;
+
+-- one small lookup for each customer
+SELECT o.id, c.id, o.total
+FROM customers c
+CROSS JOIN LATERAL (
+  SELECT id, total FROM orders WHERE customer_id = c.id
+  ORDER BY at DESC, id DESC LIMIT 1
+) o;
+```
+
+The `id DESC` at the end isn't decoration. Without it, two orders at the same moment make the answer change from run to run.
+
+With 1,000,000 orders of 10,000 customers:
+
+| Query | No index | Index on `(customer_id, at DESC, id DESC)` |
+| --- | --- | --- |
+| `row_number()` | 442 ms | 313 ms |
+| `DISTINCT ON` | 395 ms | 256 ms |
+| `LATERAL` | 545 ms for only 20 customers | **19 ms** |
+
+The index alone helped the first two a little: they still walk past all million orders to keep 10,000. `LATERAL` with the index jumps straight to the newest order of each customer and reads nothing else. Without the index, the same query is a disaster, because every lookup reads the whole table.
+
+So the good answer has two halves: the query, **and** the index it needs. The order depends on the data as well. With three orders per customer instead of a hundred, walking past them all is cheap, and `LATERAL` gains much less.
+
+---
+
+## How to work through it
+
+1. **Write down a few rows,** including a NULL, a tie and somebody with nothing.
+2. **Say what one row of the result is:** "one row per customer." Half of all wrong queries have the wrong answer to that question.
+3. **Build it from the inside:** first the join, look at the rows, then group.
+4. **Ask about nulls, duplicates and ties.**
+5. **Then speed:** which index, and how many rows does it read? Say you'd check with `EXPLAIN`.
+
+For the reasons behind that last step, see [the query planner and indexes](/blog/query-planner-and-indexes).
+
+---
+
+## Try it yourself
+
+- Make the five orders above and run query 1. Then add `WHERE customer_id IS NOT NULL` inside the subquery. Why does that fix it?
+- Write "a running total of orders per day" with `sum(…) OVER (ORDER BY day)`. What happens when two orders share a day?
+- Find a report query at work that joins two "many" tables, and check one customer by hand.
+
+---
+
+## Remember
+
+- **NULL means unknown.** `NOT IN` with one NULL returns nothing. Use `NOT EXISTS`.
+- **Joins multiply rows.** Sum first, then join.
+- `count(*)` counts **rows**; `count(column)` counts **values**.
+- A condition on the right table of a `LEFT JOIN` goes in the **`ON`**.
+- "Latest per group" needs a tie-breaker **and** an index: 442 ms became 19 ms.
+
+Next: a question with no single right answer at all. [Part 6: system design](/blog/interview-system-design).

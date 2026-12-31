@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 424" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Make the failure small</title>
+<desc id="d">A failing bill of 209,206 cents between weights 4, 1 and 1 shrinks to 1 cent between weights 1 and 1, which shows that weight 1 never gets a leftover cent.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="424" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">Make the failure small</text><text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">the first failing input, and the smallest one that still fails</text>
+<rect x="40" y="115" width="400" height="235" rx="12" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="240" y="148" font-size="20" font-weight="700" fill="#1f2937" text-anchor="middle">209,206 cents</text>
+<text x="240" y="170" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">to share</text>
+<path d="M86.6667 256 v-22 a20 20 0 0 1 40 0 v22 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="106.667" cy="206" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="106.667" y="282" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">weight 4</text>
+<text x="106.667" y="306" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">139,471</text>
+<path d="M220 256 v-22 a20 20 0 0 1 40 0 v22 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="240" cy="206" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="240" y="282" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">weight 1</text>
+<text x="240" y="306" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">34,867</text>
+<path d="M353.333 256 v-22 a20 20 0 0 1 40 0 v22 z" fill="#457b9d" stroke="#1f2937" stroke-width="2"/><circle cx="373.333" cy="206" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="373.333" y="282" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">weight 1</text>
+<text x="373.333" y="306" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">34,867</text>
+<text x="240" y="336" font-size="13" font-weight="600" fill="#e76f51" text-anchor="middle">adds up to 209,205: one cent is missing</text>
+<path d="M456 232 H520" fill="none" stroke="#1f2937" stroke-width="3" stroke-linecap="round" marker-end="url(#a)"/>
+<text x="488" y="212" font-size="14" font-weight="700" fill="#1f2937" text-anchor="middle">22 tries</text>
+<text x="488" y="260" font-size="12" font-weight="400" fill="#6b7280" text-anchor="middle">keep it if it</text>
+<text x="488" y="277" font-size="12" font-weight="400" fill="#6b7280" text-anchor="middle">still fails</text>
+<rect x="536" y="115" width="230" height="235" rx="12" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="651" y="148" font-size="20" font-weight="700" fill="#1f2937" text-anchor="middle">1 cent</text>
+<text x="651" y="170" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">to share</text>
+<path d="M573.5 256 v-22 a20 20 0 0 1 40 0 v22 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="593.5" cy="206" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="593.5" y="282" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">weight 1</text>
+<text x="593.5" y="306" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">0</text>
+<path d="M688.5 256 v-22 a20 20 0 0 1 40 0 v22 z" fill="#e76f51" stroke="#1f2937" stroke-width="2"/><circle cx="708.5" cy="206" r="13" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="708.5" y="282" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">weight 1</text>
+<text x="708.5" y="306" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">0</text>
+<text x="651" y="336" font-size="13" font-weight="600" fill="#e76f51" text-anchor="middle">nobody gets the cent</text>
+<path d="M782 232 H814" fill="none" stroke="#1f2937" stroke-width="3" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="828" y="157" width="132" height="150" rx="12" fill="#dff1ee" stroke="#1f2937" stroke-width="2"/>
+<text x="894" y="190" font-size="15" font-weight="700" fill="#1f2937" text-anchor="middle">the bug</text>
+<text x="894" y="222" font-size="18" font-weight="700" fill="#e76f51" text-anchor="middle">weight &gt; 1</text>
+<text x="894" y="250" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">should be</text>
+<text x="894" y="280" font-size="18" font-weight="700" fill="#2a9d8f" text-anchor="middle">weight &gt; 0</text>
+<text x="500" y="392" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">The same bug twice. Only one of them can be read at a glance.</text>
+</svg>

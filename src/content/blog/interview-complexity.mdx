@@ -1,0 +1,204 @@
+---
+title: "Complexity You Can Feel: From Input Size to Algorithm"
+excerpt: "In one second, a laptop looped over 413 million numbers, compared every pair of 69,577, and tried every order of just 11. The size of the input tells you which algorithm to look for."
+publishedAt: 2026-12-28T04:18:00Z
+readingTime: 5
+tags: ["interviews", "algorithms", "performance", "learning"]
+series: interviews
+level: Coding
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+"What's the time complexity?" comes in almost every coding round, usually at the end. It's more useful at the start. If you know how big the input is, you know which solutions are fast enough, and that cuts the list of ideas to two or three before you write a line.
+
+**The short version:** count how many steps the code takes as the input **n** grows. Within a second, an ordinary machine manages roughly a hundred million simple steps. So n = 100,000 rules out comparing every pair, n = 20 allows trying every combination, and n = 1,000,000 asks for one pass or a sort.
+
+---
+
+## What fits in one second
+
+The lab took seven kinds of loops and looked for the largest input each one finished within a second, in Go, on one laptop:
+
+| Shape | What it does | Largest n in a second |
+| --- | --- | --- |
+| n | one loop | 413,591,453 |
+| n | one loop filling a hash set | 6,939,099 |
+| n log n | sort | 10,842,343 |
+| n² | every pair | 69,577 |
+| n³ | every triple | 2,331 |
+| 2ⁿ | every subset | 28 |
+| n! | every order | 11 |
+
+Two things to notice.
+
+**The shape decides nearly everything.** From one loop to every pair, n drops from hundreds of millions to tens of thousands. A computer twice as fast doubles the first row, but gives "every subset" exactly **one** more item.
+
+**The shape isn't quite everything.** A loop with a hash set and a plain loop are both "n", yet the plain loop went 60 times further. Even the sort, on paper slower, handled more items than the hash set. Big O says how the time **grows**, not how long a step takes.
+
+---
+
+## Read it backwards
+
+In an interview, use the table in the other direction. Ask for n, then look up what you can afford:
+
+```mermaid
+flowchart LR
+  Q{"How big is n?"} -->|"up to about 10"| A["every order: n!"]
+  Q -->|"up to about 25"| B["every subset: 2ⁿ<br/>backtracking"]
+  Q -->|"a few hundred"| C["n³"]
+  Q -->|"a few thousand"| D["n²<br/>dynamic programming on pairs"]
+  Q -->|"up to a few million"| E["n log n or n<br/>sort, hash map, two pointers, heap"]
+  Q -->|"far more, or many<br/>questions on one input"| F["log n for each question<br/>binary search, a tree, prepare once"]
+```
+
+It works as a hint, too. A question that says "at most 20 items" is almost telling you to try all combinations. One that says "at most 100,000" is telling you that the double loop won't pass.
+
+---
+
+## The same question, three prices
+
+"Do any two numbers in this list add up to the target?" With 100,000 numbers and no matching pair:
+
+| Idea | Time |
+| --- | --- |
+| Compare every pair | 1,790 ms |
+| Sort, then walk from both ends | 5.5 ms for the sort |
+| Keep the numbers seen so far in a hash set | 3.9 ms to fill the set |
+
+The last two are only the expensive part of each, but the picture is clear: hundreds of times faster than every pair. The hash set version is the one most people write:
+
+<CodeTabs>
+
+```go
+package main
+
+import "fmt"
+
+func hasPair(numbers []int, target int) bool {
+	seen := map[int]bool{}
+	for _, x := range numbers {
+		if seen[target-x] {
+			return true
+		}
+		seen[x] = true
+	}
+	return false
+}
+
+func main() {
+	fmt.Println(hasPair([]int{8, 3, 11, 5}, 16)) // true: 11 + 5
+	fmt.Println(hasPair([]int{8, 3}, 16))        // false: one 8 is not two
+}
+```
+
+```ts
+function hasPair(numbers: number[], target: number): boolean {
+  const seen = new Set<number>()
+  for (const x of numbers) {
+    if (seen.has(target - x)) return true
+    seen.add(x)
+  }
+  return false
+}
+
+console.log(hasPair([8, 3, 11, 5], 16)) // true: 11 + 5
+console.log(hasPair([8, 3], 16)) // false: one 8 is not two
+```
+
+```rust
+use std::collections::HashSet;
+
+fn has_pair(numbers: &[i64], target: i64) -> bool {
+    let mut seen = HashSet::new();
+    for x in numbers {
+        if seen.contains(&(target - x)) {
+            return true;
+        }
+        seen.insert(x);
+    }
+    false
+}
+
+fn main() {
+    println!("{}", has_pair(&[8, 3, 11, 5], 16)); // true: 11 + 5
+    println!("{}", has_pair(&[8, 3], 16)); // false: one 8 is not two
+}
+```
+
+```ruby
+require "set"
+
+def pair?(numbers, target)
+  seen = Set.new
+  numbers.any? do |x|
+    found = seen.include?(target - x)
+    seen << x
+    found
+  end
+end
+
+puts pair?([8, 3, 11, 5], 16) # true: 11 + 5
+puts pair?([8, 3], 16)        # false: one 8 is not two
+```
+
+</CodeTabs>
+
+Look **before** you add. The other way round, a single 8 pairs with itself to make 16.
+
+And mention **memory**: the set holds up to n numbers, while sorting in place needs almost nothing extra. "Faster, but it costs memory" is the kind of trade an interviewer wants to hear you name.
+
+---
+
+## Counting without the maths
+
+You rarely need a proof. Four rules cover most code:
+
+1. **One loop** over the input: n.
+2. **A loop inside a loop**: multiply. n × n = n².
+3. **One after the other**: keep the bigger one. A sort followed by a loop is n log n.
+4. **Halving** what's left each time: log n. A million items need about 20 steps.
+
+And two traps:
+
+- **A hidden loop.** `list.contains(x)` walks the whole list. Inside a loop, that's n². Cutting the first item off an array, or building a long string piece by piece, can hide one too.
+- **A loop that doesn't multiply.** In [part 1](/blog/interview-coding-round), the inner `while` only ever moved forward, n steps in total for the whole run. Two loops on the page, but not n².
+
+---
+
+## Which pattern?
+
+Once you know the price you can pay, the question usually has a familiar smell:
+
+| The question says | Try | Read |
+| --- | --- | --- |
+| "Have I seen this before?", count, group | hash map or set | [Hash maps](/blog/hash-maps-and-sets) |
+| Sorted input, "find the first that…" | binary search | [Binary search](/blog/binary-search) |
+| The longest or shortest run of neighbours | sliding window | [Two pointers](/blog/two-pointers-and-sliding-windows) |
+| The top k, the next smallest | heap | [Heaps](/blog/heaps-and-priority-queues) |
+| Overlapping times, meetings, bookings | sort by time | [Greedy and intervals](/blog/greedy-and-intervals) |
+| Matching brackets, undo, "the last one opened" | stack | [Stacks and queues](/blog/stacks-and-queues) |
+| Fewest steps, what is connected to what | graph search | [Graphs](/blog/graphs) |
+| Every combination, small n | backtracking | [Backtracking](/blog/recursion-and-backtracking) |
+| "How many ways", "the cheapest", repeated smaller questions | dynamic programming | [Dynamic programming](/blog/dynamic-programming) |
+
+It's a place to start, not an answer key. Say the guess and the reason: "n is 100,000 and it asks for the longest run, so I'd try a sliding window."
+
+---
+
+## Try it yourself
+
+- Run a double loop in your language and find the largest n that takes a second. Do it once and you'll never forget the number.
+- Find a `contains`, `includes` or `include?` inside a loop in code you wrote. What would a set change?
+- Take three practice questions and write only the size and the price you can afford, without solving them.
+
+---
+
+## Remember
+
+- **Ask for n first.** It removes most of the options.
+- About a **hundred million simple steps** a second: 100,000 items can't be compared in pairs, 20 items can be tried in every combination.
+- Big O says how time **grows**. A hash set and a plain loop are both n, and one went 60 times further.
+- Name the **trade**: faster often means more memory.
+
+Next: you solved it, and now the interviewer changes the question. [Part 3: when the requirements change](/blog/interview-changing-requirements).

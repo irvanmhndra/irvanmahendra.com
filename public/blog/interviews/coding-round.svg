@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 424" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">45 minutes, and typing is only a third</title>
+<desc id="d">A bar of 45 minutes: ask 5, example 5, slow answer 5, better idea 6, type 14, test 10.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#1f2937"/></marker></defs>
+<rect width="1000" height="424" rx="18" fill="#f7f3ea"/>
+<text x="40" y="52" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">45 minutes, and typing is only a third</text><text x="40" y="80" font-size="16" font-weight="400" fill="#6b7280" text-anchor="start">a guide, not a rule: the order matters more than the minutes</text>
+<text x="91.1111" y="130" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">Ask</text>
+<rect x="40" y="146" width="102.222" height="84" rx="8" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="91.1111" y="192" font-size="24" font-weight="700" fill="#1f2937" text-anchor="middle">5</text>
+<text x="91.1111" y="214" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">min</text>
+<text x="40" y="256" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">0</text>
+<text x="193.333" y="130" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">Example</text>
+<rect x="142.222" y="146" width="102.222" height="84" rx="8" fill="#fff3c4" stroke="#1f2937" stroke-width="2"/>
+<text x="193.333" y="192" font-size="24" font-weight="700" fill="#1f2937" text-anchor="middle">5</text>
+<text x="193.333" y="214" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">min</text>
+<text x="142.222" y="256" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">5</text>
+<text x="295.556" y="130" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">Slow answer</text>
+<rect x="244.444" y="146" width="102.222" height="84" rx="8" fill="#cfe3ef" stroke="#1f2937" stroke-width="2"/>
+<text x="295.556" y="192" font-size="24" font-weight="700" fill="#1f2937" text-anchor="middle">5</text>
+<text x="295.556" y="214" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">min</text>
+<text x="244.444" y="256" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">10</text>
+<text x="408" y="130" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">Better idea</text>
+<rect x="346.667" y="146" width="122.667" height="84" rx="8" fill="#dff1ee" stroke="#1f2937" stroke-width="2"/>
+<text x="408" y="192" font-size="24" font-weight="700" fill="#1f2937" text-anchor="middle">6</text>
+<text x="408" y="214" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">min</text>
+<text x="346.667" y="256" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">15</text>
+<text x="612.444" y="130" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">Type</text>
+<rect x="469.333" y="146" width="286.222" height="84" rx="8" fill="#fde7e3" stroke="#1f2937" stroke-width="2"/>
+<text x="612.444" y="192" font-size="24" font-weight="700" fill="#1f2937" text-anchor="middle">14</text>
+<text x="612.444" y="214" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">min</text>
+<text x="469.333" y="256" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">21</text>
+<text x="857.778" y="130" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">Test</text>
+<rect x="755.556" y="146" width="204.444" height="84" rx="8" fill="#e9c46a" stroke="#1f2937" stroke-width="2"/>
+<text x="857.778" y="192" font-size="24" font-weight="700" fill="#1f2937" text-anchor="middle">10</text>
+<text x="857.778" y="214" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">min</text>
+<text x="755.556" y="256" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">35</text>
+<text x="960" y="256" font-size="13" font-weight="600" fill="#6b7280" text-anchor="middle">45</text>
+<rect x="40" y="280" width="419.333" height="70" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="249.667" y="310" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">before the first line of code</text>
+<text x="249.667" y="334" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">you know what to build, and that it is fast enough</text>
+<rect x="479.333" y="280" width="480.667" height="70" rx="10" fill="#fff" stroke="#1f2937" stroke-width="2"/>
+<text x="719.667" y="310" font-size="16" font-weight="700" fill="#1f2937" text-anchor="middle">code that you trust</text>
+<text x="719.667" y="334" font-size="13" font-weight="400" fill="#6b7280" text-anchor="middle">finding your own bug is part of the job</text>
+<text x="500" y="392" font-size="17" font-weight="600" fill="#1f2937" text-anchor="middle">Stuck for five minutes? Say so, and go back to the slow answer.</text>
+</svg>

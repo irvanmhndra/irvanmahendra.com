@@ -1,0 +1,166 @@
+---
+title: "System Design: Let the Numbers Choose"
+excerpt: "Design a link shortener for 10 million links a month. It sounds like a big system, until you divide: 4 writes a second, and one ordinary database does thousands. How to spend the 45 minutes, and the few numbers worth knowing."
+publishedAt: 2026-12-30T05:36:00Z
+readingTime: 7
+tags: ["interviews", "system-design", "backend", "learning"]
+series: interviews
+level: Backend
+---
+
+"Design a link shortener."
+
+Four words, 45 minutes and an empty whiteboard. It's tempting to start drawing right away: a load balancer, a cache, a queue, five services, a sharded database. It looks like a serious system. Then the interviewer asks "why is there a queue?", and there's no reason, except that the last diagram you saw had one.
+
+**The short version:** a design round tests whether your choices have **reasons**. Agree on **what** to build and **how much** of it, turn that into **requests per second and gigabytes**, draw the **smallest thing** that handles those numbers, and spend the rest of the time on the one or two parts that are really hard. Every box you add should answer a problem you've already said out loud.
+
+---
+
+## 45 minutes
+
+```mermaid
+flowchart TB
+  A["Agree (5 min)<br/>what must it do?<br/>what is out?"] --> B["Estimate (5 min)<br/>requests a second,<br/>gigabytes"]
+  B --> C["API and data (10 min)<br/>two or three calls,<br/>one or two tables"]
+  C --> D["Simple drawing (5 min)<br/>one request,<br/>from start to end"]
+  D --> E["The hard part (15 min)<br/>go deep on one or two"]
+  E --> F["What breaks (5 min)<br/>and what you'd do next"]
+```
+
+Like the coding round, the minutes are a guide. The order is what matters: a drawing that comes before the numbers is a guess.
+
+---
+
+## Agree on the size of the question
+
+For a link shortener, four or five questions are enough:
+
+- Make a short link, and follow it. Anything else? **Custom names? Expiry? Click counts?**
+- How many new links a month? How many clicks for each?
+- Is it a problem if a brand-new link takes a second to work? If a click count is a minute old?
+- May a link ever stop working?
+
+Write the answers where both of you can see them, together with what you're **leaving out**. "No user accounts, I'll come back to that if there's time" is a decision, and it saves you from being asked about it in minute 40.
+
+Say the answers are: 10 million new links a month, 100 clicks per link, kept for five years, click counts may be late.
+
+---
+
+## Turn words into numbers
+
+"10 million a month" sounds like a lot. Divide it. A day has 86,400 seconds, and 100,000 is close enough to do in your head:
+
+| | Per second, on average | At a peak of five times that |
+| --- | --- | --- |
+| New links | 4 | 19 |
+| Clicks | 386 | 1,929 |
+
+And for storage, at a generous 500 bytes a link: 10 million × 60 months × 500 bytes = **300 GB** after five years.
+
+Is that a lot? You can only say so if you know what one machine does. The lab measured a few things on a laptop, one at a time, each waiting for the one before it:
+
+| One of these | Takes about | One after another, that's |
+| --- | --- | --- |
+| Read a random place in memory | 0.1 µs | 9 million a second |
+| Turn a small order into JSON | 0.2 µs | 5 million |
+| Redis `GET`, same machine | 22 µs | 45,000 |
+| HTTP request, same machine | 37 µs | 27,000 |
+| Postgres, one row by primary key | 39 µs | 25,000 |
+| Postgres, insert one row and commit | 92 µs | 11,000 |
+| Write to a file and wait for the disk (`fsync`) | 3 ms | 334 |
+| Postgres, find 200 rows in a million **without an index** | 14 ms | 72 |
+
+You don't need to remember the digits. Remember the **steps**: memory is far below a microsecond, a request to a cache or a database on the same machine is tens of microseconds, waiting for the disk is milliseconds. Between two machines the network adds its own time to every request, often more than the lookup itself.
+
+Two rows deserve a second look:
+
+- **Redis and Postgres are close.** For one small row by primary key, already in memory, most of the time is the trip there and back. "Add Redis because Postgres is slow" isn't true for this query. A cache helps when the query behind it is heavy, or when the database is busy.
+- **The insert is faster than the disk.** How can a commit take 92 µs when waiting for the disk takes 3 ms? Because Postgres on macOS, with its default settings, doesn't make the drive empty its own cache. On a server that really waits for each commit, expect fewer. If a number looks too good, ask what it skipped.
+
+---
+
+## Let the numbers draw
+
+Now put the two tables next to each other. The peak is about 1,929 clicks a second, and **one connection on a laptop** does 25,000 lookups. 19 inserts a second is nothing. 300 GB fits on one disk.
+
+So the honest drawing is small:
+
+```mermaid
+flowchart TB
+  U["Browser"] --> L["Load balancer"]
+  L --> A1["App"]
+  L --> A2["App"]
+  A1 --> P[("Postgres<br/>300 GB in<br/>five years")]
+  A2 --> P
+  P -.->|"copy"| R[("Standby")]
+```
+
+There are two apps and a standby because machines fail, not because of the load. That's a reason you can say in one sentence, and that's all a box needs.
+
+Is it disappointing? It shouldn't be. "One database is enough here, and this is the calculation" shows more judgement than a drawing with fifteen boxes. And the next question is almost certain to come: **what if it's a thousand times bigger?**
+
+| | Now | × 1,000 |
+| --- | --- | --- |
+| New links at peak | 19 a second | 19,000 a second |
+| Clicks at peak | 1,929 a second | 1.9 million a second |
+| Storage in five years | 300 GB | 300 TB |
+
+Now every part of the small drawing breaks, and each for its own reason:
+
+```mermaid
+flowchart TB
+  C["1.9 million clicks a second"] --> CA["caches close to the users:<br/>a link never changes,<br/>so it's easy to cache"]
+  S["300 TB"] --> SH["split the data over<br/>many machines, by short code"]
+  W["19,000 new links a second"] --> ID["hand out ranges of ids,<br/>so nobody waits for one counter"]
+  K["counting 1.9 million clicks"] --> Q["put clicks in a queue,<br/>add them up in batches"]
+```
+
+There are the cache, the shards and the queue. The same boxes as in the first impulse, but now each one has a number behind it.
+
+---
+
+## Go deep where it's hard
+
+In a link shortener, the interesting question is small: **where does the short code come from?**
+
+- **Hash the address and keep seven characters.** No counter needed, but two addresses can get the same code, so you must check on every insert.
+- **Count up and write the number with letters and digits.** Never the same twice. With 62 characters, seven places are enough for 3.5 trillion links. But everybody can guess the next link.
+- **Pick at random and try again if it's taken.** Simple, and hard to guess. The unique index in the database does the checking.
+
+For this size, I'd choose the third and say why: 600 million links in 3.5 trillion places means that a new code is already taken about once in 5,900 tries, even after five years. One retry, and done.
+
+Notice the pattern: **two or three options, what each one costs, a choice, and the number that decides it.** "It depends" is only half an answer. It depends **on what**, and what is it here?
+
+Other systems have other hard parts. In a chat it's the order of messages, in ticket sales the last seat, in a news feed the person with ten million followers. Finding that part yourself, before anybody points at it, is one of the best things you can do in this round.
+
+---
+
+## What breaks
+
+Leave a few minutes to walk along your own drawing and break it:
+
+- The database dies. The standby takes over. What about the links from the last second?
+- One link goes viral. Does it all land on one machine?
+- Somebody makes a million links with a script. Who stops them?
+
+You don't have to solve them all. "This is the weakest point, and this is what I'd do first" is a strong way to end.
+
+---
+
+## Try it yourself
+
+- Estimate a photo app: a million users, two photos a day each, 2 MB a photo. How much storage in a year? What's the first box that this number adds?
+- Take any architecture drawing and ask of every box: which number puts you there?
+- Set a timer for 45 minutes and design something you use every day, out loud. Then compare: the [system design series](/blog/series/system-design) takes systems like these apart one by one, [a link shortener](/blog/designing-a-url-shortener) included, with the numbers and the bugs.
+
+---
+
+## Remember
+
+- **Agree, estimate, draw small, go deep, break it.**
+- A month has 2.6 million seconds, so **10 million a month is 4 a second**.
+- One ordinary database handles thousands of simple requests a second. **Start there.**
+- A box without a **reason** is a question you can't answer.
+- Options, costs, a choice, and **the number that decides**.
+
+Next: the short questions that follow a design, and that you can run instead of argue about. [Part 7: "what happens if…"](/blog/interview-backend-questions).

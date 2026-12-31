@@ -1,0 +1,221 @@
+---
+title: "When the Question Changes Halfway"
+excerpt: "Two solutions passed all four levels of a growing question, 4 of 4. Then the levels were combined, and one of them dropped to 1 of 4. The difference was where one small rule lived."
+publishedAt: 2026-12-28T14:55:00Z
+readingTime: 4
+tags: ["interviews", "design", "learning"]
+series: interviews
+level: Coding
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+Many coding rounds don't ask for one clever algorithm. They ask for something small, and when it works, they ask for more: "good, now values can expire." Then "now let me undo the last change." The code you wrote ten minutes ago is suddenly the code you have to live with.
+
+It looks like a test of speed. It's closer to a test of ordinary work, where requirements change all the time.
+
+**The short version:** before you add a level, ask **how it mixes with the ones you have**. Give every rule **one home** in the code, so a new level asks that rule instead of repeating it. If the shape of the data no longer fits, spend five minutes **changing the shape** and say that you're doing it. Then test the levels **together**, not only one by one.
+
+---
+
+## A question in four levels
+
+The lab uses a small in-memory store, a common question of this kind:
+
+1. **Set and get** a value by key.
+2. **Count** the keys that start with a prefix.
+3. A value can **expire** after some time.
+4. **Undo** the last set.
+
+Two solutions, both written level by level. The first one, call it *patched*, adds something next to what's there each time:
+
+```mermaid
+flowchart LR
+  L1["Level 1<br/>map: key → value"] --> L3["Level 3<br/>+ a second map:<br/>key → expires at"]
+  L3 --> L4["Level 4<br/>+ a list of<br/>old values"]
+```
+
+That's how it goes when you're in a hurry: each step is the smallest change that makes the new example work. And it does work. Every level's own example passes, **4 of 4**.
+
+---
+
+## Then the levels meet
+
+Next, the lab combined the levels, the way an interviewer (or a real user) does:
+
+| Combination | Patched |
+| --- | --- |
+| 2 + 3: count, when one key has expired | counts it anyway: 2 instead of 1 |
+| 1 + 3: set a key again, this time without expiry | the old expiry is still there, so the new value disappears |
+| 3 + 4: undo a set that changed the expiry | the value comes back, the old expiry doesn't |
+| 2 + 4: undo a key that was new | correct |
+
+**1 of 4.** Not one of these is a hard bug. They all have the same cause: the fact "is this value still alive?" is spread over two maps, and every function has to remember to look at both. `get` did. `count`, `set` and `undo` forgot.
+
+---
+
+## One rule, one home
+
+The second solution makes one decision differently at level 3. A value and its expiry belong together, so they become one thing, an **entry**. And an entry can answer for itself whether it's alive:
+
+<CodeTabs>
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+type Entry struct {
+	value  string
+	until  int // 0 means forever
+	exists bool
+}
+
+func (e Entry) alive(now int) bool { return e.exists && (e.until == 0 || now < e.until) }
+
+func count(entries map[string]Entry, prefix string, now int) int {
+	n := 0
+	for key, e := range entries {
+		if e.alive(now) && strings.HasPrefix(key, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func main() {
+	entries := map[string]Entry{
+		"promo:a": {value: "10%", until: 5, exists: true},
+		"promo:b": {value: "20%", exists: true},
+	}
+	fmt.Println(count(entries, "promo:", 1), count(entries, "promo:", 9)) // 2 1
+}
+```
+
+```ts
+type Entry = { value: string; until?: number }
+
+const alive = (e: Entry | undefined, now: number): e is Entry =>
+  e !== undefined && (e.until === undefined || now < e.until)
+
+function count(entries: Map<string, Entry>, prefix: string, now: number): number {
+  let n = 0
+  for (const [key, e] of entries) if (alive(e, now) && key.startsWith(prefix)) n++
+  return n
+}
+
+const entries = new Map<string, Entry>([
+  ['promo:a', { value: '10%', until: 5 }],
+  ['promo:b', { value: '20%' }],
+])
+console.log(count(entries, 'promo:', 1), count(entries, 'promo:', 9)) // 2 1
+```
+
+```rust
+use std::collections::HashMap;
+
+#[allow(dead_code)]
+struct Entry {
+    value: String,
+    until: Option<u64>,
+}
+
+impl Entry {
+    fn alive(&self, now: u64) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
+}
+
+fn count(entries: &HashMap<String, Entry>, prefix: &str, now: u64) -> usize {
+    entries.iter().filter(|(key, e)| e.alive(now) && key.starts_with(prefix)).count()
+}
+
+fn main() {
+    let entries = HashMap::from([
+        ("promo:a".to_string(), Entry { value: "10%".into(), until: Some(5) }),
+        ("promo:b".to_string(), Entry { value: "20%".into(), until: None }),
+    ]);
+    println!("{} {}", count(&entries, "promo:", 1), count(&entries, "promo:", 9)); // 2 1
+}
+```
+
+```ruby
+Entry = Struct.new(:value, :until) do
+  def alive?(now) = self.until.nil? || now < self.until
+end
+
+def count(entries, prefix, now)
+  entries.count { |key, e| e.alive?(now) && key.start_with?(prefix) }
+end
+
+entries = { "promo:a" => Entry.new("10%", 5), "promo:b" => Entry.new("20%", nil) }
+puts "#{count(entries, 'promo:', 1)} #{count(entries, 'promo:', 9)}" # 2 1
+```
+
+</CodeTabs>
+
+Undo gets easier too. It keeps the **whole old entry** and puts it back, expiry included. There is nothing to forget, because there is only one thing.
+
+```mermaid
+flowchart TB
+  G["get"] --> A{"entry.alive(now)?"}
+  C["count"] --> A
+  S["set"] -->|"replaces the<br/>whole entry"| E["entry<br/>value + expiry"]
+  U["undo"] -->|"puts the old<br/>entry back"| E
+  A --> E
+```
+
+This version passes **4 of 4** alone and **4 of 4** combined. It isn't longer, and it isn't cleverer. The rule simply has one home.
+
+---
+
+## Pass time in, don't ask for it
+
+One detail made all of this testable: `now` is a parameter. The code never reads the clock. So a test can say "at minute 9" instead of sleeping, and you can walk through an example out loud with small numbers.
+
+If the question involves time, randomness or an outside service, offer this early. It takes one extra parameter, and interviewers notice it.
+
+---
+
+## What to do when the change comes
+
+```mermaid
+flowchart TB
+  N["A new requirement"] --> R["Say it back<br/>in your own words"]
+  R --> M["How does it mix with<br/>each level we have?"]
+  M --> F{"Does the shape of<br/>the data still fit?"}
+  F -->|"yes"| A["Add it"]
+  F -->|"no"| C["Say so, and reshape first:<br/>'five minutes, then this gets simple'"]
+  C --> T1["Old examples still pass?"]
+  T1 --> A
+  A --> T["Test the levels together"]
+```
+
+- **Say it back.** "So after five minutes, get returns nothing. Should count skip it as well?" You've just found the first of the bugs above, before writing it.
+- **Don't guess the future.** At level 1, a plain map was right. Building for expiry and undo before anybody asked costs time and often guesses wrong. Keep the first version small and easy to change.
+- **Reshape in the open.** "The expiry belongs with the value, so I'll put them in one struct first" sounds like experience, because it is what experienced people do.
+- **Keep the old examples** and run them again after every level.
+- **If time runs out,** say what is left and what would break: "undo doesn't restore the expiry yet, I'd fix that by saving the whole entry." A known gap is far better than a hidden one.
+
+---
+
+## Try it yourself
+
+- Add level 5 to the entry version: **redo**. What has to happen to the redo list when somebody calls `set`?
+- What should undo do if the old value has expired in the meantime? There's no right answer until you ask.
+- Look at code you wrote this month. Is there a rule like "is this active?" that lives in more than one place?
+
+---
+
+## Remember
+
+- Bugs hide **between** the levels: 4 of 4 alone, 1 of 4 together.
+- **One rule, one home.** Ask `alive(now)`, never repeat it.
+- Keep things that change together **in one thing**.
+- Pass **time** in as a parameter.
+- Reshaping isn't failure. **Say it**, do it, and run the old examples again.
+
+Next: code that somebody else wrote, and that's wrong. [Part 4: the debugging round](/blog/interview-debugging-round).

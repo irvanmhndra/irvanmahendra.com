@@ -1,0 +1,289 @@
+---
+title: "'What Happens If…': Backend Questions You Can Run"
+excerpt: "Two people buy the last one. The answer to a payment gets lost. A service you call becomes slow. Three favourite interview questions, each run instead of argued about: 50 sales of 10 items, 449 charges for 300 payments, and four in five requests late for no fault of their own."
+publishedAt: 2026-12-31T03:48:00Z
+readingTime: 7
+tags: ["interviews", "backend", "concurrency", "reliability", "learning"]
+series: interviews
+level: Backend
+---
+
+import CodeTabs from '../../components/CodeTabs.astro'
+
+"And what happens if two people do that at the same time?"
+
+Backend interviews are full of questions that begin like this. They look like trivia, but nearly all of them ask the same thing: do you see what happens **between** two lines of your code? You can read about it for a week. You can also write twenty lines and watch it go wrong.
+
+**The short version:** most of these questions are about **two things at once**, **an answer that never arrives**, or **something slow**. For the first, let the database check and write in **one step**. For the second, give each request a **key**, so that doing it twice is the same as doing it once. For the third, put a **time limit** on every call that leaves your process.
+
+---
+
+## 1. Two people buy the last one
+
+The usual code: read the stock, check it, write the new value.
+
+```mermaid
+sequenceDiagram
+  participant A as Ana
+  participant D as Database
+  participant B as Budi
+  A->>D: how many left?
+  B->>D: how many left?
+  D-->>A: 1
+  D-->>B: 1
+  A->>D: set stock to 0
+  B->>D: set stock to 0
+  Note over A,B: two people have the last one
+```
+
+The check is correct. It's just **old** by the time you use it. The lab lets 50 people buy at the same moment with 10 items in stock, 100 times over:
+
+| | Rounds that went wrong | The worst round |
+| --- | --- | --- |
+| Read, check, write | **100 of 100** | 50 sold, 10 in stock |
+| Check and write in one statement | 0 of 100 | 10 sold |
+
+It isn't a rare accident. With enough people at the same moment, it's what normally happens. The fix is one statement:
+
+```sql
+UPDATE items SET stock = stock - 1
+WHERE id = 1 AND stock > 0;
+```
+
+One row updated: you got it. Zero rows: sold out. The database lets the second person wait for the first, then checks the condition **again** on the new value.
+
+**The follow-ups you can expect:**
+
+- *"Why not a transaction?"* With the default settings of Postgres, a transaction around the same three steps doesn't help: both still read 1. You need the single statement, a lock (`SELECT … FOR UPDATE`), or a stricter isolation level and a retry.
+- *"What if there are steps in between, like a payment?"* Don't hold a lock while you wait for a bank. Reserve the item with an end time, take the payment, then confirm.
+
+There's more in [concurrency: two requests at once](/blog/backend-concurrency).
+
+---
+
+## 2. The answer never arrives
+
+You send a payment. Nothing comes back. Did it fail?
+
+![The payment works but the answer gets lost, so the client pays again: charged twice without a key, once with a key](/blog/interviews/lost-answer.svg)
+
+**You can't know.** Maybe the request never arrived. Maybe the payment worked and only the answer got lost. From where you stand, the two look the same. If you don't try again, some payments never happen. If you do, some happen twice.
+
+The lab sends 300 payments to a shop that drops every third answer **after** doing the work. The client tries again until it hears something:
+
+| | Requests | Charges |
+| --- | --- | --- |
+| Just try again | 449 | **449** |
+| Try again with the same key | 449 | **300** |
+
+The client picks a random key once per payment, not once per try, and sends it along every time. The shop remembers which keys it has seen. The idea fits in a few lines:
+
+<CodeTabs>
+
+```go
+package main
+
+import "fmt"
+
+type shop struct {
+	seen    map[string]bool
+	charged int
+}
+
+func (s *shop) pay(key string, amount int) {
+	if key != "" && s.seen[key] {
+		return // done before: just answer again
+	}
+	s.seen[key] = true
+	s.charged += amount
+}
+
+// Two answers get lost, so the client tries three times.
+func payThreeTimes(key string) int {
+	s := &shop{seen: map[string]bool{}}
+	for range 3 {
+		s.pay(key, 50)
+	}
+	return s.charged
+}
+
+func main() {
+	fmt.Println(payThreeTimes(""))          // 150
+	fmt.Println(payThreeTimes("payment-7")) // 50
+}
+```
+
+```ts
+class Shop {
+  seen = new Set<string>();
+  charged = 0;
+
+  pay(key: string | null, amount: number) {
+    if (key !== null && this.seen.has(key)) return; // done before: just answer again
+    if (key !== null) this.seen.add(key);
+    this.charged += amount;
+  }
+}
+
+// Two answers get lost, so the client tries three times.
+function payThreeTimes(key: string | null) {
+  const shop = new Shop();
+  for (let i = 0; i < 3; i++) shop.pay(key, 50);
+  return shop.charged;
+}
+
+console.log(payThreeTimes(null)); // 150
+console.log(payThreeTimes("payment-7")); // 50
+```
+
+```rust
+use std::collections::HashSet;
+
+#[derive(Default)]
+struct Shop {
+    seen: HashSet<String>,
+    charged: u32,
+}
+
+impl Shop {
+    fn pay(&mut self, key: Option<&str>, amount: u32) {
+        if let Some(key) = key {
+            if !self.seen.insert(key.to_string()) {
+                return; // done before: just answer again
+            }
+        }
+        self.charged += amount;
+    }
+}
+
+// Two answers get lost, so the client tries three times.
+fn pay_three_times(key: Option<&str>) -> u32 {
+    let mut shop = Shop::default();
+    for _ in 0..3 {
+        shop.pay(key, 50);
+    }
+    shop.charged
+}
+
+fn main() {
+    println!("{}", pay_three_times(None)); // 150
+    println!("{}", pay_three_times(Some("payment-7"))); // 50
+}
+```
+
+```ruby
+require "set"
+
+class Shop
+  attr_reader :charged
+
+  def initialize
+    @seen = Set.new
+    @charged = 0
+  end
+
+  def pay(key, amount)
+    return if key && !@seen.add?(key) # done before: just answer again
+    @charged += amount
+  end
+end
+
+# Two answers get lost, so the client tries three times.
+def pay_three_times(key)
+  shop = Shop.new
+  3.times { shop.pay(key, 50) }
+  shop.charged
+end
+
+puts pay_three_times(nil) # 150
+puts pay_three_times("payment-7") # 50
+```
+
+</CodeTabs>
+
+In a real shop, the set is a **unique column** in the database, because two tries can arrive at the same time (question 1 again).
+
+**The follow-ups:**
+
+- *"Where do you save the key?"* In the **same transaction** as the charge. Save it before, and a crash in between loses the payment. Save it after, and the crash charges twice.
+- *"What does the second request get back?"* The same answer as the first. So save the answer too.
+- *"What if the money is at another company?"* Then your transaction can't cover it. Send **them** the key as well; most payment providers accept one.
+
+The word for this is **idempotent**: doing it again changes nothing. Setting a status to "paid" is idempotent by nature. Adding 50 isn't. [API design](/blog/backend-api-design) and [background jobs](/blog/backend-background-jobs) both lean on it.
+
+---
+
+## 3. A service you call becomes slow
+
+Your shop asks another service for shipping prices. One day it doesn't fail, it just takes 3 seconds. Only one request in five needs it. What happens to the other four?
+
+The lab has a server with 20 workers and 100 requests a second. It counts only the requests that **never touch** the slow service, 400 of them:
+
+| | Fast | Took over half a second |
+| --- | --- | --- |
+| No time limit | 76 | **324** |
+| Time limit of 200 ms | 400 | 0 |
+
+Without a limit, four in five **unrelated** requests were late. Nothing was wrong with them. They waited for a worker, and the workers were all waiting for shipping prices.
+
+```mermaid
+flowchart TB
+  S["The slow service<br/>takes 3 s"] --> W["20 slow requests a second × 3 s<br/>= 60 workers needed"]
+  W --> F["There are 20.<br/>All of them wait."]
+  F --> O["Everything else<br/>stands in line"]
+  T["With a limit of 0.2 s"] --> X["20 × 0.2 s<br/>= 4 workers"]
+  X --> G["16 are free<br/>for everything else"]
+```
+
+That little calculation is worth knowing by heart: **requests a second × seconds each = how many are busy at once**. It works for workers, database connections and people at a counter.
+
+The surprise for many people is that **slow is worse than broken**. A service that refuses at once costs you nothing. A slow one takes your workers along with it.
+
+**The follow-ups:**
+
+- *"What do you show when the limit is hit?"* That's a question for the product: a standard price, yesterday's price, or "we'll tell you at checkout". Often better than an error, always better than waiting.
+- *"Should you retry?"* Once perhaps, after a short random pause. If everybody retries three times, a struggling service gets three times the traffic.
+- *"And if it stays slow?"* Stop asking for a while, then try one request to see if it's better. That's a **circuit breaker**.
+- *"Which calls need a limit?"* All that leave your process. Look at what your HTTP client does by default: several wait forever, Go's included.
+
+---
+
+## More questions of the same family
+
+Once you see the three patterns, others look familiar:
+
+| Question | It's really about |
+| --- | --- |
+| Two people edit the same document | Two at once: keep a version number, refuse the older one |
+| A job runs, and the worker dies halfway | A lost answer: it will run again, so make it safe to |
+| You save an order and send an email. What if the second step fails? | A lost answer: write "email to send" in the same transaction |
+| The cache is empty after a restart | Something slow: everybody asks the database at once |
+| A user clicks "Pay" twice | Two at once **and** a lost answer: the same key |
+
+---
+
+## How to answer out loud
+
+1. **Draw the two lines side by side** and find the bad moment. The picture is half the answer.
+2. **Say what the user sees:** "she's charged twice" is clearer than "there's a race condition".
+3. **Give the simplest fix first,** then what it doesn't cover.
+4. **If you're not sure, say how you'd find out.** "I'd write a test with 50 at the same time" is a good answer. It's what this part did.
+
+---
+
+## Try it yourself
+
+- Take the read-check-write version and put it in a transaction. Run it with 50 people. Then add `FOR UPDATE`.
+- Your service handles 200 requests a second and each holds a database connection for 30 ms. How many connections do you need? And if a query becomes ten times slower?
+- Look for one HTTP call in your own code. What's its time limit?
+
+---
+
+## Remember
+
+- A check is **old** the moment after you make it. Check and write in **one step**: 0 of 100 rounds wrong, instead of 100.
+- No answer doesn't mean it failed. Use **one key per payment**, saved together with the charge.
+- **Slow is worse than broken.** Put a time limit on every call that leaves your process.
+- Busy at once = **requests a second × seconds each**.
+
+Next: the round without any code, and the one people prepare least. [Part 8: "tell me about a time"](/blog/interview-behavioural).
