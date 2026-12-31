@@ -1,0 +1,34 @@
+---
+import Layout from '../layouts/Layout.astro'
+import PullList from '../components/PullList.astro'
+import { projects, total, RAILS_PROFILE } from '../lib/contributions'
+---
+
+<Layout
+  title="Open source · Irvan Eksa Mahendra"
+  description="Pull requests by Irvan Eksa Mahendra merged into open-source projects, including Ruby on Rails."
+>
+  <div class="wrap article">
+    <header class="page-head">
+      <h1>Open source</h1>
+      <p>{total} pull requests merged into {projects.length} projects that other people maintain. Each one links to the change and its review.</p>
+    </header>
+
+    {projects.map((project) => (
+      <section class="oss-project" aria-labelledby={project.repo.replace('/', '-')}>
+        <h2 id={project.repo.replace('/', '-')}>
+          <a href={`https://github.com/${project.repo}`} target="_blank" rel="noopener noreferrer">{project.name}</a>
+        </h2>
+        {project.what && (
+          <p class="oss-what">
+            {project.what}
+            {project.repo === 'rails/rails' && (
+              <> · <a href={RAILS_PROFILE} target="_blank" rel="noopener noreferrer">on the Rails contributors page ↗</a></>
+            )}
+          </p>
+        )}
+        <PullList pulls={project.pulls} />
+      </section>
+    ))}
+  </div>
+</Layout>

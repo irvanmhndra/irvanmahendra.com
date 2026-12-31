@@ -114,6 +114,7 @@ a {
   gap: 1.25rem;
   font-size: 0.9375rem;
   color: var(--fg-2);
+  white-space: nowrap;
 }
 
 .site-nav a:hover,
@@ -415,6 +416,89 @@ a {
 
 .project .desc {
   margin-top: 0.6rem;
+}
+
+.section-lead {
+  max-width: var(--measure);
+  margin: -0.5rem 0 1.25rem;
+  color: var(--fg-2);
+}
+
+.section-lead a,
+.oss-what a {
+  color: var(--link);
+}
+
+.section-sub {
+  margin: 1.75rem 0 0.25rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--fg-3);
+}
+
+.series-cards {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+  gap: 0.75rem;
+}
+
+@media (max-width: 560px) {
+  .series-cards {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .site-header .wrap {
+    flex-wrap: wrap;
+    row-gap: 0.5rem;
+  }
+
+  .site-nav {
+    flex-basis: 100%;
+  }
+
+  .site-nav .theme-toggle {
+    margin-left: auto;
+  }
+}
+
+.series-cards a {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  height: 100%;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.series-cards a:hover {
+  background: var(--subtle);
+}
+
+/* Open source */
+
+.oss-project + .oss-project {
+  margin-top: 2.25rem;
+}
+
+.oss-project h2 {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.oss-project h2 a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.oss-what {
+  margin: 0.125rem 0 0.25rem;
+  font-size: 0.9375rem;
+  color: var(--fg-2);
 }
 
 /* Post list */

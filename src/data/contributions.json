@@ -1,0 +1,110 @@
+[
+  {
+    "repo": "fancy-regex/fancy-regex",
+    "number": 389,
+    "title": "Let the last `\\K` set the match start when another one runs before it",
+    "mergedAt": "2026-12-30T19:53:19Z"
+  },
+  {
+    "repo": "NikolaLohinski/gonja",
+    "number": 141,
+    "title": "fix: make count optional in str.replace",
+    "mergedAt": "2026-12-30T15:44:14Z"
+  },
+  {
+    "repo": "fancy-regex/fancy-regex",
+    "number": 388,
+    "title": "Don't let \\Z consume newlines in seek patterns",
+    "mergedAt": "2026-12-30T03:22:05Z"
+  },
+  {
+    "repo": "rails/rails",
+    "number": 61104,
+    "title": "Let worker 0 take test_dies first in the dead worker tests",
+    "mergedAt": "2026-12-30T02:05:02Z"
+  },
+  {
+    "repo": "juhaku/utoipa",
+    "number": 1680,
+    "title": "fix: support unit type as a generic argument",
+    "mergedAt": "2026-12-29T10:12:32Z"
+  },
+  {
+    "repo": "juhaku/utoipa",
+    "number": 1681,
+    "title": "fix: allow generic types as generic arguments in path bodies",
+    "mergedAt": "2026-12-29T07:28:47Z"
+  },
+  {
+    "repo": "home-assistant/core",
+    "number": 200205,
+    "title": "Report closed covers as off to Alexa",
+    "mergedAt": "2026-12-28T23:07:37Z"
+  },
+  {
+    "repo": "rvben/rumdl",
+    "number": 1160,
+    "title": "fix(MD064): skip an HTML block that opens on a marker line",
+    "mergedAt": "2026-12-28T22:36:08Z"
+  },
+  {
+    "repo": "rvben/rumdl",
+    "number": 1159,
+    "title": "fix(MD064): keep the spaces after a list marker that follows a nested quote",
+    "mergedAt": "2026-12-28T22:35:31Z"
+  },
+  {
+    "repo": "saphyr-rs/saphyr",
+    "number": 189,
+    "title": "fix(parser): end quoted scalar and flow collection spans at the closing character",
+    "mergedAt": "2026-12-28T22:33:29Z"
+  },
+  {
+    "repo": "saphyr-rs/saphyr",
+    "number": 188,
+    "title": "fix(emitter): quote plain representations that span multiple lines",
+    "mergedAt": "2026-12-28T22:33:29Z"
+  },
+  {
+    "repo": "Keats/tera",
+    "number": 1086,
+    "title": "Allow map literals to end with `}}` inside a variable tag",
+    "mergedAt": "2026-12-28T08:46:07Z"
+  },
+  {
+    "repo": "shenwei356/csvtk",
+    "number": 390,
+    "title": "summary: sort unique values alphabetically",
+    "mergedAt": "2026-12-28T04:43:19Z"
+  },
+  {
+    "repo": "alecthomas/chroma",
+    "number": 1901,
+    "title": "fix(lexers): keep track of nesting in Jsonnet",
+    "mergedAt": "2026-12-28T03:24:15Z"
+  },
+  {
+    "repo": "ohler55/ojg",
+    "number": 434,
+    "title": "pretty: keep all values when an aligned column mixes arrays and maps",
+    "mergedAt": "2026-12-28T00:57:48Z"
+  },
+  {
+    "repo": "gomarkdown/markdown",
+    "number": 507,
+    "title": "parser: read an indented block quote after the text of a list item",
+    "mergedAt": "2026-12-27T23:11:10Z"
+  },
+  {
+    "repo": "getkin/kin-openapi",
+    "number": 1515,
+    "title": "openapi3filter: accept integer parameters outside the int64 range",
+    "mergedAt": "2026-12-27T21:56:41Z"
+  },
+  {
+    "repo": "rails/rails",
+    "number": 58074,
+    "title": "Fix tuple where conditions on a joined association's table",
+    "mergedAt": "2026-12-19T12:15:04Z"
+  }
+]
