@@ -20,10 +20,10 @@ This part measures both on the lab cluster.
 
 ```mermaid
 flowchart TB
-  L["Traffic grows"] --> H["HPA: CPU above target<br/>→ more Pods"]
+  L["Traffic grows"] --> H@{ icon: "k8s:hpa", form: "square", label: "HPA: CPU above target<br/>→ more Pods" }
   H --> F{"Do the new Pods<br/>fit on the nodes?"}
   F -->|"yes"| R["Running"]
-  F -->|"no: Pending"| N["Node autoscaler<br/>(Cluster Autoscaler, Karpenter)<br/>→ a new machine"]
+  F -->|"no: Pending"| N@{ icon: "k8s:node", form: "square", label: "Node autoscaler<br/>(Cluster Autoscaler, Karpenter)<br/>→ a new machine" }
   N --> R
 ```
 

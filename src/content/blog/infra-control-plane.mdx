@@ -168,7 +168,7 @@ Within seconds, the waiting Pods were scheduled and started.
 
 ```mermaid
 flowchart LR
-  A["Deployment ✓"] --> B["ReplicaSet ✓"] --> C["Pods created ✓"] --> D["Scheduler ✗<br/>Pods wait: Pending"] -.-> E["kubelet<br/>(nothing to do)"]
+  A@{ icon: "k8s:deploy", form: "square", label: "Deployment ✓" } --> B@{ icon: "k8s:rs", form: "square", label: "ReplicaSet ✓" } --> C@{ icon: "k8s:pod", form: "square", label: "Pods created ✓" } --> D@{ icon: "k8s:sched", form: "square", label: "Scheduler ✗<br/>Pods wait: Pending" } -.-> E@{ icon: "k8s:kubelet", form: "square", label: "kubelet<br/>(nothing to do)" }
 ```
 
 That's the design paying off: each part does one job, and a broken part stops only its own link. Running Pods keep serving traffic even if the **whole** control plane goes down for a while; you just can't change anything until it's back.

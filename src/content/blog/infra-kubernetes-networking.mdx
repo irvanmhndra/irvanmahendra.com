@@ -21,11 +21,11 @@ None of it is magic. It's the networking stage — routes ([part 4](/blog/infra-
 ```mermaid
 flowchart TB
   U["Browser: app.example.id"] --> LB["Cloud load balancer<br/>or a NodePort"]
-  LB --> IC["Ingress controller Pod<br/>(layer 7: host, path)"]
-  IC -->|"to Service 'app'<br/>10.96.191.157:80"| KP["kube-proxy rules<br/>on that node:<br/>pick a Pod, rewrite the address"]
-  KP --> P1["Pod 10.244.1.17<br/>(another node)"]
-  KP -.-> P2["Pod 10.244.3.17"]
-  KP -.-> P3["Pod 10.244.1.18"]
+  LB --> IC@{ icon: "k8s:ing", form: "square", label: "Ingress controller Pod<br/>(layer 7: host, path)" }
+  IC -->|"to Service 'app'<br/>10.96.191.157:80"| KP@{ icon: "k8s:k-proxy", form: "square", label: "kube-proxy rules<br/>on that node:<br/>pick a Pod, rewrite the address" }
+  KP --> P1@{ icon: "k8s:pod", form: "square", label: "Pod 10.244.1.17<br/>(another node)" }
+  KP -.-> P2@{ icon: "k8s:pod", form: "square", label: "Pod 10.244.3.17" }
+  KP -.-> P3@{ icon: "k8s:pod", form: "square", label: "Pod 10.244.1.18" }
 ```
 
 Four layers: getting **into** the cluster, routing **by HTTP**, **Service** load balancing, and the **Pod network** underneath. Bottom up.
@@ -159,15 +159,15 @@ ClusterIP Services are only reachable inside the cluster. Three ways in:
 ```mermaid
 flowchart TB
   subgraph NodePort
-    I1["client"] -->|"any-node-ip:30080"| NP["kube-proxy on that node"] --> PA["Pod"]
+    I1["client"] -->|"any-node-ip:30080"| NP@{ icon: "k8s:k-proxy", form: "square", label: "kube-proxy on that node" } --> PA@{ icon: "k8s:pod", form: "square", label: "Pod" }
   end
   subgraph LoadBalancer
-    I2["client"] --> CLB["cloud load balancer<br/>(NLB on EKS)"] --> NP2["nodes' NodePort<br/>or Pod IPs directly"] --> PB["Pod"]
+    I2["client"] --> CLB["cloud load balancer<br/>(NLB on EKS)"] --> NP2["nodes' NodePort<br/>or Pod IPs directly"] --> PB@{ icon: "k8s:pod", form: "square", label: "Pod" }
   end
   subgraph Ingress
-    I3["client"] --> CLB3["one load balancer"] --> ICP["Ingress controller<br/>reads Host and path"]
-    ICP -->|"shop.example.id"| SA["Service shop"]
-    ICP -->|"api.example.id"| SB["Service api"]
+    I3["client"] --> CLB3["one load balancer"] --> ICP@{ icon: "k8s:ing", form: "square", label: "Ingress controller<br/>reads Host and path" }
+    ICP -->|"shop.example.id"| SA@{ icon: "k8s:svc", form: "square", label: "Service shop" }
+    ICP -->|"api.example.id"| SB@{ icon: "k8s:svc", form: "square", label: "Service api" }
   end
 ```
 

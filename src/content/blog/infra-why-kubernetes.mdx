@@ -100,10 +100,10 @@ First as a story, then as the real parts:
 flowchart TB
   U["You: kubectl apply -f app.yaml"] --> API
   subgraph CP["Control plane (the brain)"]
-    API["API server<br/>the only front door"]
+    API@{ icon: "k8s:api", form: "square", label: "API server<br/>the only front door" }
     ETCD[("etcd<br/>desired + current state")]
-    SCH["Scheduler<br/>picks a node per Pod"]
-    CM["Controller manager<br/>the loops"]
+    SCH@{ icon: "k8s:sched", form: "square", label: "Scheduler<br/>picks a node per Pod" }
+    CM@{ icon: "k8s:c-m", form: "square", label: "Controller manager<br/>the loops" }
     API <--> ETCD
     SCH <--> API
     CM <--> API
@@ -111,10 +111,10 @@ flowchart TB
   API <--> K1
   API <--> K2
   subgraph N1["Node 1"]
-    K1["kubelet + kube-proxy"] --> P1["Pods"]
+    K1@{ icon: "k8s:kubelet", form: "square", label: "kubelet + kube-proxy" } --> P1@{ icon: "k8s:pod", form: "square", label: "Pods" }
   end
   subgraph N2["Node 2"]
-    K2["kubelet + kube-proxy"] --> P2["Pods"]
+    K2@{ icon: "k8s:kubelet", form: "square", label: "kubelet + kube-proxy" } --> P2@{ icon: "k8s:pod", form: "square", label: "Pods" }
   end
 ```
 

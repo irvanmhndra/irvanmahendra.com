@@ -17,11 +17,11 @@ k8s, k3s, k0s, EKS, GKE, AKS, kind, minikube, k3d, MicroK8s, OpenShift, Rancher.
 ## Same API, different packaging
 
 ```mermaid
-flowchart TB
+flowchart LR
   API@{ icon: "si:kubernetes", form: "square", label: "The Kubernetes API<br/>Pods, Deployments, Services…<br/>kubectl, Helm, your YAML" }
-  API --- U["Upstream Kubernetes<br/>(kubeadm)"]
+  API --- U@{ icon: "si:kubernetes", form: "square", label: "Upstream Kubernetes<br/>(kubeadm)" }
   API --- K3@{ icon: "si:k3s", form: "square", label: "k3s / k0s" }
-  API --- M["EKS / GKE / AKS"]
+  API --- M@{ icon: "aws:eks", form: "square", label: "EKS / GKE / AKS" }
   API --- L@{ icon: "si:docker", form: "square", label: "kind / minikube / k3d" }
   API --- O["OpenShift"]
 ```
@@ -102,12 +102,12 @@ $ docker stats (memory)
 ```mermaid
 flowchart LR
   subgraph K8S["Upstream (kind node)"]
-    a1["kube-apiserver"]
-    a2["kube-controller-manager"]
-    a3["kube-scheduler"]
-    a4["etcd"]
-    a5["kubelet"]
-    a6["kube-proxy"]
+    a1@{ icon: "k8s:api", form: "square", label: "kube-apiserver" }
+    a2@{ icon: "k8s:c-m", form: "square", label: "kube-controller-manager" }
+    a3@{ icon: "k8s:sched", form: "square", label: "kube-scheduler" }
+    a4@{ icon: "k8s:etcd", form: "square", label: "etcd" }
+    a5@{ icon: "k8s:kubelet", form: "square", label: "kubelet" }
+    a6@{ icon: "k8s:k-proxy", form: "square", label: "kube-proxy" }
   end
   subgraph K3S["k3s node"]
     b1@{ icon: "si:k3s", form: "square", label: "k3s server<br/>(all of them, one binary,<br/>SQLite instead of etcd)" }

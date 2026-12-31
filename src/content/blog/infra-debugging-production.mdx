@@ -191,7 +191,7 @@ When users see an error, the response comes from whichever layer gave up:
 
 ```mermaid
 flowchart LR
-  U["User"] --> LB["Cloud load balancer"] --> IC["Ingress controller"] --> S["Service"] --> P["Pod"]
+  U["User"] --> LB["Cloud load balancer"] --> IC@{ icon: "k8s:ing", form: "square", label: "Ingress controller" } --> S@{ icon: "k8s:svc", form: "square", label: "Service" } --> P@{ icon: "k8s:pod", form: "square", label: "Pod" }
 ```
 
 | Users see | Who answered | Usually means |

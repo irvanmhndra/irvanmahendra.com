@@ -111,10 +111,10 @@ Three levels, and the names show how they're related:
 
 ```mermaid
 flowchart TB
-  D["Deployment 'app'<br/>replicas: 3, template: v1"] -->|"owns"| RS["ReplicaSet 'app-8768fd4d8'<br/>(one per version of the template)"]
-  RS -->|"owns"| P1["Pod app-8768fd4d8-bwnxj"]
-  RS --> P2["Pod app-8768fd4d8-cr6x8"]
-  RS --> P3["Pod app-8768fd4d8-j9sg6"]
+  D@{ icon: "k8s:deploy", form: "square", label: "Deployment 'app'<br/>replicas: 3, template: v1" } -->|"owns"| RS@{ icon: "k8s:rs", form: "square", label: "ReplicaSet 'app-8768fd4d8'<br/>(one per version of the template)" }
+  RS -->|"owns"| P1@{ icon: "k8s:pod", form: "square", label: "Pod app-8768fd4d8-bwnxj" }
+  RS --> P2@{ icon: "k8s:pod", form: "square", label: "Pod app-8768fd4d8-cr6x8" }
+  RS --> P3@{ icon: "k8s:pod", form: "square", label: "Pod app-8768fd4d8-j9sg6" }
 ```
 
 - The **ReplicaSet** has one job: keep exactly N Pods matching its template. It's the loop that replaced the deleted Pod in [part 21](/blog/infra-why-kubernetes).
@@ -219,11 +219,11 @@ Here's the part that confuses people at first: the Service doesn't point at the 
 
 ```mermaid
 flowchart LR
-  S["Service 'app'<br/>selector: app=app"] -.->|"matches"| P1["Pod<br/>labels: app=app"]
-  S -.-> P2["Pod<br/>labels: app=app"]
-  S -.-> P3["Pod<br/>labels: app=app"]
-  S -. "no match" .-> P4["Pod<br/>labels: app=worker"]
-  D["Deployment 'app'"] -->|"creates Pods with<br/>labels app=app"| P1
+  S@{ icon: "k8s:svc", form: "square", label: "Service 'app'<br/>selector: app=app" } -.->|"matches"| P1@{ icon: "k8s:pod", form: "square", label: "Pod<br/>labels: app=app" }
+  S -.-> P2@{ icon: "k8s:pod", form: "square", label: "Pod<br/>labels: app=app" }
+  S -.-> P3@{ icon: "k8s:pod", form: "square", label: "Pod<br/>labels: app=app" }
+  S -. "no match" .-> P4@{ icon: "k8s:pod", form: "square", label: "Pod<br/>labels: app=worker" }
+  D@{ icon: "k8s:deploy", form: "square", label: "Deployment 'app'" } -->|"creates Pods with<br/>labels app=app"| P1
 ```
 
 Any Pod with `app=app`, created by anything, gets traffic. That's flexible, and it's also the classic bug: **a typo in a label or selector**, and the Service has **no endpoints**, so every request fails. `kubectl get endpointslices` is the first check ([part 31](/blog/infra-debugging-production)).

@@ -37,7 +37,7 @@ Every request to the API server is checked ([part 25](/blog/infra-control-plane)
 
 ```mermaid
 flowchart LR
-  SA["ServiceAccount 'reader'<br/>(who)"] --- RB["RoleBinding<br/>(connects them)"] --- R["Role 'pod-reader'<br/>get, list, watch<br/>on pods, pods/log<br/>(what)"]
+  SA@{ icon: "k8s:sa", form: "square", label: "ServiceAccount 'reader'<br/>(who)" } --- RB@{ icon: "k8s:rb", form: "square", label: "RoleBinding<br/>(connects them)" } --- R@{ icon: "k8s:role", form: "square", label: "Role 'pod-reader'<br/>get, list, watch<br/>on pods, pods/log<br/>(what)" }
   R -.- NS["only in namespace 'sec'"]
 ```
 
@@ -156,7 +156,7 @@ From [part 24](/blog/infra-config-secrets-storage): a Kubernetes Secret is base6
 ```mermaid
 flowchart LR
   S@{ icon: "si:vault", form: "square", label: "Secrets store<br/>Vault, AWS Secrets Manager" } -->|"External Secrets<br/>Operator syncs"| K@{ icon: "si:kubernetes", form: "square", label: "Kubernetes Secret<br/>(encrypted at rest in etcd)" }
-  K -->|"only this app's<br/>ServiceAccount reads it"| P["Pod"]
+  K -->|"only this app's<br/>ServiceAccount reads it"| P@{ icon: "k8s:pod", form: "square", label: "Pod" }
   G@{ icon: "si:git", form: "square", label: "Git" } -.-x|"never real values"| K
 ```
 
