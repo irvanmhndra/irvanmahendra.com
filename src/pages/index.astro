@@ -1,10 +1,21 @@
 ---
 import Layout from '../layouts/Layout.astro'
 import ProjectCard from '../components/ProjectCard.astro'
-import { sortedPosts, sortedProjects, shortDate } from '../lib/content'
+import PullList from '../components/PullList.astro'
+import { seriesPosts, sortedPosts, sortedProjects } from '../lib/content'
+import PostList from '../components/PostList.astro'
+import { projects as ossProjects, total as ossTotal, picks, RAILS_PROFILE } from '../lib/contributions'
+import { SERIES, type SeriesKey } from '../lib/series'
 
 const projects = (await sortedProjects()).filter((p) => p.data.featured).slice(0, 4)
-const posts = (await sortedPosts()).slice(0, 5)
+const allPosts = await sortedPosts()
+const posts = allPosts.slice(0, 3)
+
+// The series to start with; the blog lists all of them.
+const startWith: SeriesKey[] = ['system-design', 'backend', 'infra', 'databases', 'ai', 'internals']
+const series = await Promise.all(
+  startWith.map(async (key) => ({ key, title: SERIES[key].title, count: (await seriesPosts(key)).length }))
+)
 
 const experience = [
   {
@@ -87,22 +98,41 @@ const skills = [
         Outside of work, I build and maintain a few SaaS products for small businesses in Indonesia.
       </p>
       <div class="links">
+        <a href="/blog">Blog</a>
         <a href="mailto:irvan.mahendra77@gmail.com">Email</a>
         <a href="https://github.com/irvanmhndra" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://www.linkedin.com/in/irvanmhndra/" target="_blank" rel="noopener noreferrer">LinkedIn</a>
       </div>
     </section>
 
-    <section class="section" aria-labelledby="skills">
-      <h2 id="skills" class="section-title">Skills</h2>
-      <dl class="skills">
-        {skills.map(([group, items]) => (
-          <>
-            <dt>{group}</dt>
-            <dd>{items}</dd>
-          </>
+    <section class="section" aria-labelledby="writing">
+      <h2 id="writing" class="section-title">Writing</h2>
+      <p class="section-lead">
+        {allPosts.length} posts, most of them in series. The technical ones usually start with a small lab that measures the answer.
+      </p>
+      <ul class="series-cards">
+        {series.map((s) => (
+          <li>
+            <a href={`/blog/series/${s.key}`}>
+              <span class="post-title">{s.title}</span>
+              <span class="date">{s.count} posts</span>
+            </a>
+          </li>
         ))}
-      </dl>
+      </ul>
+      <h3 class="section-sub">Latest</h3>
+      <PostList posts={posts} />
+      <a href="/blog" class="section-more">All posts →</a>
+    </section>
+
+    <section class="section" aria-labelledby="open-source">
+      <h2 id="open-source" class="section-title">Open source</h2>
+      <p class="section-lead">
+        {ossTotal} pull requests merged into {ossProjects.length} projects, including
+        <a href={RAILS_PROFILE} target="_blank" rel="noopener noreferrer">Ruby on Rails</a>.
+      </p>
+      <PullList pulls={picks} />
+      <a href="/open-source" class="section-more">All contributions →</a>
     </section>
 
     <section class="section" aria-labelledby="experience">
@@ -139,21 +169,16 @@ const skills = [
       </div>
     </section>
 
-    <section class="section" aria-labelledby="blog">
-      <h2 id="blog" class="section-title">Recent posts</h2>
-      <ul class="posts">
-        {posts.map((post) => (
-          <li>
-            <a href={`/blog/${post.slug}`}>
-              <span class="post-title">{post.data.title}</span>
-              <time class="date" datetime={post.data.publishedAt.toISOString()}>
-                {shortDate(post.data.publishedAt)}
-              </time>
-            </a>
-          </li>
+    <section class="section" aria-labelledby="skills">
+      <h2 id="skills" class="section-title">Skills</h2>
+      <dl class="skills">
+        {skills.map(([group, items]) => (
+          <>
+            <dt>{group}</dt>
+            <dd>{items}</dd>
+          </>
         ))}
-      </ul>
-      <a href="/blog" class="section-more">All posts →</a>
+      </dl>
     </section>
   </div>
 </Layout>

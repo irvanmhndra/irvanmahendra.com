@@ -1,0 +1,21 @@
+---
+import type { projects } from '../lib/contributions'
+import { shortDate } from '../lib/content'
+
+interface Props {
+  pulls: (typeof projects)[number]['pulls']
+}
+
+const { pulls } = Astro.props
+---
+
+<ul class="posts">
+  {pulls.map((pr) => (
+    <li>
+      <a href={pr.url} target="_blank" rel="noopener noreferrer">
+        <span class="post-title">{pr.title.split('`').map((part, i) => (i % 2 ? <code>{part}</code> : part))}</span>
+        <time class="date" datetime={pr.mergedAt.toISOString()}>{shortDate(pr.mergedAt)}</time>
+      </a>
+    </li>
+  ))}
+</ul>
