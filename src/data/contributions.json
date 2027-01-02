@@ -1,5 +1,23 @@
 [
   {
+    "repo": "rhaiscript/rhai",
+    "number": 1330,
+    "title": "Keep the copy that a block or `??` makes of a variable when optimizing",
+    "mergedAt": "2027-01-02T10:02:31Z"
+  },
+  {
+    "repo": "rhaiscript/rhai",
+    "number": 1343,
+    "title": "Optimize a `switch` on a literal again",
+    "mergedAt": "2027-01-02T09:45:21Z"
+  },
+  {
+    "repo": "mmcdole/gofeed",
+    "number": 445,
+    "title": "fix(date): parse day-first slash dates with seconds and a zone name",
+    "mergedAt": "2027-01-02T09:02:02Z"
+  },
+  {
     "repo": "fancy-regex/fancy-regex",
     "number": 389,
     "title": "Let the last `\\K` set the match start when another one runs before it",
