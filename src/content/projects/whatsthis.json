@@ -1,0 +1,14 @@
+{
+  "name": "whatsthis",
+  "image": "../../assets/projects/whatsthis.png",
+  "tagline": "Command-line tool that says what a folder is and whether you can delete it.",
+  "description": "It knows the folders of more than 200 tools, says what you would lose, and never deletes anything itself. For macOS and Linux.",
+  "github": "https://github.com/irvanmhndra/whatsthis",
+  "stack": [
+    "Rust",
+    "clap"
+  ],
+  "status": "live",
+  "featured": false,
+  "order": 7
+}
