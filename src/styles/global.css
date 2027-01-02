@@ -314,6 +314,33 @@ a {
   color: var(--fg-3);
 }
 
+/* Read aloud, not shown */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.job-more summary {
+  width: fit-content;
+  margin-top: 0.6rem;
+  cursor: pointer;
+  color: var(--fg-2);
+  font-size: 0.9375rem;
+}
+
+.job-more summary:hover {
+  color: var(--fg);
+}
+
+.job-more[open] .when-closed,
+.job-more:not([open]) .when-open {
+  display: none;
+}
+
 .tags {
   display: flex;
   flex-wrap: wrap;
