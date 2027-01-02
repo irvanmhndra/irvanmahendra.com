@@ -72,7 +72,7 @@ export const SERIES = {
     title: 'Technical Interviews',
     description:
       'One kind of interview question per part: coding, complexity, changing requirements, debugging, SQL, system design, "what happens if" and "tell me about a time". How to work through each out loud, with small programs that show why the obvious answer is often wrong.',
-    repo: null,
+    repo: 'https://github.com/irvanmhndra/technical-interviews',
   },
 } as const
 
