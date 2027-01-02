@@ -17,6 +17,7 @@ const series = await Promise.all(
   startWith.map(async (key) => ({ key, title: SERIES[key].title, count: (await seriesPosts(key)).length }))
 )
 
+// `points` always show; `more` is behind "Show more".
 const experience = [
   {
     company: 'Ruparupa',
@@ -25,11 +26,13 @@ const experience = [
     period: 'Sep 2025 – Present',
     points: [
       'Led the organization-wide migration from Gitflow to trunk-based development as the subject matter expert, designing the branching strategy and CI/CD changes across 8 engineering teams and 62 services.',
-      'Leading the product rearchitecture: moving services off direct Elasticsearch access onto dedicated product and search APIs, one service at a time behind feature flags with shadow comparison before cutover.',
-      'Leading the migration from NGINX and a premature BFF layer to Kong API Gateway, moving endpoints incrementally with weighted canary routing.',
       'Designed and built centralized authentication for the microservices at the Kong API Gateway, using JWT access tokens and refresh tokens.',
-      'Introduced Sqitch to standardize schema-change management for a shared database of 727 tables used by 62 services.',
+      'Leading the product rearchitecture: moving services off direct Elasticsearch access onto dedicated product and search APIs, one service at a time behind feature flags with shadow comparison before cutover.',
       'Delivered zero-downtime schema migrations on large production tables with pt-online-schema-change, including widening the vouchers amount column to unblock a B2B deal with discounts of up to Rp 2 billion.',
+    ],
+    more: [
+      'Leading the migration from NGINX and a premature BFF layer to Kong API Gateway, moving endpoints incrementally with weighted canary routing.',
+      'Introduced Sqitch to standardize schema-change management for a shared database of 727 tables used by 62 services.',
       'Improved observability and alerting with Grafana and Prometheus, and led incident post-mortems and root cause analyses.',
     ],
     stack: ['Go', 'Echo', 'MySQL', 'MongoDB', 'Elasticsearch', 'Docker', 'Kong', 'Sqitch', 'Grafana', 'Prometheus', 'New Relic'],
@@ -43,6 +46,8 @@ const experience = [
       'Co-built the core backend APIs for Mekari Sign from scratch as one of the first engineers, onboarding 50,000+ users within its first 12 months.',
       'Built a subscription management system (packages, quotas, pricing) that contributed to a 30% increase in paid-feature adoption.',
       'Developed user and workspace management for 100+ companies, plus an approval workflow system that processed 1,000+ requests.',
+    ],
+    more: [
       'Implemented role-based access control with 5+ roles, and an access request system for document sharing.',
       'Integrated the Talenta document template for cross-platform document generation.',
       'Migrated 25+ legacy background jobs to Sidekiq with retries, and added Firebase push notifications with a <1% failure rate.',
@@ -105,36 +110,6 @@ const skills = [
       </div>
     </section>
 
-    <section class="section" aria-labelledby="writing">
-      <h2 id="writing" class="section-title">Writing</h2>
-      <p class="section-lead">
-        {allPosts.length} posts, most of them in series. The technical ones usually start with a small lab that measures the answer.
-      </p>
-      <ul class="series-cards">
-        {series.map((s) => (
-          <li>
-            <a href={`/blog/series/${s.key}`}>
-              <span class="post-title">{s.title}</span>
-              <span class="date">{s.count} posts</span>
-            </a>
-          </li>
-        ))}
-      </ul>
-      <h3 class="section-sub">Latest</h3>
-      <PostList posts={posts} />
-      <a href="/blog" class="section-more">All posts →</a>
-    </section>
-
-    <section class="section" aria-labelledby="open-source">
-      <h2 id="open-source" class="section-title">Open source</h2>
-      <p class="section-lead">
-        {ossTotal} pull requests merged into {ossProjects.length} projects, including
-        <a href={RAILS_PROFILE} target="_blank" rel="noopener noreferrer">Ruby on Rails</a>.
-      </p>
-      <PullList pulls={picks} />
-      <a href="/open-source" class="section-more">All contributions →</a>
-    </section>
-
     <section class="section" aria-labelledby="experience">
       <h2 id="experience" class="section-title">Experience</h2>
       <ol class="jobs">
@@ -148,6 +123,18 @@ const skills = [
             <ul>
               {job.points.map((point) => <li>{point}</li>)}
             </ul>
+            {job.more && (
+              <details class="job-more">
+                <summary>
+                  <span class="when-closed">Show {job.more.length} more</span>
+                  <span class="when-open">Show less</span>
+                  <span class="sr-only"> about {job.company}</span>
+                </summary>
+                <ul>
+                  {job.more.map((point) => <li>{point}</li>)}
+                </ul>
+              </details>
+            )}
             <ul class="tags" aria-label="Tech stack">
               {job.stack.map((t) => <li>{t}</li>)}
             </ul>
@@ -167,6 +154,36 @@ const skills = [
         <a href="/projects" class="section-more">All projects →</a>
         <a href="https://github.com/irvanmhndra" class="section-more" target="_blank" rel="noopener noreferrer">More on GitHub ↗</a>
       </div>
+    </section>
+
+    <section class="section" aria-labelledby="open-source">
+      <h2 id="open-source" class="section-title">Open source</h2>
+      <p class="section-lead">
+        {ossTotal} pull requests merged into {ossProjects.length} projects, including
+        <a href={RAILS_PROFILE} target="_blank" rel="noopener noreferrer">Ruby on Rails</a>.
+      </p>
+      <PullList pulls={picks} />
+      <a href="/open-source" class="section-more">All contributions →</a>
+    </section>
+
+    <section class="section" aria-labelledby="writing">
+      <h2 id="writing" class="section-title">Writing</h2>
+      <p class="section-lead">
+        {allPosts.length} posts, most of them in series. The technical ones usually start with a small lab that measures the answer.
+      </p>
+      <ul class="series-cards">
+        {series.map((s) => (
+          <li>
+            <a href={`/blog/series/${s.key}`}>
+              <span class="post-title">{s.title}</span>
+              <span class="date">{s.count} posts</span>
+            </a>
+          </li>
+        ))}
+      </ul>
+      <h3 class="section-sub">Latest</h3>
+      <PostList posts={posts} />
+      <a href="/blog" class="section-more">All posts →</a>
     </section>
 
     <section class="section" aria-labelledby="skills">
