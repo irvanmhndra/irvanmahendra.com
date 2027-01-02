@@ -5,8 +5,8 @@
   "description": "Admin dashboard, kitchen display, waiter app, and QR-code self-ordering, with Midtrans payments.",
   "url": "https://fnb.irvanmahendra.com",
   "stack": [
-    "Go",
-    "Echo",
+    "Rust",
+    "axum",
     "PostgreSQL",
     "React",
     "PWA",
